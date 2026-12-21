@@ -14,10 +14,14 @@ interface RecipeConfigModalProps {
   initialLoad: LoadRecipePayload;
   isLoading: boolean;
   isGenerating: boolean;
+  importErrors: string[];
+  importSuccess: string | null;
+  onClearImportFeedback: () => void;
   onRefreshScan: () => void;
   onLoad: (payload: LoadRecipePayload) => Promise<void>;
   onUnload: () => Promise<void>;
   onImportRequestJson: () => void;
+  onDropJsonFile: (file: File) => Promise<void>;
   onClose: () => void;
 }
 
@@ -27,16 +31,21 @@ export function RecipeConfigModal({
   initialLoad,
   isLoading,
   isGenerating,
+  importErrors,
+  importSuccess,
+  onClearImportFeedback,
   onRefreshScan,
   onLoad,
   onUnload,
   onImportRequestJson,
+  onDropJsonFile,
   onClose,
 }: RecipeConfigModalProps) {
   const [residency, setResidency] = useState<string>(initialLoad.residency);
   const [models, setModels] = useState<Record<string, unknown>>(() =>
     structuredClone(initialLoad.models || {}),
   );
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     setResidency(initialLoad.residency);
@@ -45,6 +54,31 @@ export function RecipeConfigModal({
 
   const setModelField = (key: string, value: unknown) => {
     setModels((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!dragOver) setDragOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const related = e.relatedTarget as Node | null;
+    if (!related || !e.currentTarget.contains(related)) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void onDropJsonFile(file);
+    }
   };
 
   const renderField = (slot: ModelFieldSpec) => {
@@ -80,7 +114,7 @@ export function RecipeConfigModal({
             </button>
           </div>
           {list.length === 0 ? (
-            <div className="modal-empty">未挂载 LoRA（可点击右上角添加或导入 Request JSON）</div>
+            <div className="modal-empty">未挂载 LoRA（可点击右上角添加或拖入 Request JSON）</div>
           ) : (
             <div className="lora-editor">
               {list.map((item, idx) => (
@@ -156,7 +190,15 @@ export function RecipeConfigModal({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="配置并加载 Recipe">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="配置并加载 Recipe"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <div className="modal-card">
         <div className="modal-card__head">
           <div>
@@ -169,6 +211,59 @@ export function RecipeConfigModal({
         </div>
 
         <div className="modal-card__body">
+          <div
+            className={`dropzone ${dragOver ? "is-dragover" : ""}`}
+            onClick={onImportRequestJson}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onImportRequestJson();
+              }
+            }}
+          >
+            <strong>
+              {dragOver
+                ? "松开鼠标以解析并校验 Request JSON"
+                : "将 mdit Request JSON 拖入此处，或点击选择文件"}
+            </strong>
+            <span>自动识别绑定的 Recipe、模型权重、LoRA 与全部请求参数，并对非法字段报错</span>
+          </div>
+
+          {importErrors.length > 0 && (
+            <div className="modal-error" role="alert">
+              <div className="modal-error__head">
+                <strong>JSON 校验失败（{importErrors.length} 项错误）</strong>
+                <button
+                  type="button"
+                  className="link-btn link-btn--danger"
+                  onClick={onClearImportFeedback}
+                >
+                  清除
+                </button>
+              </div>
+              <ul>
+                {importErrors.map((err, i) => (
+                  <li key={i}>{err}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {importSuccess && importErrors.length === 0 && (
+            <div className="modal-success">
+              <span>{importSuccess}</span>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={onClearImportFeedback}
+              >
+                收起
+              </button>
+            </div>
+          )}
+
           {isGenerating && (
             <div className="modal-warn">
               当前有正在执行的生成任务；点击「加载 / 切换」将会先安全中断所有活跃请求，释放显存后再加载新配置。
@@ -181,13 +276,6 @@ export function RecipeConfigModal({
                 显存驻留策略 (Residency)
               </label>
               <div className="modal-field__tools">
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--xs"
-                  onClick={onImportRequestJson}
-                >
-                  导入 Request JSON
-                </button>
                 <button
                   type="button"
                   className="icon-btn icon-btn--sm"

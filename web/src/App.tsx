@@ -29,6 +29,7 @@ import { ParamPanel } from "./components/ParamPanel";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
 import { WorkflowPreview } from "./components/WorkflowPreview";
 import { copyImageToClipboard, saveImageAs } from "./imageActions";
+import { validateRequestJsonText } from "./requestValidation";
 
 interface Toast {
   id: number;
@@ -55,6 +56,9 @@ export function App() {
 
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [isLoadingRecipe, setIsLoadingRecipe] = useState(false);
+  const [importErrors, setImportErrors] = useState<string[]>([]);
+  const [importSuccess, setImportSuccess] = useState<string | null>(null);
+  const [globalDragOver, setGlobalDragOver] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("output");
 
   const [outputs, setOutputs] = useState<OutputItem[]>([]);
@@ -335,53 +339,93 @@ export function App() {
     }
   };
 
+  const processImportedJsonFile = useCallback(
+    async (file: File) => {
+      setImportErrors([]);
+      setImportSuccess(null);
+
+      const lowerName = file.name.toLowerCase();
+      if (!lowerName.endsWith(".json") && file.type && !file.type.includes("json")) {
+        const msg = `不支持的文件类型 "${file.name}"，请拖入或选择 .json 格式的 mdit Request 文件。`;
+        setImportErrors([msg]);
+        setConfigModalOpen(true);
+        pushToast("error", msg);
+        return;
+      }
+
+      if (file.size > 4 * 1024 * 1024) {
+        const msg = `文件 "${file.name}" 过大（超过 4 MB），不是有效的 Request JSON。`;
+        setImportErrors([msg]);
+        setConfigModalOpen(true);
+        pushToast("error", msg);
+        return;
+      }
+
+      let rawText: string;
+      try {
+        rawText = await file.text();
+      } catch (err) {
+        const msg = `读取文件失败：${err instanceof Error ? err.message : String(err)}`;
+        setImportErrors([msg]);
+        setConfigModalOpen(true);
+        pushToast("error", msg);
+        return;
+      }
+
+      const recipes = serverInfo?.available_recipes ?? [];
+      if (recipes.length === 0) {
+        const msg = "尚未连接到后端，无法校验 Recipe 注册表。";
+        setImportErrors([msg]);
+        setConfigModalOpen(true);
+        pushToast("error", msg);
+        return;
+      }
+
+      const outcome = validateRequestJsonText(rawText, recipes, scannedModels);
+      if (!outcome.ok || !outcome.recipe || !outcome.loadPayload || !outcome.params) {
+        setImportErrors(outcome.errors);
+        setConfigModalOpen(true);
+        pushToast("error", `JSON 校验失败（${outcome.errors.length} 项错误）`);
+        return;
+      }
+
+      const targetRecipe = outcome.recipe;
+      if (isGenerating && targetRecipe.id !== selectedRecipeId) {
+        await interruptActiveGeneration();
+      }
+      setSelectedRecipeId(targetRecipe.id);
+      setParamsByRecipe((prev) => ({
+        ...prev,
+        [targetRecipe.id]: outcome.params!,
+      }));
+      setLoadDraftByRecipe((prev) => ({
+        ...prev,
+        [targetRecipe.id]: outcome.loadPayload!,
+      }));
+
+      const lorasCount = Array.isArray(outcome.loadPayload.models?.loras)
+        ? (outcome.loadPayload.models.loras as unknown[]).length
+        : 0;
+      const summary = `已解析 ${file.name} → Recipe: ${targetRecipe.id}（${outcome.loadPayload.residency}，${lorasCount} 个 LoRA），点击下方「加载」即可应用。`;
+      setImportSuccess(summary);
+      setConfigModalOpen(true);
+      pushToast("success", `已解析并校验 ${file.name}`);
+    },
+    [
+      interruptActiveGeneration,
+      isGenerating,
+      pushToast,
+      scannedModels,
+      selectedRecipeId,
+      serverInfo,
+    ],
+  );
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    try {
-      const text = await file.text();
-      const doc = JSON.parse(text) as MditRequestDocument;
-      if (!doc || typeof doc.recipe !== "string" || !doc.recipe.trim()) {
-        throw new Error("无效的 mdit Request JSON：缺少 'recipe' 字段");
-      }
-      const match = serverInfo?.available_recipes.find((r) => r.id === doc.recipe);
-      if (!match) {
-        throw new Error(`当前二进制未注册 Recipe '${doc.recipe}'`);
-      }
-
-      if (isGenerating && doc.recipe !== selectedRecipeId) {
-        await interruptActiveGeneration();
-      }
-      setSelectedRecipeId(doc.recipe);
-
-      if (doc.params && typeof doc.params === "object") {
-        setParamsByRecipe((prev) => ({
-          ...prev,
-          [doc.recipe]: {
-            ...structuredClone(match.default_params || {}),
-            ...structuredClone(doc.params || {}),
-          },
-        }));
-      }
-
-      if (doc.models && typeof doc.models === "object") {
-        setLoadDraftByRecipe((prev) => ({
-          ...prev,
-          [doc.recipe]: {
-            recipe: doc.recipe,
-            residency: doc.residency || match.default_load.residency,
-            models: structuredClone(doc.models || {}),
-          },
-        }));
-        setConfigModalOpen(true);
-        pushToast("success", `已导入 ${file.name}（点击「加载」即可应用模型配置）`);
-      } else {
-        pushToast("success", `已导入请求参数：${file.name}`);
-      }
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : "导入 Request JSON 失败");
-    }
+    await processImportedJsonFile(file);
   };
 
   const handleExportRequestJson = () => {
@@ -469,7 +513,38 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        if (configModalOpen) return;
+        e.preventDefault();
+        if (!globalDragOver) setGlobalDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (configModalOpen) return;
+        const related = e.relatedTarget as Node | null;
+        if (!related || !e.currentTarget.contains(related)) {
+          setGlobalDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (configModalOpen) return;
+        e.preventDefault();
+        setGlobalDragOver(false);
+        const file = e.dataTransfer.files?.[0];
+        if (file) {
+          void processImportedJsonFile(file);
+        }
+      }}
+    >
+      {globalDragOver && !configModalOpen && (
+        <div className="global-drop-overlay" aria-hidden="true">
+          <div className="global-drop-overlay__box">
+            <strong>松开鼠标导入 mdit Request JSON</strong>
+            <span>将自动校验并打开 Recipe 加载界面</span>
+          </div>
+        </div>
+      )}
       <input
         ref={importInputRef}
         type="file"
@@ -594,11 +669,22 @@ export function App() {
           initialLoad={currentLoadDraft}
           isLoading={isLoadingRecipe}
           isGenerating={isGenerating}
+          importErrors={importErrors}
+          importSuccess={importSuccess}
+          onClearImportFeedback={() => {
+            setImportErrors([]);
+            setImportSuccess(null);
+          }}
           onRefreshScan={() => void refreshModelsScan(backendUrl)}
           onLoad={handleLoadRecipe}
           onUnload={handleUnloadRecipe}
           onImportRequestJson={() => importInputRef.current?.click()}
-          onClose={() => setConfigModalOpen(false)}
+          onDropJsonFile={processImportedJsonFile}
+          onClose={() => {
+            setImportErrors([]);
+            setImportSuccess(null);
+            setConfigModalOpen(false);
+          }}
         />
       )}
 

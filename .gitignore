@@ -6,6 +6,7 @@
 /profiles/
 /web/node_modules/
 /web/dist/
+*.tsbuildinfo
 /examples/*.json
 !/examples/*.example.json
 __pycache__/
