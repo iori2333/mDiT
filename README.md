@@ -125,3 +125,7 @@ Requests bind a registered `recipe`, its `residency` policy, `models`, and recip
 ├── examples/               # Sample Request JSON files
 └── docs/                   # Design notes
 ```
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
