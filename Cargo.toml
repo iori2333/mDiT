@@ -2,6 +2,7 @@
 name = "mdit"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "High-performance static C++/CUDA + Rust single-binary text-to-image inference engine"
 
 [features]
