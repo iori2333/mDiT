@@ -28,9 +28,16 @@ fn find_cuda_root() -> PathBuf {
             }
         }
     } else {
-        let p = PathBuf::from("/usr/local/cuda");
-        if p.is_dir() {
-            return p;
+        for cand in [
+            "/usr/local/cuda",
+            "/usr/local/cuda-13.0",
+            "/usr/local/cuda-12.9",
+            "/usr/local/cuda-12.8",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.is_dir() {
+                return p;
+            }
         }
     }
     panic!("CUDA Toolkit not found. Set CUDA_PATH or CUDA_HOME.");
@@ -303,6 +310,10 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", cmake_build_dir.display());
     println!("cargo:rustc-link-search=native={}", cuda_lib_dir.display());
+    let cuda_stubs = cuda_lib_dir.join("stubs");
+    if cuda_stubs.is_dir() {
+        println!("cargo:rustc-link-search=native={}", cuda_stubs.display());
+    }
 
     if has_krea2_t2i {
         println!("cargo:rustc-link-lib=static=mdit_recipe_krea2_t2i");

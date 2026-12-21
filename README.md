@@ -19,11 +19,11 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 ## Build
 
 ```bash
-# Default build (SM120 + krea2/t2i recipe, auto-fetches tokenizer from HF into target/hf_cache)
+# Default build (all recipes + SM120, auto-fetches tokenizer from HF into target/hf_cache)
 cargo build --release
 
-# Custom target / recipe selection
-cargo build --release --no-default-features --features sm120,recipe-krea2-t2i
+# Custom GPU arch / recipe selection
+cargo build --release --no-default-features --features all-recipes,sm120
 ```
 
 Optional build-time environment variables:

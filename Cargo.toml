@@ -6,7 +6,8 @@ license = "Apache-2.0"
 description = "High-performance static C++/CUDA + Rust single-binary text-to-image inference engine"
 
 [features]
-default = ["recipe-krea2-t2i", "sm120"]
+default = ["all-recipes", "sm120"]
+all-recipes = ["recipe-krea2-t2i"]
 recipe-krea2-t2i = []
 sm86 = []
 sm89 = []
