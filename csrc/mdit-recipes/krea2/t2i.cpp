@@ -1,4 +1,4 @@
-#include "mdit-recipes/krea2/t2i_4k.hpp"
+#include "mdit-recipes/krea2/t2i.hpp"
 
 #include "cuda/attention.hpp"
 #include "cuda/dit_ops.hpp"
@@ -36,6 +36,14 @@ void emit_progress(const ProgressCallback &cb, const std::string &stage,
                    elapsed_ms(t_start, Clock::now()), progress});
 }
 
+void check_cancel(gpu::Stream &stream, const CancelCheck &is_cancelled,
+                  const char *where) {
+  if (is_cancelled && is_cancelled()) {
+    stream.synchronize();
+    throw CancelledError(std::string("MDIT_CANCELLED: ") + where);
+  }
+}
+
 } // namespace
 
 std::vector<float> compute_flux_simple_sigmas(int steps, float shift) {
@@ -63,9 +71,9 @@ std::vector<float> compute_flux_simple_sigmas(int steps, float shift) {
   return sigmas;
 }
 
-T2I4KRecipe::T2I4KRecipe(DeviceId dev, T2I4KRecipeConfig config)
+T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
     : dev_(dev), cfg_(std::move(config)), stream_(dev), blas_(dev) {
-  NvtxScope nvtx("mdit::krea2::T2I4KRecipe::init");
+  NvtxScope nvtx("mdit::krea2::T2IRecipe::init");
   const auto t0 = Clock::now();
   gpu::DeviceGuard guard(dev_);
 
@@ -84,10 +92,12 @@ T2I4KRecipe::T2I4KRecipe(DeviceId dev, T2I4KRecipeConfig config)
   startup_load_ms_ = elapsed_ms(t0, Clock::now());
 }
 
-T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
-                                  const ProgressCallback &on_progress) {
-  NvtxScope total_nvtx("mdit::krea2::T2I4KRecipe::generate");
+T2IResult T2IRecipe::generate(const T2IRequest &req,
+                              const ProgressCallback &on_progress,
+                              const CancelCheck &is_cancelled) {
+  NvtxScope total_nvtx("mdit::krea2::T2IRecipe::generate");
   const auto t_total0 = Clock::now();
+  check_cancel(stream_, is_cancelled, "before start");
 
   if (req.width <= 0 || req.height <= 0 || (req.width % 16) != 0 ||
       (req.height % 16) != 0) {
@@ -118,7 +128,7 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
 
   gpu::DeviceGuard guard(dev_);
 
-  T2I4KResult result;
+  T2IResult result;
   result.width = req.width;
   result.height = req.height;
 
@@ -141,15 +151,18 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
     }
     {
       NvtxScope s1_run("Stage1::EncodeQwen3VL");
+      check_cancel(stream_, is_cancelled, "before text encode");
       const auto t0 = Clock::now();
       pos_taps = qwen_ptr->encode(stream_.get(), req.positive_token_ids,
                                   req.positive_strip_prefix);
       if (use_cfg) {
+        check_cancel(stream_, is_cancelled, "before negative text encode");
         neg_taps = qwen_ptr->encode(stream_.get(), req.negative_token_ids,
                                     req.negative_strip_prefix);
       }
       result.timings.encode_text_ms = elapsed_ms(t0, Clock::now());
     }
+    check_cancel(stream_, is_cancelled, "after text encode");
     // local_qwen destroyed here in STAGE_PARTITIONED / DIT_RESIDENT modes.
   }
 
@@ -245,6 +258,7 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
           NvtxScope s2_cap("Stage2::CapturePerStepCudaGraphs");
           const auto t0 = Clock::now();
           for (int step = 0; step < req.steps; ++step) {
+            check_cancel(stream_, is_cancelled, "during graph capture");
             gpu::check_cuda(
                 cudaStreamBeginCapture(stream_.get(),
                                        cudaStreamCaptureModeThreadLocal),
@@ -266,12 +280,14 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
           NvtxScope s2_run("Stage2::DenoiseGraphLoop");
           const auto t_denoise0 = Clock::now();
           for (int step = 0; step < req.steps; ++step) {
+            check_cancel(stream_, is_cancelled, "before denoise step");
             const auto t_step0 = Clock::now();
             gpu::check_cuda(
                 cudaGraphLaunch(execs[static_cast<std::size_t>(step)],
                                 stream_.get()),
                 "Launch step CUDA Graph");
             stream_.synchronize();
+            check_cancel(stream_, is_cancelled, "after denoise step");
             const double step_ms = elapsed_ms(t_step0, Clock::now());
             const double frac =
                 0.06 + 0.88 * static_cast<double>(step + 1) /
@@ -290,9 +306,11 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
       NvtxScope s2_run("Stage2::DenoiseEager");
       const auto t_denoise0 = Clock::now();
       for (int step = 0; step < req.steps; ++step) {
+        check_cancel(stream_, is_cancelled, "before eager denoise step");
         const auto t_step0 = Clock::now();
         emit_one_step(stream_.get(), step);
         stream_.synchronize();
+        check_cancel(stream_, is_cancelled, "after eager denoise step");
         const double step_ms = elapsed_ms(t_step0, Clock::now());
         const double frac =
             0.06 +
@@ -310,6 +328,7 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
   // -------------------------------------------------------------------------
   // Stage 3: Wan2.1 VAE Tiled 2D NHWC Decode -> [H, W, 3] RGB uint8
   // -------------------------------------------------------------------------
+  check_cancel(stream_, is_cancelled, "before VAE decode");
   emit_progress(on_progress, "vae_decode", req.steps, req.steps, 0.0, t_total0,
                 0.95);
   {
@@ -328,13 +347,21 @@ T2I4KResult T2I4KRecipe::generate(const T2I4KRequest &req,
       const auto t0 = Clock::now();
       result.rgb_u8 = vae_ptr->decode_tiled_to_rgb_u8(
           blas_.get(), stream_.get(), latent_f32.data(), lat_h, lat_w,
-          req.vae_tile_size, req.vae_tile_overlap);
+          req.vae_tile_size, req.vae_tile_overlap, is_cancelled);
       result.timings.vae_decode_ms = elapsed_ms(t0, Clock::now());
     }
   }
 
   result.timings.total_ms = elapsed_ms(t_total0, Clock::now());
   return result;
+}
+
+void check_cancel(gpu::Stream &stream, const CancelCheck &is_cancelled,
+                  const char *where) {
+  if (is_cancelled && is_cancelled()) {
+    stream.synchronize();
+    throw CancelledError(std::string("MDIT_CANCELLED: ") + where);
+  }
 }
 
 } // namespace mdit::recipes::krea2

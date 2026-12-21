@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,8 @@ public:
   // (spatial factor 8 -> [lat_h*8, lat_w*8, 3] RGB uint8 on host).
   std::vector<std::uint8_t> decode_tiled_to_rgb_u8(
       cublasHandle_t blas, cudaStream_t stream, const float *latent_nchw_f32,
-      int lat_h, int lat_w, int tile_size = 64, int overlap = 8) const;
+      int lat_h, int lat_w, int tile_size = 64, int overlap = 8,
+      const std::function<bool()> &is_cancelled = nullptr) const;
 
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 

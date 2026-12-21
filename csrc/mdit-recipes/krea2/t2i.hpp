@@ -22,7 +22,7 @@ enum class ResidencyMode : int {
 };
 
 // Fixed model topology & weights loaded once when constructing the recipe.
-struct T2I4KRecipeConfig {
+struct T2IRecipeConfig {
   std::string qwen3vl_path;
   std::string dit_path;
   std::string vae_path;
@@ -31,7 +31,7 @@ struct T2I4KRecipeConfig {
 };
 
 // Per-generation request parameters (packed as a single request struct).
-struct T2I4KRequest {
+struct T2IRequest {
   std::vector<std::int32_t> positive_token_ids;
   int positive_strip_prefix = 0;
 
@@ -60,8 +60,9 @@ struct ProgressEvent {
 };
 
 using ProgressCallback = std::function<void(const ProgressEvent &)>;
+using CancelCheck = std::function<bool()>;
 
-struct T2I4KTimings {
+struct T2ITimings {
   double load_text_ms = 0.0;
   double encode_text_ms = 0.0;
   double load_dit_ms = 0.0;
@@ -73,11 +74,11 @@ struct T2I4KTimings {
   double total_ms = 0.0;
 };
 
-struct T2I4KResult {
+struct T2IResult {
   int width = 0;
   int height = 0;
   std::vector<std::uint8_t> rgb_u8; // [height, width, 3]
-  T2I4KTimings timings;
+  T2ITimings timings;
 };
 
 // Compute exact ComfyUI ModelSamplingFlux + simple_scheduler sigmas (length steps+1).
@@ -86,23 +87,24 @@ std::vector<float> compute_flux_simple_sigmas(int steps, float shift = 1.15F);
 // Stateful Krea 2 T2I recipe: fixes the model pipeline and loaded weights/LoRAs,
 // serving arbitrary per-request prompts (positive/negative), resolution, CFG,
 // steps, and seed with live progress callbacks.
-class T2I4KRecipe {
+class T2IRecipe {
 public:
-  T2I4KRecipe(DeviceId dev, T2I4KRecipeConfig config);
-  ~T2I4KRecipe() = default;
+  T2IRecipe(DeviceId dev, T2IRecipeConfig config);
+  ~T2IRecipe() = default;
 
-  T2I4KRecipe(const T2I4KRecipe &) = delete;
-  T2I4KRecipe &operator=(const T2I4KRecipe &) = delete;
+  T2IRecipe(const T2IRecipe &) = delete;
+  T2IRecipe &operator=(const T2IRecipe &) = delete;
 
-  T2I4KResult generate(const T2I4KRequest &req,
-                       const ProgressCallback &on_progress = nullptr);
+  T2IResult generate(const T2IRequest &req,
+                     const ProgressCallback &on_progress = nullptr,
+                     const CancelCheck &is_cancelled = nullptr);
 
-  const T2I4KRecipeConfig &config() const { return cfg_; }
+  const T2IRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
 
 private:
   DeviceId dev_;
-  T2I4KRecipeConfig cfg_;
+  T2IRecipeConfig cfg_;
   gpu::Stream stream_;
   gpu::CublasHandle blas_;
 

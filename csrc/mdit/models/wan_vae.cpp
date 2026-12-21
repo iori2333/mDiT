@@ -281,7 +281,8 @@ void Wan21VAE::decode_tile(cublasHandle_t blas, cudaStream_t stream,
 
 std::vector<std::uint8_t> Wan21VAE::decode_tiled_to_rgb_u8(
     cublasHandle_t blas, cudaStream_t stream, const float *latent_nchw_f32,
-    int lat_h, int lat_w, int tile_size, int overlap) const {
+    int lat_h, int lat_w, int tile_size, int overlap,
+    const std::function<bool()> &is_cancelled) const {
   gpu::DeviceGuard guard(dev_);
   const int full_h = lat_h * 8;
   const int full_w = lat_w * 8;
@@ -340,6 +341,10 @@ std::vector<std::uint8_t> Wan21VAE::decode_tiled_to_rgb_u8(
     const int f_bot = (yi + 1 < y_starts.size()) ? (overlap * 8) : 0;
 
     for (std::size_t xi = 0; xi < x_starts.size(); ++xi) {
+      if (is_cancelled && is_cancelled()) {
+        gpu::check_cuda(cudaStreamSynchronize(stream), "Sync VAE before cancel");
+        throw CancelledError("MDIT_CANCELLED: cancelled during VAE decode");
+      }
       const int lx0 = x_starts[xi];
       const int tw = std::min(tile_size, lat_w - lx0);
       const int f_left = (xi > 0) ? (overlap * 8) : 0;
