@@ -1,0 +1,29 @@
+// Design tokens — Darkroom Studio aesthetic for mdit
+$bg-base: #0b0d11;
+$bg-surface: #12151c;
+$bg-elevated: #181d27;
+$bg-hover: #202634;
+$bg-input: #0e1117;
+
+$border-subtle: rgba(255, 255, 255, 0.08);
+$border-strong: rgba(255, 255, 255, 0.16);
+
+$text-primary: #eef1f6;
+$text-secondary: #9aa4b6;
+$text-muted: #687387;
+
+$accent-amber: #f59e0b;
+$accent-amber-hi: #fbbf24;
+$accent-cyan: #38bdf8;
+$accent-emerald: #34d399;
+$accent-danger: #f87171;
+$accent-danger-bg: rgba(248, 113, 113, 0.14);
+
+$radius-sm: 6px;
+$radius-md: 10px;
+$radius-lg: 14px;
+
+$font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+$font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+
+$shadow-popover: 0 18px 42px rgba(0, 0, 0, 0.55);

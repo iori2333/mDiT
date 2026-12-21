@@ -1,8 +1,11 @@
 /.venv/
 /build/
+/target/
 /models/
 /output/
 /profiles/
+/web/node_modules/
+/web/dist/
 /examples/*.json
 !/examples/*.example.json
 __pycache__/
