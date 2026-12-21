@@ -785,11 +785,13 @@ dependencies = [
  "cc",
  "chrono",
  "clap",
+ "crc32fast",
  "cxx",
  "cxx-build",
  "fancy-regex",
  "flate2",
  "futures-core",
+ "http-body-util",
  "image",
  "indicatif",
  "mime_guess",
@@ -801,6 +803,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http",
 ]
 

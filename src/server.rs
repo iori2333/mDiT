@@ -97,9 +97,10 @@ pub fn encode_image_bytes(
     format: &str,
     png_compress: u8,
     jpeg_quality: u8,
+    metadata: Option<&Value>,
 ) -> Result<(Vec<u8>, &'static str)> {
     let mut buf = Vec::with_capacity((width as usize) * (height as usize) / 2);
-    match format {
+    let mime = match format {
         "png" => {
             let comp = match png_compress {
                 0 | 1 | 2 => CompressionType::Fast,
@@ -108,20 +109,24 @@ pub fn encode_image_bytes(
             };
             let enc = PngEncoder::new_with_quality(&mut buf, comp, FilterType::Adaptive);
             enc.write_image(rgb_u8, width, height, ExtendedColorType::Rgb8)?;
-            Ok((buf, "image/png"))
+            "image/png"
         }
         "jpeg" | "jpg" => {
             let enc = JpegEncoder::new_with_quality(&mut buf, jpeg_quality.clamp(1, 100));
             enc.write_image(rgb_u8, width, height, ExtendedColorType::Rgb8)?;
-            Ok((buf, "image/jpeg"))
+            "image/jpeg"
         }
         "webp" => {
             let enc = WebPEncoder::new_lossless(&mut buf);
             enc.write_image(rgb_u8, width, height, ExtendedColorType::Rgb8)?;
-            Ok((buf, "image/webp"))
+            "image/webp"
         }
         other => bail!("Unsupported image format: {other}"),
+    };
+    if let Some(meta) = metadata {
+        buf = crate::image_meta::embed_metadata(buf, format, meta)?;
     }
+    Ok((buf, mime))
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,9 +454,11 @@ impl ServerState {
             .map(|(mtime_ms, p, mime, size_bytes)| {
                 let name = file_basename(&p);
                 let dims = image::image_dimensions(&p).ok();
-                let meta: Option<Value> = fs::read_to_string(meta_path_for(&p))
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok());
+                let meta: Option<Value> = crate::image_meta::read_embedded_metadata(&p).or_else(|| {
+                    fs::read_to_string(meta_path_for(&p))
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                });
                 json!({
                     "filename": name,
                     "url": format!("/v1/outputs/{}", encode_url_segment(&name)),
@@ -603,6 +610,23 @@ impl ServerState {
             }),
         );
 
+        let created_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let req_record = MditRequestFile {
+            recipe: recipe_id.clone(),
+            residency,
+            models: models_cfg,
+            params: gen_out.resolved_params.clone(),
+        };
+        let mut embed_meta = serde_json::to_value(&req_record)?;
+        if let Some(obj) = embed_meta.as_object_mut() {
+            obj.insert("timings".into(), gen_out.timings.clone());
+            obj.insert("created_at_ms".into(), json!(created_ms));
+        }
+
         let t_enc0 = Instant::now();
         let fmt = gen_out.image_format.clone();
         let png_comp = gen_out.png_compress;
@@ -610,8 +634,17 @@ impl ServerState {
         let width_u32 = gen_out.width as u32;
         let height_u32 = gen_out.height as u32;
         let rgb = gen_out.rgb_u8;
+        let meta_for_encode = embed_meta.clone();
         let (img_bytes, mime_type) = tokio::task::spawn_blocking(move || {
-            encode_image_bytes(&rgb, width_u32, height_u32, &fmt, png_comp, jpg_q)
+            encode_image_bytes(
+                &rgb,
+                width_u32,
+                height_u32,
+                &fmt,
+                png_comp,
+                jpg_q,
+                Some(&meta_for_encode),
+            )
         })
         .await??;
         let encode_img_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
@@ -643,27 +676,16 @@ impl ServerState {
             fs::write(&dest, &img_bytes)?;
             let fname = file_basename(&dest);
 
-            let created_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-
-            // Store sidecar in the unified mdit Request JSON schema + timings metadata.
-            let req_record = MditRequestFile {
-                recipe: recipe_id.clone(),
-                residency,
-                models: models_cfg,
-                params: gen_out.resolved_params.clone(),
-            };
-            let mut meta_val = serde_json::to_value(&req_record)?;
-            if let Some(obj) = meta_val.as_object_mut() {
-                obj.insert("timings".into(), timings.clone());
-                obj.insert("created_at_ms".into(), json!(created_ms));
+            // PNG & JPEG carry self-contained embedded metadata; keep sidecar only for WebP.
+            if gen_out.image_format == "webp" {
+                if let Some(obj) = embed_meta.as_object_mut() {
+                    obj.insert("timings".into(), timings.clone());
+                }
+                fs::write(
+                    meta_path_for(&dest),
+                    serde_json::to_string_pretty(&embed_meta)?,
+                )?;
             }
-            fs::write(
-                meta_path_for(&dest),
-                serde_json::to_string_pretty(&meta_val)?,
-            )?;
 
             saved_path = Some(dest.display().to_string());
             saved_filename = Some(fname);
@@ -1016,18 +1038,13 @@ pub fn has_embedded_ui() -> bool {
     WebAssets::get("index.html").is_some()
 }
 
-pub async fn run_server(
-    state: Arc<ServerState>,
-    host: &str,
-    port: u16,
-    open_browser: bool,
-) -> Result<()> {
+pub fn build_router(state: Arc<ServerState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
-    let app = Router::new()
+    Router::new()
         .route("/health", get(handle_info))
         .route("/v1/recipe", get(handle_info))
         .route("/v1/models", get(handle_info))
@@ -1045,7 +1062,16 @@ pub async fn run_server(
         )
         .fallback(serve_embedded_ui)
         .layer(cors)
-        .with_state(Arc::clone(&state));
+        .with_state(state)
+}
+
+pub async fn run_server(
+    state: Arc<ServerState>,
+    host: &str,
+    port: u16,
+    open_browser: bool,
+) -> Result<()> {
+    let app = build_router(Arc::clone(&state));
 
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -1106,4 +1132,190 @@ pub async fn run_server(
     let _ = tokio::time::timeout(Duration::from_secs(15), cleanup).await;
     println!("[mdit-server] shutdown complete.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn make_test_state() -> (Arc<ServerState>, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "mdit_srv_test_{}_{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        let models = base.join("models");
+        let output = base.join("output");
+        fs::create_dir_all(models.join("diffusion_models")).unwrap();
+        fs::create_dir_all(&output).unwrap();
+        fs::write(models.join("diffusion_models").join("demo.safetensors"), b"x").unwrap();
+
+        let state = Arc::new(
+            ServerState::new(RecipeRegistry::with_compiled_recipes(), 0, models, Some(output))
+                .unwrap(),
+        );
+        (state, base)
+    }
+
+    #[test]
+    fn safe_output_path_blocks_traversal() {
+        let dir = std::env::temp_dir();
+        assert!(safe_output_path(&dir, "ok_image.png").is_ok());
+        assert!(safe_output_path(&dir, "").is_err());
+        assert!(safe_output_path(&dir, "../secret.txt").is_err());
+        assert!(safe_output_path(&dir, "sub/a.png").is_err());
+        assert!(safe_output_path(&dir, "sub\\a.png").is_err());
+        assert!(safe_output_path(&dir, ".hidden.png").is_err());
+    }
+
+    #[tokio::test]
+    async fn router_serves_ui_recipes_outputs_metadata_and_enforces_security() {
+        let (state, tmp_root) = make_test_state();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Embedded UI root
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("text/html"));
+
+        // 2. /v1/recipes lists registered schema before any recipe is loaded
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/recipes").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(val["active"].is_null());
+        assert!(!val["recipes"].as_array().unwrap().is_empty());
+
+        // 3. /v1/models/scan discovers temp model
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/scan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let scan: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            scan["categories"]["diffusion_models"],
+            json!(["diffusion_models/demo.safetensors"])
+        );
+
+        // 4. POST /v1/generate before loading returns 409 Conflict
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/generate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"recipe": "krea2/t2i", "params": {"prompt": "hi"}, "stream": false})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 5. Path traversal on /v1/outputs returns 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/..%2FCargo.toml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Write PNG with embedded metadata and verify /v1/outputs + ?download=1 + DELETE
+        let rgb = vec![64u8; 16 * 16 * 3];
+        let meta = json!({
+            "recipe": "krea2/t2i",
+            "params": { "prompt": "测试提示词", "seed": 7 }
+        });
+        let (png_bytes, _) = encode_image_bytes(&rgb, 16, 16, "png", 1, 95, Some(&meta)).unwrap();
+        let out_file = state.output_dir.as_ref().unwrap().join("sample.png");
+        fs::write(&out_file, &png_bytes).unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/outputs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let outs: Value = serde_json::from_slice(&body).unwrap();
+        let item = &outs["items"][0];
+        assert_eq!(item["filename"], "sample.png");
+        assert_eq!(item["width"], 16);
+        assert_eq!(item["meta"]["params"]["prompt"], "测试提示词");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/outputs/sample.png?download=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("attachment"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/v1/outputs/sample.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!out_file.exists());
+
+        // 7. Cancel endpoints respond cleanly
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cancel_all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }

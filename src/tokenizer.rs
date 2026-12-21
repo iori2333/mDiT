@@ -259,3 +259,28 @@ impl Krea2Tokenizer {
         (ids, template_end as i32)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_qwen_tokenizer_encodes_english_chinese_and_template() {
+        let tok = Krea2Tokenizer::from_embedded().expect("load embedded gzipped tokenizer");
+
+        let (ids, strip) = tok.encode_krea2("A serene alpine observatory 夕阳下的天文台");
+        assert!(strip > 10, "expected template strip prefix > 10, got {strip}");
+        assert!(ids.len() > strip as usize + 4);
+        assert_eq!(ids[0], IM_START_ID);
+        // Right before user tokens should be `<|im_start|>`, `user`, `\n`
+        let s = strip as usize;
+        assert_eq!(ids[s - 3], IM_START_ID);
+        assert_eq!(ids[s - 2], USER_TOKEN_ID);
+        assert_eq!(ids[s - 1], NEWLINE_TOKEN_ID);
+
+        // BPE cache must return identical tokens on repeat call
+        let (ids2, strip2) = tok.encode_krea2("A serene alpine observatory 夕阳下的天文台");
+        assert_eq!(ids, ids2);
+        assert_eq!(strip, strip2);
+    }
+}

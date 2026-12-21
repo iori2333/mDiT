@@ -1,5 +1,6 @@
 mod export;
 mod ffi;
+mod image_meta;
 mod recipes;
 mod request;
 mod server;
@@ -208,11 +209,15 @@ async fn cmd_generate(
     let gen_res = tokio::task::spawn_blocking(move || {
         let reg_entry = registry.get(&load_req.recipe)?;
         let loaded = reg_entry.load(device, &models_dir, load_req, true)?;
-        loaded.generate("cli", &params, cancel, emit)
+        let models_json = loaded.models_json();
+        let residency = loaded.residency().to_string();
+        let recipe_id = loaded.id().to_string();
+        let out = loaded.generate("cli", &params, cancel, emit)?;
+        Ok::<_, anyhow::Error>((out, recipe_id, residency, models_json))
     })
     .await?;
 
-    let out = match gen_res {
+    let (out, recipe_id, residency, models_json) = match gen_res {
         Ok(o) => o,
         Err(e) if is_cancelled_err(&e) => {
             println!("[mdit] generation cancelled cleanly.");
@@ -220,6 +225,21 @@ async fn cmd_generate(
         }
         Err(e) => return Err(e),
     };
+
+    let created_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut embed_meta = serde_json::to_value(MditRequestFile {
+        recipe: recipe_id,
+        residency,
+        models: models_json,
+        params: out.resolved_params.clone(),
+    })?;
+    if let Some(obj) = embed_meta.as_object_mut() {
+        obj.insert("timings".into(), out.timings.clone());
+        obj.insert("created_at_ms".into(), json!(created_ms));
+    }
 
     let t_save0 = Instant::now();
     if let Some(parent) = output.parent() {
@@ -244,6 +264,7 @@ async fn cmd_generate(
         fmt,
         out.png_compress,
         out.jpeg_quality,
+        Some(&embed_meta),
     )?;
     std::fs::write(&output, &img_bytes)?;
     let save_ms = t_save0.elapsed().as_secs_f64() * 1000.0;
