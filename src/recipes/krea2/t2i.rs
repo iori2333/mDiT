@@ -696,7 +696,7 @@ impl LoadedRecipe for Krea2T2ILoaded {
                     "precision": "RGB8 -> PNG / JPEG / WebP",
                     "details": {
                         "Output Dir": out_full,
-                        "Metadata": "Unified mdit Request JSON sidecar (.meta.json)"
+                        "Metadata": "Embedded PNG iTXt / JPEG COM (mdit Request JSON)"
                     }
                 }
             ],
@@ -824,5 +824,38 @@ impl LoadedRecipe for Krea2T2ILoaded {
             timings,
             resolved_params: serde_json::to_value(&p)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recipes::RecipeRegistry;
+
+    #[test]
+    fn validates_krea2_t2i_params_and_schema() {
+        let valid = Krea2T2IParams::parse_and_validate(&json!({
+            "prompt": "alpine twilight",
+            "width": 1024,
+            "height": 576,
+            "steps": 4,
+            "image_format": "JPG"
+        }))
+        .expect("valid params");
+        assert_eq!(valid.image_format, "jpeg");
+        assert_eq!(valid.cfg_scale, 1.0);
+        assert!(valid.use_cuda_graph);
+
+        assert!(Krea2T2IParams::parse_and_validate(&json!({ "prompt": "   " })).is_err());
+        assert!(Krea2T2IParams::parse_and_validate(&json!({ "prompt": "ok", "width": 1920, "height": 1080 })).is_err());
+        assert!(Krea2T2IParams::parse_and_validate(&json!({ "prompt": "ok", "steps": 0 })).is_err());
+        assert!(Krea2T2IParams::parse_and_validate(&json!({ "prompt": "ok", "vae_tile_size": 32, "vae_tile_overlap": 32 })).is_err());
+        assert!(Krea2T2IParams::parse_and_validate(&json!({ "prompt": "ok", "image_format": "bmp" })).is_err());
+
+        let reg = RecipeRegistry::with_compiled_recipes();
+        assert!(reg.ids().contains(&"krea2/t2i"));
+        let desc = reg.get("krea2/t2i").unwrap().descriptor(Path::new("models"));
+        assert!(!desc.model_schema.is_empty());
+        assert!(!desc.request_schema.is_empty());
     }
 }

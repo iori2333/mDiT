@@ -698,6 +698,17 @@ export function App() {
           onCopy={(item) => void handleCopy(item)}
           onSaveAs={(item) => void handleSaveAs(item)}
           onDelete={handleDelete}
+          onReuseParams={handleReuseParams}
+          onCopyText={(label, text) => {
+            if (navigator.clipboard?.writeText) {
+              void navigator.clipboard
+                .writeText(text)
+                .then(() => pushToast("success", `已复制${label}`))
+                .catch(() => pushToast("error", `复制${label}失败`));
+            } else {
+              pushToast("error", "当前浏览器环境不支持文本剪贴板");
+            }
+          }}
         />
       )}
 

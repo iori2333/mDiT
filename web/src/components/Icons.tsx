@@ -154,3 +154,13 @@ export function IconReuse(props: IconProps) {
     </svg>
   );
 }
+
+export function IconInfo(props: IconProps) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" {...props}>
+      <circle cx="10" cy="10" r="7" />
+      <path d="M10 9V13.5" strokeLinecap="round" />
+      <circle cx="10" cy="6.6" r="0.8" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

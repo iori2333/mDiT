@@ -179,3 +179,55 @@ pub fn scan_models_dir(models_dir: &Path) -> ScannedModels {
         categories,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_example_request_json() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("krea2_request.example.json");
+        let req = MditRequestFile::from_file(&path).expect("parse example request");
+        assert_eq!(req.recipe, "krea2/t2i");
+        assert_eq!(req.residency, "dit_resident");
+        assert!(req.params.is_object());
+        assert!(req.models.is_object());
+    }
+
+    #[test]
+    fn resolve_model_path_enforces_containment_and_scans() {
+        let root = std::env::temp_dir().join(format!("mdit_req_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("diffusion_models")).unwrap();
+        fs::create_dir_all(root.join("loras").join("pack")).unwrap();
+        fs::write(root.join("diffusion_models").join("m.safetensors"), b"ok").unwrap();
+        fs::write(root.join("loras").join("pack").join("a.safetensors"), b"ok").unwrap();
+        fs::write(root.join("loras").join("pack").join("ignore.txt"), b"no").unwrap();
+
+        // Relative direct & category-fallback paths succeed
+        assert!(resolve_model_path(&root, "diffusion_models", "diffusion_models/m.safetensors", false).is_ok());
+        assert!(resolve_model_path(&root, "diffusion_models", "m.safetensors", false).is_ok());
+        assert!(resolve_model_path(&root, "loras", "pack/a.safetensors", false).is_ok());
+
+        // Directory traversal & disallowed absolute paths fail
+        assert!(resolve_model_path(&root, "diffusion_models", "../Cargo.toml", false).is_err());
+        let abs = root.join("diffusion_models").join("m.safetensors");
+        assert!(resolve_model_path(&root, "diffusion_models", &abs.to_string_lossy(), false).is_err());
+        assert!(resolve_model_path(&root, "diffusion_models", &abs.to_string_lossy(), true).is_ok());
+
+        // Scan discovers only .safetensors
+        let scanned = scan_models_dir(&root);
+        assert_eq!(
+            scanned.categories["diffusion_models"],
+            json!(["diffusion_models/m.safetensors"])
+        );
+        assert_eq!(
+            scanned.categories["loras"],
+            json!(["loras/pack/a.safetensors"])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
