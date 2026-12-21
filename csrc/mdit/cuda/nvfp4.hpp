@@ -86,6 +86,17 @@ void accumulate_loras_into_f32(cublasHandle_t blas, cudaStream_t stream,
                                std::span<const LoraDevicePatch> patches,
                                int rows, int cols);
 
+// GPU-accelerated RMS-balanced LoRA scatter into padded FP32 buffers:
+//   dst_a_f32[(dst_row_off + r) * in_f + c] = src_a[r, c] / rms_a
+//   dst_b_f32[o * dst_padded_rank + dst_col_off + r] = src_b[o, r] * (scale * rms_a)
+void scatter_balanced_lora_gpu(cudaStream_t stream, WeightDType dtype,
+                               const void *d_src_a, const void *d_src_b,
+                               float *d_dst_a_f32, float *d_dst_b_f32,
+                               double *d_sum_sq, int rank, int in_features,
+                               int out_features, int dst_row_off,
+                               int dst_col_off, int dst_padded_rank,
+                               float scale);
+
 // Host-callable export helpers producing ComfyUI-compatible NVFP4 weights
 // (`comfy_blocked_scales=true` writes 128x4 swizzled scales matching comfy_kitchen).
 Nvfp4QuantResult quantize_fp8_to_nvfp4_host(DeviceId device,

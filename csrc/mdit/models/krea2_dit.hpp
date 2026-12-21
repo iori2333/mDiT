@@ -74,12 +74,25 @@ struct Krea2DiTWorkspace {
   std::uint8_t *v_fp8_t = nullptr;
   float *v_sc = nullptr;
 
-  // Non-owning view into shared_scratch (valid during MLP phase)
-  __nv_bfloat16 *mlp_buf = nullptr;   // [mlp_chunk_size, 32768]
+  // Non-owning views into shared_scratch (valid during MLP phase, split gate/up)
+  __nv_bfloat16 *mlp_buf_gate = nullptr; // [mlp_chunk_size, 16384]
+  __nv_bfloat16 *mlp_buf_up = nullptr;   // [mlp_chunk_size, 16384]
 
-  // Activation quant scratch
-  gpu::QuantizedActScratch act_hidden;        // [max_total_tokens, 6144]
-  gpu::QuantizedActScratch act_mlp;           // [mlp_chunk_size, 16384]
+  // Activation quant scratch:
+  //   act_hidden_nv4: W4A4 non-sensitive layers (wq/wk/wv/mlp.gate/mlp.up)
+  //   act_hidden_fp8: W4A8 sensitive layers (attn.gate/wo) + W4A8 LoRA A
+  //   act_mlp_fp8   : W4A8 mlp.down + W4A8 mlp.down LoRA A
+  gpu::QuantizedActScratch act_hidden_nv4; // [max_total_tokens, 6144] NVFP4
+  gpu::QuantizedActScratch act_hidden_fp8; // [max_total_tokens, 6144] FP8
+  gpu::QuantizedActScratch act_mlp_fp8;    // [mlp_chunk_size, 16384] FP8
+
+  // Independent LoRA intermediate scratch (allocated only if LoRAs loaded)
+  gpu::DeviceBuffer<__nv_bfloat16> lora_h_bf16;      // [max_total_tokens, 4 * max_r]
+  gpu::DeviceBuffer<std::uint8_t> lora_h_fp8;        // [max_total_tokens, max_r]
+  gpu::DeviceBuffer<float> lora_h_fp8_scales;        // [max_total_tokens]
+  gpu::DeviceBuffer<std::uint8_t> lora_h_nv4_packed; // [3 * max_total_tokens * (max_r / 2)]
+  gpu::DeviceBuffer<std::uint8_t> lora_h_nv4_blk;    // [3 * (max_r / 128) * rows_even * 8]
+  gpu::DeviceBuffer<float> lora_h_nv4_row_scales;    // [3 * max_total_tokens]
 
   // Timestep / modulation / patchify buffers
   gpu::DeviceBuffer<__nv_bfloat16> t_emb;     // [256]
@@ -135,13 +148,18 @@ private:
     gpu::DeviceBuffer<__nv_bfloat16> postnorm; // 1 + scale pre-folded!
     gpu::DeviceBuffer<__nv_bfloat16> qnorm;    // 1 + scale pre-folded!
     gpu::DeviceBuffer<__nv_bfloat16> knorm;    // 1 + scale pre-folded!
-    gpu::Nvfp4PreparedWeight w_q;
-    gpu::Nvfp4PreparedWeight w_k;
-    gpu::Nvfp4PreparedWeight w_v;
-    gpu::Nvfp4PreparedWeight w_gate;
-    gpu::Nvfp4PreparedWeight w_o;
-    gpu::Nvfp4PreparedWeight w_gate_up;
-    gpu::Nvfp4PreparedWeight w_down;
+    gpu::Nvfp4PreparedWeight w_q;              // W4A8
+    gpu::Nvfp4PreparedWeight w_k;              // W4A8
+    gpu::Nvfp4PreparedWeight w_v;              // W4A8
+    gpu::Nvfp4PreparedWeight w_gate;           // W4A8
+    gpu::Nvfp4PreparedWeight w_o;              // W4A8
+    gpu::Nvfp4PreparedWeight w_gate_mlp;       // W4A8
+    gpu::Nvfp4PreparedWeight w_up_mlp;         // W4A8
+    gpu::Nvfp4PreparedWeight w_down;           // W4A8
+    Nvfp4LoraGroup<4> lora_qkvg;
+    Nvfp4LoraLayer lora_o;
+    Nvfp4LoraGroup<2> lora_gu;
+    Nvfp4LoraLayer lora_down;
   };
 
   struct SingleBlockWeights {
@@ -150,26 +168,36 @@ private:
     gpu::DeviceBuffer<__nv_bfloat16> postnorm; // 1 + scale pre-folded!
     gpu::DeviceBuffer<__nv_bfloat16> qnorm;    // 1 + scale pre-folded!
     gpu::DeviceBuffer<__nv_bfloat16> knorm;    // 1 + scale pre-folded!
-    gpu::Nvfp4PreparedWeight w_q;
-    gpu::Nvfp4PreparedWeight w_k;
-    gpu::Nvfp4PreparedWeight w_v;
-    gpu::Nvfp4PreparedWeight w_gate;
-    gpu::Nvfp4PreparedWeight w_o;
-    gpu::Nvfp4PreparedWeight w_gate_up;
-    gpu::Nvfp4PreparedWeight w_down;
+    gpu::Nvfp4PreparedWeight w_q;              // W4A4
+    gpu::Nvfp4PreparedWeight w_k;              // W4A4
+    gpu::Nvfp4PreparedWeight w_v;              // W4A4
+    gpu::Nvfp4PreparedWeight w_gate;           // W4A8 (full_precision_matrix_mult)
+    gpu::Nvfp4PreparedWeight w_o;              // W4A8 (full_precision_matrix_mult)
+    gpu::Nvfp4PreparedWeight w_gate_mlp;       // W4A4
+    gpu::Nvfp4PreparedWeight w_up_mlp;         // W4A4
+    gpu::Nvfp4PreparedWeight w_down;           // W4A8 (full_precision_matrix_mult)
+    Nvfp4LoraGroup<4> lora_qkvg;
+    Nvfp4LoraLayer lora_o;
+    Nvfp4LoraGroup<2> lora_gu;
+    Nvfp4LoraLayer lora_down;
   };
 
   void run_txtfusion_block(cudaStream_t stream, const TxtFusionBlockWeights &blk,
                            __nv_bfloat16 *x, int batch, int seq_len,
                            __nv_bfloat16 *q_buf, __nv_bfloat16 *k_buf,
                            __nv_bfloat16 *v_buf, __nv_bfloat16 *gate_buf,
-                           __nv_bfloat16 *out_buf, __nv_bfloat16 *mlp_buf,
+                           __nv_bfloat16 *out_buf, __nv_bfloat16 *mlp_gate_buf,
+                           __nv_bfloat16 *mlp_up_buf,
+                           __nv_bfloat16 *lora_h_bf16,
+                           std::uint8_t *lora_h_fp8, float *lora_h_scales,
                            gpu::QuantizedActView act_2560,
                            gpu::QuantizedActView act_6912,
                            const gpu::AttentionWorkspace &attn_ws) const;
 
   DeviceId dev_;
   Krea2DiTConfig cfg_;
+  int max_txt_lora_rank_ = 0;
+  int max_dit_lora_rank_ = 0;
 
   // Patchify / Unpatchify / Timestep / TxtMLP (BF16)
   gpu::DeviceBuffer<__nv_bfloat16> first_w, first_b;

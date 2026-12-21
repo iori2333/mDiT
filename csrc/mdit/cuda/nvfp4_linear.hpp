@@ -126,6 +126,28 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
                                   __nv_bfloat16 *output, int rows,
                                   int in_features, int out_features);
 
+  // Prequantized NVFP4 GEMM accumulating in-place: output += X_act @ W^T.
+  static void linear_prequantized_add(cudaStream_t stream, Nvfp4ActMode mode,
+                                      QuantizedActView x_act,
+                                      const Nvfp4PreparedWeight &weights,
+                                      __nv_bfloat16 *output, int rows,
+                                      int in_features, int out_features);
+
+  // Fused Base + LoRA-B NVFP4 GEMM: output = X_act @ W^T + H_act @ B^T
+  // in a single kernel launch (writes output to HBM once, zero RMW traffic!).
+  static void linear_prequantized_with_lora(
+      cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+      const Nvfp4PreparedWeight &weights, QuantizedActView h_act,
+      const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
+      int rows, int in_features, int out_features);
+
+  // Direct W8A8 FP8 E4M3 x FP8 E4M3 -> FP32 acc -> BF16 GEMM (row-major W[N,K]).
+  static void linear_fp8_w8a8(cudaStream_t stream, const std::uint8_t *x_fp8,
+                              const float *x_row_scales,
+                              const std::uint8_t *w_fp8, float w_scale,
+                              __nv_bfloat16 *output, int rows, int in_features,
+                              int out_features);
+
   // Whether `ARCH` supports fusing `bias + GELU_tanh + activation quantization`
   // into the FFN up-projection GEMM epilogue for `mode`.
   static bool supports_fused_ffn_gelu(Nvfp4ActMode mode) noexcept;
@@ -164,5 +186,11 @@ prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
 void nvfp4_linear(cudaStream_t stream, const __nv_bfloat16 *input,
                   Nvfp4LinearWeightsView weights, __nv_bfloat16 *output,
                   int rows, int in_features, int out_features);
+
+// W8A8 FP8 E4M3 linear: Y[rows, out] = (X_fp8 * x_row_scales) @ (W_fp8 * w_scale)^T.
+void fp8_w8a8_linear(cudaStream_t stream, const std::uint8_t *x_fp8,
+                     const float *x_row_scales, const std::uint8_t *w_fp8,
+                     float w_scale, __nv_bfloat16 *output, int rows,
+                     int in_features, int out_features);
 
 } // namespace mdit::gpu

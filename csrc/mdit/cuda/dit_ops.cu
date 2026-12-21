@@ -561,6 +561,136 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
   }
 }
 
+template <bool HAS_RESIDUAL>
+__global__ void fused_rmsnorm_adaln_quant_dual_kernel(
+    __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ residual,
+    const __nv_bfloat16 *__restrict__ prev_gate,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ mod_scale,
+    const __nv_bfloat16 *__restrict__ mod_shift,
+    void *__restrict__ out_nv4_data,
+    std::uint8_t *__restrict__ out_nv4_block_scales,
+    float *__restrict__ out_nv4_row_scales, void *__restrict__ out_fp8_data,
+    float *__restrict__ out_fp8_row_scales, int rows, int hidden_dim,
+    float eps) {
+  extern __shared__ uint2 s_staged[];
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float inv_rms_shared;
+  __shared__ float nv4_scale_shared;
+  __shared__ float fp8_scale_shared;
+
+  const int vec_cols = hidden_dim >> 2;
+  const std::size_t row = blockIdx.x;
+  auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
+  const auto *res_v =
+      HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
+                   : nullptr;
+  const auto *pg_v =
+      HAS_RESIDUAL ? reinterpret_cast<const uint2 *>(prev_gate) : nullptr;
+  const auto *w_v = reinterpret_cast<const uint2 *>(norm_weight);
+  const auto *sc_v = reinterpret_cast<const uint2 *>(mod_scale);
+  const auto *sh_v = reinterpret_cast<const uint2 *>(mod_shift);
+
+  float sq_sum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+    float2 p0, p1;
+    load_bf16x4(x_v + col4, p0, p1);
+    if constexpr (HAS_RESIDUAL) {
+      float2 rp0, rp1;
+      load_bf16x4(res_v + col4, rp0, rp1);
+      if (pg_v != nullptr) {
+        float2 gp0, gp1;
+        load_bf16x4(pg_v + col4, gp0, gp1);
+        p0.x += rp0.x * gp0.x;
+        p0.y += rp0.y * gp0.y;
+        p1.x += rp1.x * gp1.x;
+        p1.y += rp1.y * gp1.y;
+      } else {
+        p0.x += rp0.x;
+        p0.y += rp0.y;
+        p1.x += rp1.x;
+        p1.y += rp1.y;
+      }
+      const uint2 updated = pack_bf16x4(p0, p1);
+      x_v[col4] = updated;
+      s_staged[col4] = updated;
+      load_bf16x4(&updated, p0, p1);
+    } else {
+      s_staged[col4] = x_v[col4];
+    }
+    sq_sum += p0.x * p0.x + p0.y * p0.y + p1.x * p1.x + p1.y * p1.y;
+  }
+  const float total_sq = BlockReduce(reduction).Sum(sq_sum);
+  if (threadIdx.x == 0) {
+    inv_rms_shared = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = inv_rms_shared;
+
+  float maximum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+    float2 p0, p1, wp0, wp1, scp0, scp1, shp0, shp1;
+    load_bf16x4(s_staged + col4, p0, p1);
+    load_bf16x4(w_v + col4, wp0, wp1);
+    load_bf16x4(sc_v + col4, scp0, scp1);
+    load_bf16x4(sh_v + col4, shp0, shp1);
+    p0.x = (1.0F + scp0.x) * (p0.x * inv_rms * wp0.x) + shp0.x;
+    p0.y = (1.0F + scp0.y) * (p0.y * inv_rms * wp0.y) + shp0.y;
+    p1.x = (1.0F + scp1.x) * (p1.x * inv_rms * wp1.x) + shp1.x;
+    p1.y = (1.0F + scp1.y) * (p1.y * inv_rms * wp1.y) + shp1.y;
+    s_staged[col4] = pack_bf16x4(p0, p1);
+    maximum = fmaxf(maximum, fmaxf(fabsf(p0.x), fabsf(p0.y)));
+    maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
+  }
+  const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    nv4_scale_shared = (row_max > 0.0F)
+                           ? (row_max / (FP8_E4M3_MAX * NVFP4_E2M1_MAX))
+                           : 1.0F;
+    fp8_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
+    out_nv4_row_scales[row] = nv4_scale_shared;
+    out_fp8_row_scales[row] = fp8_scale_shared;
+  }
+  __syncthreads();
+
+  const float s2 = nv4_scale_shared;
+  const float inv_6_s2 = 1.0F / (NVFP4_E2M1_MAX * s2);
+  const float inv_fp8 = 1.0F / fp8_scale_shared;
+  const int k128_groups = (hidden_dim + 127) >> 7;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  auto *out_u16 =
+      reinterpret_cast<std::uint16_t *>(out_nv4_data) + row * vec_cols;
+  auto *out_blk_u2 = reinterpret_cast<uint2 *>(out_nv4_block_scales);
+  auto *out_fp8_v =
+      reinterpret_cast<std::uint32_t *>(out_fp8_data) + row * vec_cols;
+
+  const int aligned_vec_cols = ((vec_cols + THREADS - 1) / THREADS) * THREADS;
+  for (int base = 0; base < aligned_vec_cols; base += THREADS) {
+    const int col4 = base + static_cast<int>(threadIdx.x);
+    const bool active = col4 < vec_cols;
+    float2 p0 = make_float2(0.0F, 0.0F);
+    float2 p1 = make_float2(0.0F, 0.0F);
+    if (active) {
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_fp8_v[col4] = quantize_fp8x4(p0, p1, inv_fp8);
+    }
+    std::uint8_t blk_scale = 0U;
+    const std::uint16_t packed4 =
+        quantize_nvfp4_group16(p0, p1, s2, inv_6_s2, blk_scale);
+    if (active) {
+      out_u16[col4] = packed4;
+    } else {
+      blk_scale = 0U;
+    }
+    const int k128_idx = (base >> 5) + warp;
+    if (k128_idx < k128_groups) {
+      store_nvfp4_k128_scales(out_blk_u2, k128_idx, row,
+                              static_cast<std::size_t>(rows), blk_scale);
+    }
+  }
+}
+
 template <ActFormat FORMAT>
 __global__ void fused_swiglu_quant_kernel(
     const __nv_bfloat16 *__restrict__ gate_up, void *__restrict__ out_data,
@@ -641,6 +771,214 @@ __global__ void fused_swiglu_quant_kernel(
         store_nvfp4_k128_scales(out_blk_u2, k128_idx, row,
                                 static_cast<std::size_t>(rows), blk_scale);
       }
+    }
+  }
+}
+
+template <ActFormat FORMAT>
+__global__ void fused_swiglu_quant_split_kernel(
+    const __nv_bfloat16 *__restrict__ gate,
+    const __nv_bfloat16 *__restrict__ up, void *__restrict__ out_data,
+    std::uint8_t *__restrict__ out_block_scales,
+    float *__restrict__ out_row_scales, int rows, int mlp_dim) {
+  extern __shared__ uint2 s_staged[];
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float row_scale_shared;
+
+  const int vec_cols = mlp_dim >> 2;
+  const std::size_t row = blockIdx.x;
+  const auto *gate_v = reinterpret_cast<const uint2 *>(gate) + row * vec_cols;
+  const auto *up_v = reinterpret_cast<const uint2 *>(up) + row * vec_cols;
+
+  float maximum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+    float2 gp0, gp1, up0, up1;
+    load_bf16x4(gate_v + col4, gp0, gp1);
+    load_bf16x4(up_v + col4, up0, up1);
+    float2 y0 = make_float2(silu_f32(gp0.x) * up0.x, silu_f32(gp0.y) * up0.y);
+    float2 y1 = make_float2(silu_f32(gp1.x) * up1.x, silu_f32(gp1.y) * up1.y);
+    s_staged[col4] = pack_bf16x4(y0, y1);
+    maximum = fmaxf(maximum, fmaxf(fabsf(y0.x), fabsf(y0.y)));
+    maximum = fmaxf(maximum, fmaxf(fabsf(y1.x), fabsf(y1.y)));
+  }
+  const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    if constexpr (FORMAT == ActFormat::FP8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
+    } else {
+      row_scale_shared = (row_max > 0.0F)
+                             ? (row_max / (FP8_E4M3_MAX * NVFP4_E2M1_MAX))
+                             : 1.0F;
+    }
+    out_row_scales[row] = row_scale_shared;
+  }
+  __syncthreads();
+
+  if constexpr (FORMAT == ActFormat::FP8) {
+    const float inv_s = 1.0F / row_scale_shared;
+    auto *out_v =
+        reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
+    for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+      float2 p0, p1;
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_v[col4] = quantize_fp8x4(p0, p1, inv_s);
+    }
+  } else {
+    const float s2 = row_scale_shared;
+    const float inv_6_s2 = 1.0F / (NVFP4_E2M1_MAX * s2);
+    const int k128_groups = (mlp_dim + 127) >> 7;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    auto *out_u16 =
+        reinterpret_cast<std::uint16_t *>(out_data) + row * vec_cols;
+    auto *out_blk_u2 = reinterpret_cast<uint2 *>(out_block_scales);
+    const int aligned_vec_cols = ((vec_cols + THREADS - 1) / THREADS) * THREADS;
+    for (int base = 0; base < aligned_vec_cols; base += THREADS) {
+      const int col4 = base + static_cast<int>(threadIdx.x);
+      const bool active = col4 < vec_cols;
+      float2 p0 = make_float2(0.0F, 0.0F);
+      float2 p1 = make_float2(0.0F, 0.0F);
+      if (active) {
+        load_bf16x4(s_staged + col4, p0, p1);
+      }
+      std::uint8_t blk_scale = 0U;
+      const std::uint16_t packed4 =
+          quantize_nvfp4_group16(p0, p1, s2, inv_6_s2, blk_scale);
+      if (active) {
+        out_u16[col4] = packed4;
+      } else {
+        blk_scale = 0U;
+      }
+      const int k128_idx = (base >> 5) + warp;
+      if (k128_idx < k128_groups) {
+        store_nvfp4_k128_scales(out_blk_u2, k128_idx, row,
+                                static_cast<std::size_t>(rows), blk_scale);
+      }
+    }
+  }
+}
+
+__global__ void split_quantize_rows_fp8_kernel(
+    const __nv_bfloat16 *__restrict__ src_bf16,
+    std::uint8_t *__restrict__ dst_fp8_base,
+    float *__restrict__ dst_scales_base, int rows, int total_splits,
+    int split_begin, int split_cols) {
+  constexpr int Q_THREADS = 64;
+  using BlockReduce = cub::BlockReduce<float, Q_THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float row_scale_shared;
+
+  const std::size_t row = blockIdx.x;
+  const int s_out = static_cast<int>(blockIdx.y);
+  const int s_in = split_begin + s_out;
+  const int vec_cols = split_cols >> 2;
+  const std::size_t total_vec_cols =
+      static_cast<std::size_t>(total_splits) * static_cast<std::size_t>(vec_cols);
+  const auto *in_v = reinterpret_cast<const uint2 *>(src_bf16) +
+                     row * total_vec_cols +
+                     static_cast<std::size_t>(s_in) * vec_cols;
+
+  float maximum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += Q_THREADS) {
+    float2 p0, p1;
+    load_bf16x4(in_v + col4, p0, p1);
+    maximum = fmaxf(maximum, fmaxf(fabsf(p0.x), fabsf(p0.y)));
+    maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
+  }
+  const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
+    dst_scales_base[static_cast<std::size_t>(s_out) * rows + row] =
+        row_scale_shared;
+  }
+  __syncthreads();
+  const float inv_s = 1.0F / row_scale_shared;
+  auto *out_v = reinterpret_cast<std::uint32_t *>(
+                    dst_fp8_base +
+                    static_cast<std::size_t>(s_out) * rows * split_cols) +
+                row * vec_cols;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += Q_THREADS) {
+    float2 p0, p1;
+    load_bf16x4(in_v + col4, p0, p1);
+    out_v[col4] = quantize_fp8x4(p0, p1, inv_s);
+  }
+}
+
+__global__ void split_quantize_rows_nvfp4_kernel(
+    const __nv_bfloat16 *__restrict__ src_bf16,
+    std::uint8_t *__restrict__ dst_packed_base,
+    std::uint8_t *__restrict__ dst_blk_scales_base,
+    float *__restrict__ dst_row_scales_base, int rows, int total_splits,
+    int split_begin, int split_cols) {
+  constexpr int Q_THREADS = 64;
+  using BlockReduce = cub::BlockReduce<float, Q_THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float row_scale_2_shared;
+
+  const std::size_t row = blockIdx.x;
+  const int s_out = static_cast<int>(blockIdx.y);
+  const int s_in = split_begin + s_out;
+  const int vec_cols = split_cols >> 2;
+  const int k128_groups = split_cols >> 7;
+  const std::size_t rows_even =
+      (static_cast<std::size_t>(rows) + 1U) & ~static_cast<std::size_t>(1U);
+  const std::size_t total_vec_cols =
+      static_cast<std::size_t>(total_splits) * static_cast<std::size_t>(vec_cols);
+  const auto *in_v = reinterpret_cast<const uint2 *>(src_bf16) +
+                     row * total_vec_cols +
+                     static_cast<std::size_t>(s_in) * vec_cols;
+
+  float maximum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += Q_THREADS) {
+    float2 p0, p1;
+    load_bf16x4(in_v + col4, p0, p1);
+    maximum = fmaxf(maximum, fmaxf(fabsf(p0.x), fabsf(p0.y)));
+    maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
+  }
+  const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    row_scale_2_shared = (row_max > 0.0F)
+                             ? (row_max / (FP8_E4M3_MAX * NVFP4_E2M1_MAX))
+                             : 1.0F;
+    dst_row_scales_base[static_cast<std::size_t>(s_out) * rows + row] =
+        row_scale_2_shared;
+  }
+  __syncthreads();
+  const float s2 = row_scale_2_shared;
+  const float inv_6_s2 = 1.0F / (NVFP4_E2M1_MAX * s2);
+
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  auto *out_u16 =
+      reinterpret_cast<std::uint16_t *>(
+          dst_packed_base +
+          static_cast<std::size_t>(s_out) * rows * (split_cols >> 1)) +
+      row * vec_cols;
+  auto *out_blk_u2 = reinterpret_cast<uint2 *>(
+      dst_blk_scales_base + static_cast<std::size_t>(s_out) *
+                                static_cast<std::size_t>(k128_groups) *
+                                rows_even * 8U);
+
+  const int aligned_vec_cols = ((vec_cols + Q_THREADS - 1) / Q_THREADS) * Q_THREADS;
+  for (int base = 0; base < aligned_vec_cols; base += Q_THREADS) {
+    const int col4 = base + static_cast<int>(threadIdx.x);
+    const bool active = col4 < vec_cols;
+    float2 p0 = make_float2(0.0F, 0.0F);
+    float2 p1 = make_float2(0.0F, 0.0F);
+    if (active) {
+      load_bf16x4(in_v + col4, p0, p1);
+    }
+    std::uint8_t blk_scale = 0U;
+    const std::uint16_t packed4 =
+        quantize_nvfp4_group16(p0, p1, s2, inv_6_s2, blk_scale);
+    if (active) {
+      out_u16[col4] = packed4;
+    } else {
+      blk_scale = 0U;
+    }
+    const int k128_idx = (base >> 5) + warp;
+    if (k128_idx < k128_groups) {
+      store_nvfp4_k128_scales(out_blk_u2, k128_idx, row,
+                              static_cast<std::size_t>(rows), blk_scale);
     }
   }
 }
@@ -1238,6 +1576,32 @@ void fused_rmsnorm_quant(cudaStream_t stream, ActFormat format,
       norm_weight, nullptr, nullptr, out_act, rows, hidden_dim, eps);
 }
 
+void fused_residual_rmsnorm_adaln_quant_dual(
+    cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
+    const __nv_bfloat16 *prev_gate, const __nv_bfloat16 *norm_weight,
+    const __nv_bfloat16 *mod_scale, const __nv_bfloat16 *mod_shift,
+    QuantizedActView out_nvfp4, QuantizedActView out_fp8, int rows,
+    int hidden_dim, float eps) {
+  const std::size_t smem_bytes =
+      static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
+  auto *nv4_blk = static_cast<std::uint8_t *>(out_nvfp4.block_scales);
+  if (residual != nullptr) {
+    fused_rmsnorm_adaln_quant_dual_kernel<true>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            x, residual, prev_gate, norm_weight, mod_scale, mod_shift,
+            out_nvfp4.data, nv4_blk, out_nvfp4.row_scales, out_fp8.data,
+            out_fp8.row_scales, rows, hidden_dim, eps);
+  } else {
+    fused_rmsnorm_adaln_quant_dual_kernel<false>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            x, nullptr, nullptr, norm_weight, mod_scale, mod_shift,
+            out_nvfp4.data, nv4_blk, out_nvfp4.row_scales, out_fp8.data,
+            out_fp8.row_scales, rows, hidden_dim, eps);
+  }
+  check_cuda(cudaPeekAtLastError(),
+             "Launch fused_rmsnorm_adaln_quant_dual_kernel");
+}
+
 void gated_residual_add_bf16(cudaStream_t stream, __nv_bfloat16 *x,
                              const __nv_bfloat16 *out,
                              const __nv_bfloat16 *gate, int rows,
@@ -1272,6 +1636,63 @@ void fused_swiglu_quant(cudaStream_t stream, ActFormat format,
     throw std::invalid_argument("Unsupported ActFormat for fused_swiglu_quant");
   }
   check_cuda(cudaPeekAtLastError(), "Launch fused_swiglu_quant_kernel");
+}
+
+void fused_swiglu_quant_split(cudaStream_t stream, ActFormat format,
+                              const __nv_bfloat16 *gate,
+                              const __nv_bfloat16 *up, QuantizedActView out_act,
+                              int rows, int mlp_dim) {
+  const std::size_t smem_bytes =
+      static_cast<std::size_t>(mlp_dim) * sizeof(__nv_bfloat16);
+  auto *blk = static_cast<std::uint8_t *>(out_act.block_scales);
+  if (format == ActFormat::NVFP4) {
+    fused_swiglu_quant_split_kernel<ActFormat::NVFP4>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            gate, up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
+  } else if (format == ActFormat::FP8) {
+    fused_swiglu_quant_split_kernel<ActFormat::FP8>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            gate, up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
+  } else {
+    throw std::invalid_argument(
+        "Unsupported ActFormat for fused_swiglu_quant_split");
+  }
+  check_cuda(cudaPeekAtLastError(), "Launch fused_swiglu_quant_split_kernel");
+}
+
+void split_quantize_rows_fp8(cudaStream_t stream, const __nv_bfloat16 *src_bf16,
+                             std::uint8_t *dst_fp8_base,
+                             float *dst_scales_base, int rows, int total_splits,
+                             int split_begin, int split_count, int split_cols) {
+  if ((split_cols % 4) != 0) {
+    throw std::invalid_argument(
+        "split_quantize_rows_fp8 requires split_cols % 4 == 0.");
+  }
+  const dim3 grid(static_cast<unsigned int>(rows),
+                  static_cast<unsigned int>(split_count));
+  split_quantize_rows_fp8_kernel<<<grid, 64, 0, stream>>>(
+      src_bf16, dst_fp8_base, dst_scales_base, rows, total_splits, split_begin,
+      split_cols);
+  check_cuda(cudaPeekAtLastError(), "Launch split_quantize_rows_fp8_kernel");
+}
+
+void split_quantize_rows_nvfp4(cudaStream_t stream,
+                               const __nv_bfloat16 *src_bf16,
+                               std::uint8_t *dst_packed_base,
+                               std::uint8_t *dst_blk_scales_base,
+                               float *dst_row_scales_base, int rows,
+                               int total_splits, int split_begin,
+                               int split_count, int split_cols) {
+  if ((split_cols % 128) != 0) {
+    throw std::invalid_argument(
+        "split_quantize_rows_nvfp4 requires split_cols % 128 == 0.");
+  }
+  const dim3 grid(static_cast<unsigned int>(rows),
+                  static_cast<unsigned int>(split_count));
+  split_quantize_rows_nvfp4_kernel<<<grid, 64, 0, stream>>>(
+      src_bf16, dst_packed_base, dst_blk_scales_base, dst_row_scales_base, rows,
+      total_splits, split_begin, split_cols);
+  check_cuda(cudaPeekAtLastError(), "Launch split_quantize_rows_nvfp4_kernel");
 }
 
 void per_head_rmsnorm_rope_inplace(cudaStream_t stream, __nv_bfloat16 *x,

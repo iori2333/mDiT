@@ -73,10 +73,12 @@ def _parse_comfy_workflow(workflow_path: Path, models_dir: Path) -> dict:
         elif ntype == "CLIPLoader":
             name = named.get("clip_name") or (vals[0] if vals else None)
             if name:
-                nvfp4 = models_dir / "text_encoders" / "qwen3vl_4b_nvfp4.safetensors"
-                out["text_encoder"] = str(
-                    nvfp4 if nvfp4.is_file() else (models_dir / "text_encoders" / name)
-                )
+                cand = models_dir / "text_encoders" / name
+                if cand.is_file():
+                    out["text_encoder"] = str(cand)
+                else:
+                    nvfp4 = models_dir / "text_encoders" / "qwen3vl_4b_nvfp4.safetensors"
+                    out["text_encoder"] = str(nvfp4)
         elif ntype == "CLIPTextEncode":
             text = named.get("text") or (vals[0] if vals else "")
             if text and not out["prompt"]:
@@ -117,7 +119,11 @@ def _resolve_recipe_models(args: argparse.Namespace) -> dict:
         "loras": [],
         "dit": str(models_dir / "diffusion_models" / "krea2_turbo_nvfp4.safetensors"),
         "vae": str(models_dir / "vae" / "qwen_image_vae.safetensors"),
-        "text_encoder": str(models_dir / "text_encoders" / "qwen3vl_4b_nvfp4.safetensors"),
+        "text_encoder": str(
+            models_dir / "text_encoders" / "qwen3vl_4b_fp8_scaled.safetensors"
+            if (models_dir / "text_encoders" / "qwen3vl_4b_fp8_scaled.safetensors").is_file()
+            else models_dir / "text_encoders" / "qwen3vl_4b_nvfp4.safetensors"
+        ),
     }
     if getattr(args, "workflow", None):
         wf_cfg = _parse_comfy_workflow(Path(args.workflow), models_dir)

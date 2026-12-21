@@ -1,7 +1,7 @@
 # mdit：静态文生图推理引擎设计文档（首发：SM120 / Krea 2 Turbo 4K）
 
 > **设计原则**：构建一套 **“高性能静态推理底座 + 可复用单模型组件 + Workflow 特化静态 Recipe”** 的纯 C++20/CUDA 文生图推理引擎（Python 仅做轻量 CLI、纯 Python BPE Tokenizer、权重导出编排与标准库 HTTP+SSE 服务，通过 `nanobind` + `scikit-build-core` 接入），零 PyTorch / 零 CUTLASS 运行时依赖。
-> **当前范围**：首期聚焦 **NVIDIA Blackwell SM120（`sm_120a`，RTX 5060 Ti 16 GB）** 与 **Krea 2 Turbo 4K** 端到端垂直打穿；推理侧直接消费标准 **ComfyUI `.safetensors` 权重**（DiT 与 Qwen3-VL-4B 统一采用 NVFP4，支持启动时动态指定任意 `0..N` 个 LoRA）；同时内置 **`mdit export`** 命令，可在 GPU 上将 BF16/FP8 源权重（如 Qwen3-VL-4B）自动导出为标准 ComfyUI NVFP4 `.safetensors`；Recipe 层将模型/LoRA 拓扑与单次生成参数解耦，对外提供 `mdit generate` 一次性 CLI 与 `mdit serve` HTTP JSON + SSE 流式进度 API 服务。
+> **当前范围**：首期聚焦 **NVIDIA Blackwell SM120（`sm_120a`，RTX 5060 Ti 16 GB）** 与 **Krea 2 Turbo 4K** 端到端垂直打穿；推理侧直接消费标准 **ComfyUI `.safetensors` 权重**（DiT 原生 NVFP4 + 官方 `full_precision_matrix_mult` 混合 `W4A4`/`W4A8`，Qwen3-VL-4B 原生 `W8A8` FP8 并兼容 NVFP4，支持启动时动态指定任意 `0..N` 个 LoRA 并以独立均衡 NVFP4 旁路直接融合进主 GEMM K-loop）；同时内置 **`mdit export`** 命令，支持在 GPU 上将 BF16/FP8 源权重导出为标准 ComfyUI NVFP4 `.safetensors`；Recipe 层将模型/LoRA 拓扑与单次生成参数解耦，对外提供 `mdit generate` 一次性 CLI 与 `mdit serve` HTTP JSON + SSE 流式进度 API 服务。
 
 ---
 
@@ -17,14 +17,12 @@
 ### 1.2 ComfyUI 基线与当前 `mdit` 4K 实测对比
 基准配置：原生 4K `3840×2160`，8 steps，Euler + simple，`shift=1.15`，`cfg=1.0`，6 个 LoRA，`L ≈ 32,700` tokens，28 层 `C=6144, H_q=48, H_kv=12, D=128, M=16384`：
 
-| 指标 | ComfyUI 基线 | `mdit` 当前实现（W4A4 + FP8 FA2） | 相对提速 |
+| 指标 | ComfyUI 基线 | `mdit` 当前实现（混合 W4A4/W4A8 + 融合 LoRA + W8A8 TE） | 相对提速 |
 | --- | ---: | ---: | ---: |
-| **DiT 8 步去噪总计** | `219.00 s`（首步 `41.27 s`，稳态 `27.50 s/it`） | **`68.20 s`**（稳态 **`8.53 s/it`**） | **3.22×** |
-| **冷启动端到端（含模型加载 + 6 LoRA + PNG）** | `259.14 s` | **`80.63 s`** | **3.21×** |
-| **热态计算耗时（DiT + VAE + TE）** | — | **`70.57 s`** | — |
-| **关键算子 `ncu` 实测** | — | NVFP4 W4A4 GEMM **`289–304 TFLOPS`**；SM120 FP8→FP16 GQA Gated FA2 **`162.55 TFLOPS`**（`161.67 ms`，Tensor Pipe Active `81.60%`，内循环 0 spill） | — |
-
-> 注：当前版本在速度上已达标，但经与 ComfyUI 参考图定量对比，发现了若干可定位的精度损失（详见第 7 节），将作为下一阶段精度-性能平衡优化的重点。
+| **DiT 8 步去噪总计** | `219.00 s`（首步 `41.27 s`，稳态 `27.50 s/it`） | **`80.98 s`**（稳态 **`10.12 s/it`**） | **2.70×** |
+| **冷启动端到端（含加载 + 6 LoRA + PNG）** | `259.14 s` | **`92.10 s`**（`load+lora=6.83 s`） | **2.81×** |
+| **热态 `dit_resident` 端到端（+PNG）** | — | **`~84.7 s`** | **3.06×** |
+| **关键算子 `ncu` 实测** | — | `W4A4` GEMM **`289–325 TFLOPS`**；`W4A8` GEMM **`171–174 TFLOPS`**（Compute SOL `85–86%`）；SM120 FP8→FP16 GQA Gated FA2 **Compute SOL `82.6%`**（内循环 0 spill） | — |
 
 ---
 
@@ -95,13 +93,13 @@ mdit/
 
 ## 3. 核心 SM120 算子实现
 
-### 3.1 NVFP4 Tensor Core GEMM（`csrc/mdit/cuda/arch/sm120/nvfp4_linear.cu`）
-- **SM120a 原生指令**（`mma.cuh`）：直接通过 inline PTX 调度 `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3` 与 `cvt.rn.f16x2.e2m1x2`。
-- **三种精度模式并存**：
-  - `W4A4`：4-bit NVFP4 权重 × 4-bit NVFP4 动态激活（16 元素 E4M3 块缩放 + 行级 FP32 缩放），在 Krea 2 4K 形状上实测 **`289–304 TFLOPS`**。
-  - `W4A8`：4-bit NVFP4 权重 × 8-bit FP8 E4M3 激活（支持 FP16/FP32 累加）。
-  - `W4A16`：4-bit NVFP4 权重在线反量化 × BF16 激活（BF16 Tensor Core MMA + FP32 累加，零额外权重显存）。
-- **权重布局重排**：初始化加载期通过 GPU `repack` 将行优先打包权重与缩放因子整理为 SM120 Tensor Core 无冲突瓦片布局。
+### 3.1 SM120 量化 Tensor Core GEMM（`csrc/mdit/cuda/arch/sm120/nvfp4_linear.cu`）
+- **SM120a 原生指令**（`mma.cuh`）：直接通过 inline PTX 调度 `mma.sync.aligned.m16n8k64...e2m1.ue4m3`、`mma.sync.aligned.m16n8k32...e4m3.f16/f32` 与 `cvt.rn.f16x2.e2m1x2`。
+- **四种执行路径协同**：
+  - `W4A4`：用于 DiT 非敏感 5 层（`wq/wk/wv/mlp.gate/mlp.up`），实测 **`289–325 TFLOPS`**。
+  - `W4A8`：用于 DiT 官方标记 `full_precision_matrix_mult: true` 的 3 个敏感层（`attn.gate/attn.wo/mlp.down`）、`txtfusion` 以及 `LoRA A` 投影，实测 **`171–174 TFLOPS`**（Compute SOL `85.3%–86.3%`），相对 W4A4 在重尾 SwiGLU 激活上 SNR 提升 **+11 dB**。
+  - **K-loop 融合 `Base + LoRA-B`（`nvfp4_w4a4_lora_sm120_kernel` / `nvfp4_w4a8_fp16acc_lora_sm120_kernel`）**：在同一个 CTA 寄存器内先跑完 2~4 个 `LoRA B` K-tile 并按 `(h_scale * b_scale_2) / (x_scale * w_scale_2)` 重缩放到基座标尺，再直接累加主权重 K-loop，**每层只写 1 次 BF16 输出到 HBM**，彻底消除独立 `LoRA B add` 的 BF16 RMW 带宽墙。
+  - `W8A8`（`fp8_w8a8_sm120_kernel`，FP32 累加）：直接消费 row-major FP8 权重（免重排），用于 Qwen3-VL-4B 官方 `fp8_scaled` 权重，实现零权重定量损失的文本编码。
 
 ### 3.2 SM120 FP8→FP16 原生 GQA Gated FlashAttention-2（`csrc/mdit/cuda/arch/sm120/flash_attention.cu`）
 - **原生 GQA**：内核内部按 `kv_head = head / gqa_ratio` 直接索引 K/V，4K 下 Krea 2（`48:12` GQA）的 FP8 KV 工作区仅占用 **`~100 MB`**（相比展开的 BF16 KV 节省 8× 显存与带宽）。
@@ -161,10 +159,9 @@ mdit/
 
 ---
 
-## 7. 已知精度问题与下一阶段优化方向
+## 7. 精度-性能协同设计要点与后续扩展方向
 
-通过与 ComfyUI 原生 4K 输出的定量对比，当前初版追求极限吞吐时引入了三处明确的精度退化（已全部定位）：
-
-1. **LoRA Round-to-Nearest NVFP4 重定量擦除**：6 个风格/光影 LoRA 单层相对幅值仅 `0.25%–3.24%`，远小于 NVFP4 4-bit 步长，RN 重定量导致联合保留率仅剩 `19%–28%`（单 LoRA 甚至低至 `0%–4%`）。后续需评估 **精确 BF16 低秩旁路（`y += (x @ A^T) @ B^T`）**、**Stochastic Rounding** 或混合方案。
-2. **未遵守权重元数据中的 `full_precision_matrix_mult: true`**：`krea2_turbo_nvfp4.safetensors` 明确标记每层的 `attn.gate`、`attn.wo`、`mlp.down`（含 `txtfusion`）应避免 W4A4 激活量化，而当前统一使用了 W4A4（且 `attn.wo` 前叠加了固定 `FIXED_S2=0.125` 的融合 NVFP4 epilogue）。需评估在这 3 层切换为 `W4A16` 或 `W4A8` 的画质与吞吐平衡。
-3. **文本侧（Qwen3-VL 与 `txtfusion`）W4A4 激活量化**：Stage 1 + `txtfusion` 单图仅执行一次（总计 ~40 ms），切回 `W4A16`（BF16 激活）几乎零耗时代价即可大幅恢复长 prompt 语义保真度；另需对照评估 DiT Attention 中 FP8 QKV 与 BF16 Attention 的细节差异。
+1. **避免 LoRA 合并重定量擦除**：实测 6 个风格/光影 LoRA 单层相对幅值仅 `0.25%–3.24%`，直接合并进主权重并做 Round-to-Nearest NVFP4 重定量会抹掉 `72%–81%` 的增量。`mdit` 改为**保持官方 NVFP4 基座原样不动**，在 GPU 加载期将 `0..N` 个 LoRA 按 `rms(A_i) = 1.0` 均衡、16-col 块对齐为独立 NVFP4 旁路，并通过 K-loop 融合直接并入主 GEMM（`cos = 0.997`，6 LoRA 仅占 `~450 MB` 显存，且彻底消除 RMW 带宽墙）。
+2. **遵守权重元数据敏感层策略**：对 `krea2_turbo_nvfp4.safetensors` 中标记 `full_precision_matrix_mult: true` 的 `attn.gate`、`attn.wo`、`mlp.down` 启用 `W4A8`（FA2 改输出 BF16→FP8），在保留其余 5 层 `W4A4` 高吞吐的同时将敏感层 SNR 提升 `+11 dB`。
+3. **文本编码器无损 `W8A8`**：Qwen3-VL-4B 默认直接消费官方 `qwen3vl_4b_fp8_scaled.safetensors` 走 SM120 `W8A8`（FP32 累加，同时保留 NVFP4 `W4A8` 回退）。
+4. **后续可选优化**：如需进一步提速，可支持加载期对多 LoRA 做可选 SVD 压缩（实测 `rank 224 → 128` 保留 `99.85%` 能量，可再省 `~1.4 s` 与一半 LoRA 显存），以及面向原生 4K 的可选块稀疏 Attention。

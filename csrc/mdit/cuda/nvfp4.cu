@@ -288,6 +288,83 @@ __global__ void cast_f32_to_bf16_kernel(const float *__restrict__ src,
   }
 }
 
+template <typename T>
+__device__ __forceinline__ float load_as_f32(const T *ptr, std::size_t idx);
+
+template <>
+__device__ __forceinline__ float load_as_f32<__half>(const __half *ptr,
+                                                     std::size_t idx) {
+  return __half2float(ptr[idx]);
+}
+
+template <>
+__device__ __forceinline__ float
+load_as_f32<__nv_bfloat16>(const __nv_bfloat16 *ptr, std::size_t idx) {
+  return __bfloat162float(ptr[idx]);
+}
+
+template <>
+__device__ __forceinline__ float load_as_f32<float>(const float *ptr,
+                                                    std::size_t idx) {
+  return ptr[idx];
+}
+
+template <typename T>
+__global__ void reduce_sum_sq_kernel(const T *__restrict__ src,
+                                     std::size_t count,
+                                     double *__restrict__ out_sum_sq) {
+  double local = 0.0;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * THREADS;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+       i < count; i += stride) {
+    const double v = static_cast<double>(load_as_f32(src, i));
+    local += v * v;
+  }
+  using BlockReduce = cub::BlockReduce<double, THREADS>;
+  __shared__ BlockReduce::TempStorage temp;
+  const double blk = BlockReduce(temp).Sum(local);
+  if (threadIdx.x == 0 && blk > 0.0) {
+    atomicAdd(out_sum_sq, blk);
+  }
+}
+
+template <typename T>
+__global__ void scatter_balanced_lora_a_kernel(
+    const T *__restrict__ src_a, float *__restrict__ dst_a_f32,
+    const double *__restrict__ d_sum_sq, std::size_t count,
+    std::size_t dst_elem_offset) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= count) {
+    return;
+  }
+  const float rms = static_cast<float>(sqrt(*d_sum_sq / static_cast<double>(count)));
+  const float mul = (rms > 1.0e-12F) ? (1.0F / rms) : 0.0F;
+  dst_a_f32[dst_elem_offset + idx] = load_as_f32(src_a, idx) * mul;
+}
+
+template <typename T>
+__global__ void scatter_balanced_lora_b_kernel(
+    const T *__restrict__ src_b, float *__restrict__ dst_b_f32,
+    const double *__restrict__ d_sum_sq, std::size_t a_count, int out_features,
+    int rank, int dst_padded_rank, int dst_col_off, float scale) {
+  const std::size_t total =
+      static_cast<std::size_t>(out_features) * static_cast<std::size_t>(rank);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const float rms =
+      static_cast<float>(sqrt(*d_sum_sq / static_cast<double>(a_count)));
+  const float mul = (rms > 1.0e-12F) ? (scale * rms) : 0.0F;
+  const int o = static_cast<int>(idx / static_cast<std::size_t>(rank));
+  const int r = static_cast<int>(idx % static_cast<std::size_t>(rank));
+  dst_b_f32[static_cast<std::size_t>(o) * dst_padded_rank + dst_col_off + r] =
+      load_as_f32(src_b, idx) * mul;
+}
+
 __global__ void nvfp4_error_stats_kernel(
     const float *__restrict__ ref_f32, const std::uint8_t *__restrict__ packed,
     const std::uint8_t *__restrict__ scales_e4m3, float scale_2,
@@ -601,6 +678,50 @@ void accumulate_loras_into_f32(cublasHandle_t blas, cudaStream_t stream,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                  "Accumulate LoRA delta into FP32 weight");
   }
+}
+
+void scatter_balanced_lora_gpu(cudaStream_t stream, WeightDType dtype,
+                               const void *d_src_a, const void *d_src_b,
+                               float *d_dst_a_f32, float *d_dst_b_f32,
+                               double *d_sum_sq, int rank, int in_features,
+                               int out_features, int dst_row_off,
+                               int dst_col_off, int dst_padded_rank,
+                               float scale) {
+  const std::size_t a_count =
+      static_cast<std::size_t>(rank) * static_cast<std::size_t>(in_features);
+  const std::size_t b_count =
+      static_cast<std::size_t>(out_features) * static_cast<std::size_t>(rank);
+  const std::size_t dst_a_off =
+      static_cast<std::size_t>(dst_row_off) * static_cast<std::size_t>(in_features);
+
+  check_cuda(cudaMemsetAsync(d_sum_sq, 0, sizeof(double), stream),
+             "Zero LoRA d_sum_sq");
+  const int red_blocks =
+      static_cast<int>(std::min<std::size_t>(256, (a_count + THREADS - 1) / THREADS));
+  const int a_grid = static_cast<int>((a_count + THREADS - 1) / THREADS);
+  const int b_grid = static_cast<int>((b_count + THREADS - 1) / THREADS);
+
+  auto launch = [&]<typename T>() {
+    reduce_sum_sq_kernel<T><<<red_blocks, THREADS, 0, stream>>>(
+        static_cast<const T *>(d_src_a), a_count, d_sum_sq);
+    scatter_balanced_lora_a_kernel<T><<<a_grid, THREADS, 0, stream>>>(
+        static_cast<const T *>(d_src_a), d_dst_a_f32, d_sum_sq, a_count,
+        dst_a_off);
+    scatter_balanced_lora_b_kernel<T><<<b_grid, THREADS, 0, stream>>>(
+        static_cast<const T *>(d_src_b), d_dst_b_f32, d_sum_sq, a_count,
+        out_features, rank, dst_padded_rank, dst_col_off, scale);
+  };
+
+  if (dtype == WeightDType::F16) {
+    launch.template operator()<__half>();
+  } else if (dtype == WeightDType::BF16) {
+    launch.template operator()<__nv_bfloat16>();
+  } else if (dtype == WeightDType::F32) {
+    launch.template operator()<float>();
+  } else {
+    throw std::invalid_argument("Unsupported LoRA dtype for GPU scatter.");
+  }
+  check_cuda(cudaPeekAtLastError(), "Launch scatter_balanced_lora_gpu");
 }
 
 Nvfp4QuantResult quantize_fp8_to_nvfp4_host(DeviceId device,

@@ -55,4 +55,15 @@ void nvfp4_linear(cudaStream_t stream, const __nv_bfloat16 *input,
   });
 }
 
+void fp8_w8a8_linear(cudaStream_t stream, const std::uint8_t *x_fp8,
+                     const float *x_row_scales, const std::uint8_t *w_fp8,
+                     float w_scale, __nv_bfloat16 *output, int rows,
+                     int in_features, int out_features) {
+  dispatch_gpu_arch(current_device_arch(), [&]<GpuArch ARCH>() {
+    Nvfp4ArchOps<ARCH>::linear_fp8_w8a8(stream, x_fp8, x_row_scales, w_fp8,
+                                        w_scale, output, rows, in_features,
+                                        out_features);
+  });
+}
+
 } // namespace mdit::gpu

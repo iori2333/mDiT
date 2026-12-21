@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -110,10 +111,12 @@ private:
   std::unordered_map<std::string, std::vector<LoraEntry>> entries_;
 };
 
-// Reusable scratch for weight loading + LoRA merging (discarded after load).
+// Reusable scratch for weight loading + LoRA assembly (discarded after load).
 struct WeightLoadScratch {
   gpu::DeviceBuffer<float> f32_w;
+  gpu::DeviceBuffer<float> f32_lora_a;
   gpu::DeviceBuffer<float> d_scale_2;
+  gpu::DeviceBuffer<double> d_sum_sq;
   gpu::DeviceBuffer<std::uint8_t> u8_tmp;
   gpu::DeviceBuffer<std::uint8_t> lora_buf;
   gpu::PinnedBuffer<std::byte> pinned_h2d;
@@ -152,5 +155,69 @@ load_nvfp4_concat2_linear(DeviceId dev, cublasHandle_t blas,
                           const std::string &base_key1, const LoraIndex *loras,
                           gpu::Nvfp4ActMode act_mode,
                           WeightLoadScratch &scratch);
+
+// Independent W4A8 NVFP4 LoRA bypass for a single projection:
+//   y += (x_fp8 @ A_nvfp4^T)_fp8 @ B_nvfp4^T
+struct Nvfp4LoraLayer {
+  gpu::Nvfp4PreparedWeight a; // [padded_rank, in_features] W4A8
+  gpu::Nvfp4PreparedWeight b; // [out_features, padded_rank] W4A8
+  int padded_rank = 0;        // multiple of 64 (0 if inactive)
+
+  bool empty() const noexcept { return padded_rank == 0; }
+  std::size_t allocated_bytes() const noexcept {
+    return a.allocated_bytes() + b.allocated_bytes();
+  }
+};
+
+// Fused-A independent W4A8 NVFP4 LoRA bypass for N projections sharing one
+// input x_fp8 (e.g. Q/K/V/Gate with N=4, or mlp.gate/up with N=2).
+template <std::size_t N> struct Nvfp4LoraGroup {
+  gpu::Nvfp4PreparedWeight a_fused;            // [N * padded_rank, in_features] W4A8
+  std::array<gpu::Nvfp4PreparedWeight, N> b;   // each [out_i, padded_rank] W4A8
+  std::array<bool, N> active{};
+  int padded_rank = 0;                         // per-target rank, multiple of 64
+
+  bool empty() const noexcept { return padded_rank == 0; }
+  std::size_t allocated_bytes() const noexcept {
+    std::size_t bytes = a_fused.allocated_bytes();
+    for (const auto &bw : b) {
+      bytes += bw.allocated_bytes();
+    }
+    return bytes;
+  }
+};
+
+Nvfp4LoraLayer load_nvfp4_lora_layer(DeviceId dev, cudaStream_t stream,
+                                     const std::string &base_key,
+                                     int in_features, int out_features,
+                                     gpu::Nvfp4ActMode b_mode,
+                                     const LoraIndex *loras,
+                                     WeightLoadScratch &scratch);
+
+Nvfp4LoraGroup<2>
+load_nvfp4_lora_group2(DeviceId dev, cudaStream_t stream,
+                       const std::array<std::string, 2> &base_keys,
+                       int in_features, const std::array<int, 2> &out_features,
+                       const std::array<gpu::Nvfp4ActMode, 2> &b_modes,
+                       const LoraIndex *loras, WeightLoadScratch &scratch);
+
+Nvfp4LoraGroup<4>
+load_nvfp4_lora_group4(DeviceId dev, cudaStream_t stream,
+                       const std::array<std::string, 4> &base_keys,
+                       int in_features, const std::array<int, 4> &out_features,
+                       const std::array<gpu::Nvfp4ActMode, 4> &b_modes,
+                       const LoraIndex *loras, WeightLoadScratch &scratch);
+
+// Direct pinned-DMA upload of a raw F8_E4M3 2D weight [out, in] + scalar scale.
+struct Fp8LinearWeight {
+  gpu::DeviceBuffer<std::uint8_t> weight; // [out_features, in_features] F8_E4M3
+  float scale = 1.0F;
+  std::size_t allocated_bytes() const noexcept { return weight.bytes(); }
+};
+
+Fp8LinearWeight load_fp8_linear(DeviceId dev, cudaStream_t stream,
+                                const SafeTensorsFile &st,
+                                const std::string &base_key,
+                                WeightLoadScratch &scratch);
 
 } // namespace mdit::models

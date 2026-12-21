@@ -10,11 +10,6 @@
 #include <vector>
 
 namespace mdit::models {
-namespace {
-
-constexpr int QWEN_LAYERS_TO_RUN = 35;
-
-} // namespace
 
 Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
                                cudaStream_t stream,
@@ -22,7 +17,9 @@ Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
                                Qwen3VLConfig cfg)
     : dev_(dev), cfg_(cfg), st_(safetensors_path) {
   gpu::DeviceGuard guard(dev_);
-  const auto act_mode = gpu::Nvfp4ActMode::W4A4;
+  const auto &probe = st_.meta("model.layers.0.self_attn.q_proj.weight");
+  use_fp8_w8a8_ = (probe.dtype == TensorDType::F8_E4M3);
+  const auto act_mode = gpu::Nvfp4ActMode::W4A8;
   WeightLoadScratch scratch;
   layers_.reserve(static_cast<std::size_t>(cfg_.num_layers_to_run));
 
@@ -35,26 +32,41 @@ Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
     lw.q_norm = load_bf16_tensor(dev_, stream, st_, p + ".self_attn.q_norm.weight");
     lw.k_norm = load_bf16_tensor(dev_, stream, st_, p + ".self_attn.k_norm.weight");
 
-    lw.w_q = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.q_proj",
-                               nullptr, act_mode, scratch);
-    lw.w_k = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.k_proj",
-                               nullptr, act_mode, scratch);
-    lw.w_v = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.v_proj",
-                               nullptr, act_mode, scratch);
-    lw.w_o = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.o_proj",
-                               nullptr, act_mode, scratch);
-    lw.w_gate_up = load_nvfp4_concat2_linear(
-        dev_, blas, stream, st_, p + ".mlp.gate_proj", p + ".mlp.up_proj",
-        nullptr, act_mode, scratch);
-    lw.w_down = load_nvfp4_linear(dev_, blas, stream, st_, p + ".mlp.down_proj",
-                                  nullptr, act_mode, scratch);
+    total_weight_bytes_ += lw.input_ln.bytes() + lw.post_attn_ln.bytes() +
+                           lw.q_norm.bytes() + lw.k_norm.bytes();
 
-    total_weight_bytes_ +=
-        lw.input_ln.bytes() + lw.post_attn_ln.bytes() + lw.q_norm.bytes() +
-        lw.k_norm.bytes() + lw.w_q.allocated_bytes() +
-        lw.w_k.allocated_bytes() + lw.w_v.allocated_bytes() +
-        lw.w_o.allocated_bytes() + lw.w_gate_up.allocated_bytes() +
-        lw.w_down.allocated_bytes();
+    if (use_fp8_w8a8_) {
+      lw.fp8_q = load_fp8_linear(dev_, stream, st_, p + ".self_attn.q_proj", scratch);
+      lw.fp8_k = load_fp8_linear(dev_, stream, st_, p + ".self_attn.k_proj", scratch);
+      lw.fp8_v = load_fp8_linear(dev_, stream, st_, p + ".self_attn.v_proj", scratch);
+      lw.fp8_o = load_fp8_linear(dev_, stream, st_, p + ".self_attn.o_proj", scratch);
+      lw.fp8_gate = load_fp8_linear(dev_, stream, st_, p + ".mlp.gate_proj", scratch);
+      lw.fp8_up = load_fp8_linear(dev_, stream, st_, p + ".mlp.up_proj", scratch);
+      lw.fp8_down = load_fp8_linear(dev_, stream, st_, p + ".mlp.down_proj", scratch);
+      total_weight_bytes_ +=
+          lw.fp8_q.allocated_bytes() + lw.fp8_k.allocated_bytes() +
+          lw.fp8_v.allocated_bytes() + lw.fp8_o.allocated_bytes() +
+          lw.fp8_gate.allocated_bytes() + lw.fp8_up.allocated_bytes() +
+          lw.fp8_down.allocated_bytes();
+    } else {
+      lw.w_q = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.q_proj",
+                                 nullptr, act_mode, scratch);
+      lw.w_k = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.k_proj",
+                                 nullptr, act_mode, scratch);
+      lw.w_v = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.v_proj",
+                                 nullptr, act_mode, scratch);
+      lw.w_o = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.o_proj",
+                                 nullptr, act_mode, scratch);
+      lw.w_gate_up = load_nvfp4_concat2_linear(
+          dev_, blas, stream, st_, p + ".mlp.gate_proj", p + ".mlp.up_proj",
+          nullptr, act_mode, scratch);
+      lw.w_down = load_nvfp4_linear(dev_, blas, stream, st_, p + ".mlp.down_proj",
+                                    nullptr, act_mode, scratch);
+      total_weight_bytes_ +=
+          lw.w_q.allocated_bytes() + lw.w_k.allocated_bytes() +
+          lw.w_v.allocated_bytes() + lw.w_o.allocated_bytes() +
+          lw.w_gate_up.allocated_bytes() + lw.w_down.allocated_bytes();
+    }
     layers_.push_back(std::move(lw));
   }
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL weight load");
@@ -75,11 +87,11 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   const int out_len = seq_len - strip_prefix;
   const int hidden = cfg_.hidden_size;
   const int inter = cfg_.intermediate_size;
-  const int q_dim = cfg_.num_heads * cfg_.head_dim;       // 4096
-  const int kv_dim = cfg_.num_kv_heads * cfg_.head_dim;   // 1024
+  const int q_dim = cfg_.num_heads * cfg_.head_dim;     // 4096
+  const int kv_dim = cfg_.num_kv_heads * cfg_.head_dim; // 1024
   const gpu::GpuArch arch = gpu::query_device_arch(dev_);
-  const gpu::Nvfp4ActMode mode = gpu::Nvfp4ActMode::W4A4;
-  const gpu::ActFormat act_fmt = gpu::nvfp4_act_format(arch, mode);
+  constexpr gpu::Nvfp4ActMode mode = gpu::Nvfp4ActMode::W4A8;
+  constexpr gpu::ActFormat act_fmt = gpu::ActFormat::FP8;
 
   // 1. CPU-mmap embed_tokens lookup -> upload [seq_len, hidden] BF16.
   const auto embed_bytes = st_.data("model.embed_tokens.weight");
@@ -108,10 +120,11 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   gpu::build_1d_rope_tables(stream, rope_cos.data(), rope_sin.data(), seq_len,
                             cfg_.head_dim, cfg_.rope_theta);
 
-  // 3. Allocate temporary activation buffers for Stage 1 (~15 MB total).
+  // 3. Allocate temporary activation buffers (~20 MB total).
   gpu::DeviceBuffer<__nv_bfloat16> q_buf(dev_, static_cast<std::size_t>(seq_len) * q_dim);
   gpu::DeviceBuffer<__nv_bfloat16> k_buf(dev_, static_cast<std::size_t>(seq_len) * kv_dim);
   gpu::DeviceBuffer<__nv_bfloat16> v_buf(dev_, static_cast<std::size_t>(seq_len) * kv_dim);
+  gpu::DeviceBuffer<__nv_bfloat16> attn_out_buf(dev_, static_cast<std::size_t>(seq_len) * q_dim);
   gpu::DeviceBuffer<__nv_bfloat16> o_buf(dev_, static_cast<std::size_t>(seq_len) * hidden);
   gpu::DeviceBuffer<__nv_bfloat16> gate_up_buf(
       dev_, static_cast<std::size_t>(seq_len) * inter * 2);
@@ -133,13 +146,11 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   gpu::AttentionWorkspace attn_ws{k_fp8.data(), k_sc.data(), v_fp8_t.data(),
                                   v_sc.data()};
 
-  // Output taps buffer: [out_len, 12, hidden] BF16 (direct layout for Krea2 txtfusion).
   constexpr int NUM_TAPS = 12;
   gpu::DeviceBuffer<__nv_bfloat16> taps_out(
       dev_, static_cast<std::size_t>(out_len) * NUM_TAPS * hidden);
 
   auto record_tap = [&](int tap_idx) {
-    // Copy each token's [hidden] slice into taps_out[tok, tap_idx, :] using 2D D2D copy.
     const __nv_bfloat16 *src_ptr =
         x.data() + static_cast<std::size_t>(strip_prefix) * hidden;
     __nv_bfloat16 *dst_ptr =
@@ -158,14 +169,28 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
         "Copy Qwen3-VL layer tap");
   };
 
-  auto linear_w4a4 = [&](const gpu::QuantizedActView &act,
-                         const gpu::Nvfp4PreparedWeight &w,
-                         __nv_bfloat16 *out, int in_f, int out_f) {
+  auto linear_w8a8 = [&](const gpu::QuantizedActView &act,
+                         const Fp8LinearWeight &w, __nv_bfloat16 *out, int in_f,
+                         int out_f) {
+    gpu::dispatch_gpu_arch(arch, [&]<gpu::GpuArch ARCH>() {
+      gpu::Nvfp4ArchOps<ARCH>::linear_fp8_w8a8(
+          stream, static_cast<const std::uint8_t *>(act.data), act.row_scales,
+          w.weight.data(), w.scale, out, seq_len, in_f, out_f);
+    });
+  };
+
+  auto linear_w4a8 = [&](const gpu::QuantizedActView &act,
+                         const gpu::Nvfp4PreparedWeight &w, __nv_bfloat16 *out,
+                         int in_f, int out_f) {
     gpu::dispatch_gpu_arch(arch, [&]<gpu::GpuArch ARCH>() {
       gpu::Nvfp4ArchOps<ARCH>::linear_prequantized(
           stream, mode, act, w, nullptr, out, seq_len, in_f, out_f);
     });
   };
+
+  __nv_bfloat16 *mlp_gate_buf = gate_up_buf.data();
+  __nv_bfloat16 *mlp_up_buf =
+      gate_up_buf.data() + static_cast<std::size_t>(seq_len) * inter;
 
   int next_tap = 0;
   for (int i = 0; i < cfg_.num_layers_to_run; ++i) {
@@ -174,15 +199,21 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     }
     const LayerWeights &lw = layers_[static_cast<std::size_t>(i)];
 
-    // Pre-attention RMSNorm + NVFP4 quant
+    // Pre-attention RMSNorm + FP8 quant
     gpu::fused_rmsnorm_quant(stream, act_fmt, x.data(), lw.input_ln.data(),
                              act_hidden.view(), seq_len, hidden,
                              cfg_.rms_norm_eps);
 
-    // Q, K, V projections
-    linear_w4a4(act_hidden.view(), lw.w_q, q_buf.data(), hidden, q_dim);
-    linear_w4a4(act_hidden.view(), lw.w_k, k_buf.data(), hidden, kv_dim);
-    linear_w4a4(act_hidden.view(), lw.w_v, v_buf.data(), hidden, kv_dim);
+    // Q, K, V projections (W8A8 FP8 or W4A8 NVFP4)
+    if (use_fp8_w8a8_) {
+      linear_w8a8(act_hidden.view(), lw.fp8_q, q_buf.data(), hidden, q_dim);
+      linear_w8a8(act_hidden.view(), lw.fp8_k, k_buf.data(), hidden, kv_dim);
+      linear_w8a8(act_hidden.view(), lw.fp8_v, v_buf.data(), hidden, kv_dim);
+    } else {
+      linear_w4a8(act_hidden.view(), lw.w_q, q_buf.data(), hidden, q_dim);
+      linear_w4a8(act_hidden.view(), lw.w_k, k_buf.data(), hidden, kv_dim);
+      linear_w4a8(act_hidden.view(), lw.w_v, v_buf.data(), hidden, kv_dim);
+    }
 
     // Per-head QK-norm + Split-Half 1D RoPE (K fused into FP8 FA2 layout)
     gpu::per_head_rmsnorm_rope_inplace(
@@ -196,35 +227,44 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     gpu::prequant_v_fp8(v_buf.data(), attn_ws, 1, seq_len, cfg_.num_kv_heads,
                         stream);
 
-    // Causal 4:1 GQA FlashAttention-2 -> fused NVFP4 output for W_o
-    gpu::flash_attention_d128_nvfp4(
-        q_buf.data(), nullptr, nullptr, nullptr,
-        reinterpret_cast<std::uint8_t *>(act_q.data.data()),
-        reinterpret_cast<std::uint8_t *>(act_q.block_scales.data()),
-        act_q.row_scales.data(), attn_ws, 1, seq_len, seq_len, cfg_.num_heads,
-        cfg_.num_kv_heads, gpu::GateMode::NONE, /*causal=*/true,
-        /*prequantized_kv=*/true, stream);
+    // Causal 4:1 GQA FlashAttention-2 -> BF16 -> FP8 quant for W_o
+    gpu::flash_attention_d128_bf16(
+        q_buf.data(), nullptr, nullptr, nullptr, attn_out_buf.data(), attn_ws,
+        1, seq_len, seq_len, cfg_.num_heads, cfg_.num_kv_heads,
+        gpu::GateMode::NONE, /*causal=*/true, /*prequantized_kv=*/true, stream);
+    gpu::quantize_rows_bf16(stream, act_fmt, attn_out_buf.data(), act_q.view(),
+                            seq_len, q_dim);
 
-    // O projection -> o_buf
-    linear_w4a4(act_q.view(), lw.w_o, o_buf.data(), q_dim, hidden);
+    if (use_fp8_w8a8_) {
+      linear_w8a8(act_q.view(), lw.fp8_o, o_buf.data(), q_dim, hidden);
+    } else {
+      linear_w4a8(act_q.view(), lw.w_o, o_buf.data(), q_dim, hidden);
+    }
 
-    // Fused x += o_buf -> post_attention_layernorm -> NVFP4 quant
+    // Fused x += o_buf -> post_attention_layernorm -> FP8 quant
     gpu::fused_residual_rmsnorm_adaln_quant(
         stream, act_fmt, x.data(), o_buf.data(), nullptr,
         lw.post_attn_ln.data(), nullptr, nullptr, act_hidden.view(), seq_len,
         hidden, cfg_.rms_norm_eps);
 
-    // SwiGLU MLP: gate_up -> fused_swiglu_quant -> down -> x += mlp_out
-    linear_w4a4(act_hidden.view(), lw.w_gate_up, gate_up_buf.data(), hidden,
-                inter * 2);
-    gpu::fused_swiglu_quant(stream, act_fmt, gate_up_buf.data(),
-                            act_inter.view(), seq_len, inter);
-    linear_w4a4(act_inter.view(), lw.w_down, o_buf.data(), inter, hidden);
+    // SwiGLU MLP
+    if (use_fp8_w8a8_) {
+      linear_w8a8(act_hidden.view(), lw.fp8_gate, mlp_gate_buf, hidden, inter);
+      linear_w8a8(act_hidden.view(), lw.fp8_up, mlp_up_buf, hidden, inter);
+      gpu::fused_swiglu_quant_split(stream, act_fmt, mlp_gate_buf, mlp_up_buf,
+                                    act_inter.view(), seq_len, inter);
+      linear_w8a8(act_inter.view(), lw.fp8_down, o_buf.data(), inter, hidden);
+    } else {
+      linear_w4a8(act_hidden.view(), lw.w_gate_up, gate_up_buf.data(), hidden,
+                  inter * 2);
+      gpu::fused_swiglu_quant(stream, act_fmt, gate_up_buf.data(),
+                              act_inter.view(), seq_len, inter);
+      linear_w4a8(act_inter.view(), lw.w_down, o_buf.data(), inter, hidden);
+    }
     gpu::residual_add_bf16(stream, x.data(), o_buf.data(),
                            static_cast<std::size_t>(seq_len) * hidden);
   }
 
-  // Final tap (layer index 35 = output after layer 34).
   if (next_tap < NUM_TAPS && cfg_.tap_layers[next_tap] == cfg_.num_layers_to_run) {
     record_tap(next_tap++);
   }
@@ -232,7 +272,6 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     throw std::runtime_error("Qwen3VLEncoder did not collect all 12 layer taps");
   }
 
-  // Sync before host_x & local scratch buffers are freed.
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL encode");
   return taps_out;
 }

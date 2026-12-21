@@ -128,6 +128,15 @@ void fused_residual_rmsnorm_adaln_quant(
     const __nv_bfloat16 *mod_shift, QuantizedActView out_act, int rows,
     int hidden_dim, float eps);
 
+// Single-pass residual + RMSNorm + AdaLN writing BOTH NVFP4 (for W4A4 layers)
+// and FP8 (for W4A8 sensitive/LoRA layers) from shared memory.
+void fused_residual_rmsnorm_adaln_quant_dual(
+    cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
+    const __nv_bfloat16 *prev_gate, const __nv_bfloat16 *norm_weight,
+    const __nv_bfloat16 *mod_scale, const __nv_bfloat16 *mod_shift,
+    QuantizedActView out_nvfp4, QuantizedActView out_fp8, int rows,
+    int hidden_dim, float eps);
+
 // Weighted RMSNorm + dynamic activation quantization (for Qwen3-VL / TextFusion).
 void fused_rmsnorm_quant(cudaStream_t stream, ActFormat format,
                          const __nv_bfloat16 *x,
@@ -151,6 +160,31 @@ void residual_add_bf16(cudaStream_t stream, __nv_bfloat16 *x,
 void fused_swiglu_quant(cudaStream_t stream, ActFormat format,
                         const __nv_bfloat16 *gate_up, QuantizedActView out_act,
                         int rows, int mlp_dim);
+
+// SwiGLU (silu(gate) * up) on two separate contiguous [rows, mlp_dim] buffers
+// directly quantized into `out_act` (`ActFormat::NVFP4` or `ActFormat::FP8`).
+void fused_swiglu_quant_split(cudaStream_t stream, ActFormat format,
+                              const __nv_bfloat16 *gate,
+                              const __nv_bfloat16 *up, QuantizedActView out_act,
+                              int rows, int mlp_dim);
+
+// Split-and-quantize a slice [split_begin .. split_begin + split_count) of
+// [rows, total_splits * split_cols] BF16 into contiguous FP8 buffers.
+void split_quantize_rows_fp8(cudaStream_t stream, const __nv_bfloat16 *src_bf16,
+                             std::uint8_t *dst_fp8_base,
+                             float *dst_scales_base, int rows, int total_splits,
+                             int split_begin, int split_count, int split_cols);
+
+// Split-and-quantize a slice [split_begin .. split_begin + split_count) of
+// [rows, total_splits * split_cols] BF16 into contiguous NVFP4 buffers
+// (`split_cols % 128 == 0`, k128-major block scales for SM120 W4A4).
+void split_quantize_rows_nvfp4(cudaStream_t stream,
+                               const __nv_bfloat16 *src_bf16,
+                               std::uint8_t *dst_packed_base,
+                               std::uint8_t *dst_blk_scales_base,
+                               float *dst_row_scales_base, int rows,
+                               int total_splits, int split_begin,
+                               int split_count, int split_cols);
 
 // Per-head QK RMSNorm (head_dim=128) + optional Interleaved 3-axis RoPE
 // (cos/sin [tokens, 64] FP32) or Split-Half 1D RoPE (cos/sin [tokens, 64] FP32).
