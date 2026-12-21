@@ -1,0 +1,17 @@
+/.venv/
+/build/
+/models/
+/output/
+/profiles/
+/examples/*.json
+!/examples/*.example.json
+__pycache__/
+*.pyc
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+*.safetensors
+*.nsys-rep
+*.ncu-rep
+*.sqlite

@@ -1,0 +1,115 @@
+#pragma once
+
+#include "cuda/runtime.hpp"
+#include "models/krea2_dit.hpp"
+#include "models/qwen3vl.hpp"
+#include "models/wan_vae.hpp"
+#include "models/weights_io.hpp"
+#include "types.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mdit::recipes::krea2 {
+
+enum class ResidencyMode : int {
+  STAGE_PARTITIONED = 0, // Lowest peak VRAM (~9.4 GB); reloads each stage per request
+  DIT_RESIDENT = 1,      // Keeps DiT(+LoRAs)+VAE resident (~9.6 GB peak); ideal for 16 GB API server
+  ALL_RESIDENT = 2,      // Keeps Qwen3-VL+DiT(+LoRAs)+VAE resident (~11.7 GB peak); 0 ms reload
+};
+
+// Fixed model topology & weights loaded once when constructing the recipe.
+struct T2I4KRecipeConfig {
+  std::string qwen3vl_path;
+  std::string dit_path;
+  std::string vae_path;
+  std::vector<models::LoraSpec> loras;
+  ResidencyMode residency = ResidencyMode::DIT_RESIDENT;
+};
+
+// Per-generation request parameters (packed as a single request struct).
+struct T2I4KRequest {
+  std::vector<std::int32_t> positive_token_ids;
+  int positive_strip_prefix = 0;
+
+  std::vector<std::int32_t> negative_token_ids;
+  int negative_strip_prefix = 0;
+
+  int width = 3840;
+  int height = 2160;
+  int steps = 8;
+  float cfg_scale = 1.0F;
+  float shift = 1.15F;
+  std::uint64_t seed = 234882ULL;
+
+  int vae_tile_size = 64;
+  int vae_tile_overlap = 8;
+  bool use_cuda_graph = true;
+};
+
+struct ProgressEvent {
+  std::string stage;   // "text_encode" | "prepare_cond" | "denoise" | "vae_decode"
+  int step = 0;        // 1..total_steps during denoise
+  int total_steps = 0;
+  double step_ms = 0.0;
+  double elapsed_ms = 0.0;
+  double progress = 0.0; // [0.0, 1.0]
+};
+
+using ProgressCallback = std::function<void(const ProgressEvent &)>;
+
+struct T2I4KTimings {
+  double load_text_ms = 0.0;
+  double encode_text_ms = 0.0;
+  double load_dit_ms = 0.0;
+  double prepare_cond_ms = 0.0;
+  double graph_capture_ms = 0.0;
+  double denoise_ms = 0.0;
+  double load_vae_ms = 0.0;
+  double vae_decode_ms = 0.0;
+  double total_ms = 0.0;
+};
+
+struct T2I4KResult {
+  int width = 0;
+  int height = 0;
+  std::vector<std::uint8_t> rgb_u8; // [height, width, 3]
+  T2I4KTimings timings;
+};
+
+// Compute exact ComfyUI ModelSamplingFlux + simple_scheduler sigmas (length steps+1).
+std::vector<float> compute_flux_simple_sigmas(int steps, float shift = 1.15F);
+
+// Stateful Krea 2 T2I recipe: fixes the model pipeline and loaded weights/LoRAs,
+// serving arbitrary per-request prompts (positive/negative), resolution, CFG,
+// steps, and seed with live progress callbacks.
+class T2I4KRecipe {
+public:
+  T2I4KRecipe(DeviceId dev, T2I4KRecipeConfig config);
+  ~T2I4KRecipe() = default;
+
+  T2I4KRecipe(const T2I4KRecipe &) = delete;
+  T2I4KRecipe &operator=(const T2I4KRecipe &) = delete;
+
+  T2I4KResult generate(const T2I4KRequest &req,
+                       const ProgressCallback &on_progress = nullptr);
+
+  const T2I4KRecipeConfig &config() const { return cfg_; }
+  double startup_load_ms() const { return startup_load_ms_; }
+
+private:
+  DeviceId dev_;
+  T2I4KRecipeConfig cfg_;
+  gpu::Stream stream_;
+  gpu::CublasHandle blas_;
+
+  std::unique_ptr<models::Qwen3VLEncoder> qwen_;
+  std::unique_ptr<models::Krea2DiT> dit_;
+  std::unique_ptr<models::Wan21VAE> vae_;
+  double startup_load_ms_ = 0.0;
+};
+
+} // namespace mdit::recipes::krea2

@@ -1,0 +1,243 @@
+#pragma once
+
+#include "cuda/arch_dispatch.hpp"
+#include "cuda/buffer.hpp"
+#include "cuda/runtime.hpp"
+#include "types.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace mdit::gpu {
+
+// Quantized activation format consumed by quantized linear GEMMs.
+enum class ActFormat : std::uint8_t {
+  INT8,  // SM86 w4a8:  int8[M, K] + per-row float[M]
+  FP8,   // SM89/120 w4a8: fp8_e4m3[M, K] + per-row float[M]
+  NVFP4, // SM120 w4a4: u8[M, K/2] + ue4m3[M, K/16] + per-row float[M]
+};
+
+struct QuantizedActView {
+  void *data = nullptr;
+  void *block_scales = nullptr;
+  float *row_scales = nullptr;
+};
+
+struct QuantizedActScratch {
+  DeviceBuffer<std::byte> data;
+  DeviceBuffer<std::byte> block_scales;
+  DeviceBuffer<float> row_scales;
+
+  QuantizedActView view() noexcept {
+    return QuantizedActView{
+        data.empty() ? nullptr : data.data(),
+        block_scales.empty() ? nullptr : block_scales.data(),
+        row_scales.empty() ? nullptr : row_scales.data(),
+    };
+  }
+
+  std::size_t allocated_bytes() const noexcept {
+    return data.bytes() + block_scales.bytes() + row_scales.bytes();
+  }
+};
+
+struct Fp8KvWorkspaceViews {
+  std::uint8_t *k_fp8 = nullptr;
+  float *k_sc = nullptr;
+  std::uint8_t *v_fp8_t = nullptr;
+  float *v_sc = nullptr;
+  int num_kv_tiles = 0;
+};
+
+inline Fp8KvWorkspaceViews slice_fp8_kv_workspace(std::byte *workspace,
+                                                  int kv_tokens,
+                                                  int num_kv_heads) noexcept {
+  constexpr std::size_t BC = 64;
+  constexpr std::size_t D = 128;
+  const int num_kv_tiles = (kv_tokens + 63) / 64;
+  const std::size_t tiles_x_heads = static_cast<std::size_t>(num_kv_tiles) *
+                                    static_cast<std::size_t>(num_kv_heads);
+  const std::size_t k_fp8_bytes = align_up_256(tiles_x_heads * BC * D);
+  const std::size_t k_sc_bytes =
+      align_up_256(tiles_x_heads * BC * sizeof(float));
+  const std::size_t v_fp8_bytes = align_up_256(tiles_x_heads * D * BC);
+
+  std::byte *ptr = workspace;
+  Fp8KvWorkspaceViews views;
+  views.k_fp8 = reinterpret_cast<std::uint8_t *>(ptr);
+  ptr += k_fp8_bytes;
+  views.k_sc = reinterpret_cast<float *>(ptr);
+  ptr += k_sc_bytes;
+  views.v_fp8_t = reinterpret_cast<std::uint8_t *>(ptr);
+  ptr += v_fp8_bytes;
+  views.v_sc = reinterpret_cast<float *>(ptr);
+  views.num_kv_tiles = num_kv_tiles;
+  return views;
+}
+
+inline std::size_t fp8_kv_workspace_bytes(int max_kv_tokens,
+                                          int num_kv_heads) noexcept {
+  constexpr std::size_t BC = 64;
+  constexpr std::size_t D = 128;
+  const std::size_t num_kv_tiles =
+      static_cast<std::size_t>((max_kv_tokens + 63) / 64);
+  const std::size_t tiles_x_heads =
+      num_kv_tiles * static_cast<std::size_t>(num_kv_heads);
+  return align_up_256(tiles_x_heads * BC * D) +
+         align_up_256(tiles_x_heads * BC * sizeof(float)) +
+         align_up_256(tiles_x_heads * D * BC) +
+         align_up_256(tiles_x_heads * D * sizeof(float));
+}
+
+QuantizedActScratch allocate_act_scratch(DeviceId device, ActFormat format,
+                                         int max_rows, int max_cols);
+
+// Y[rows, out] = X[rows, in] @ W[out, in]^T + bias[out] (BF16, FP32 acc).
+void bf16_linear(cublasHandle_t blas, cudaStream_t stream,
+                 const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
+                 const __nv_bfloat16 *bias, __nv_bfloat16 *output, int rows,
+                 int in_features, int out_features);
+
+// Dynamic row-wise BF16 activation quantization into `out_act` (`cols % 16 == 0`).
+void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
+                        const __nv_bfloat16 *input, QuantizedActView out_act,
+                        int rows, int cols);
+
+// Add 1.0F to zero-centered RMSNorm scale weights in-place: w[i] = 1.0 + w[i].
+void add_one_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *w,
+                          std::size_t count);
+
+// Elementwise RMSNorm (weight optional, FP32 accumulation) -> BF16.
+void rms_norm_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+                   const __nv_bfloat16 *weight, __nv_bfloat16 *out, int rows,
+                   int cols, float eps);
+
+// Fused (optional gated residual add: x += residual * prev_gate) +
+// weighted RMSNorm (eps) + AdaLN ((1 + scale) * norm + shift) +
+// dynamic activation quantization into `out_act` (NVFP4 or FP8).
+// `mod6`: [6 * hidden_dim] BF16 containing {prescale, preshift, pregate,
+// postscale, postshift, postgate} (already combined `tvec + block.lin`).
+void fused_residual_rmsnorm_adaln_quant(
+    cudaStream_t stream, ActFormat format, __nv_bfloat16 *x,
+    const __nv_bfloat16 *residual, const __nv_bfloat16 *prev_gate,
+    const __nv_bfloat16 *norm_weight, const __nv_bfloat16 *mod_scale,
+    const __nv_bfloat16 *mod_shift, QuantizedActView out_act, int rows,
+    int hidden_dim, float eps);
+
+// Weighted RMSNorm + dynamic activation quantization (for Qwen3-VL / TextFusion).
+void fused_rmsnorm_quant(cudaStream_t stream, ActFormat format,
+                         const __nv_bfloat16 *x,
+                         const __nv_bfloat16 *norm_weight,
+                         QuantizedActView out_act, int rows, int hidden_dim,
+                         float eps);
+
+// Fused gated residual add: x[r, c] += out[r, c] * gate[c].
+void gated_residual_add_bf16(cudaStream_t stream, __nv_bfloat16 *x,
+                             const __nv_bfloat16 *out,
+                             const __nv_bfloat16 *gate, int rows,
+                             int hidden_dim);
+
+// Plain residual add: x[i] += out[i].
+void residual_add_bf16(cudaStream_t stream, __nv_bfloat16 *x,
+                       const __nv_bfloat16 *out, std::size_t count);
+
+// SwiGLU (silu(gate) * up) on concatenated [rows, 2 * mlp_dim] (layout:
+// row r has gate[0..mlp_dim-1] followed by up[0..mlp_dim-1]) directly quantized
+// into `out_act` (`ActFormat::NVFP4` or `ActFormat::FP8`).
+void fused_swiglu_quant(cudaStream_t stream, ActFormat format,
+                        const __nv_bfloat16 *gate_up, QuantizedActView out_act,
+                        int rows, int mlp_dim);
+
+// Per-head QK RMSNorm (head_dim=128) + optional Interleaved 3-axis RoPE
+// (cos/sin [tokens, 64] FP32) or Split-Half 1D RoPE (cos/sin [tokens, 64] FP32).
+enum class RopeLayout : std::uint8_t {
+  NONE,
+  INTERLEAVED, // Krea 2 / Flux: pairs (2i, 2i+1)
+  SPLIT_HALF,  // Qwen3-VL / Llama: pairs (i, i + D/2)
+};
+
+void per_head_rmsnorm_rope_inplace(cudaStream_t stream, __nv_bfloat16 *x,
+                                   const __nv_bfloat16 *weight,
+                                   const float *rope_cos, const float *rope_sin,
+                                   int tokens, int num_heads, int head_dim,
+                                   float eps, RopeLayout layout);
+
+// Single-pass per-head RMSNorm + RoPE directly into SM120 FA2 FP8 K layout:
+// `k_fp8` [num_kv_heads, padded_kv, 128] and `k_sc` [num_kv_heads, padded_kv].
+void per_head_rmsnorm_rope_to_fp8_k(cudaStream_t stream,
+                                    const __nv_bfloat16 *k_bf16,
+                                    const __nv_bfloat16 *weight,
+                                    const float *rope_cos,
+                                    const float *rope_sin, std::uint8_t *k_fp8,
+                                    float *k_sc, int tokens, int num_kv_heads,
+                                    int head_dim, float eps, RopeLayout layout);
+
+// Krea 2 LastLayer norm+modulation: y = (1 + scale) * rmsnorm(x, w) + shift.
+void rmsnorm_modulate_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+                           const __nv_bfloat16 *norm_weight,
+                           const __nv_bfloat16 *scale,
+                           const __nv_bfloat16 *shift, __nv_bfloat16 *out,
+                           int rows, int hidden_dim, float eps);
+
+// Add bias vector [cols] to [rows, cols] in-place.
+void add_bias_bf16(cudaStream_t stream, __nv_bfloat16 *x,
+                   const __nv_bfloat16 *bias, int rows, int cols);
+
+// Elementwise GELU(approximate="tanh") in-place on BF16.
+void gelu_tanh_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,
+                            std::size_t count);
+
+// Broadcast vector add: out[c] = a[c] + b[c] (for `tvec + block.mod.lin`).
+void vec_add_bf16(cudaStream_t stream, const __nv_bfloat16 *a,
+                  const __nv_bfloat16 *b, __nv_bfloat16 *out,
+                  std::size_t count);
+
+// Weighted sum along axis 1: out[b, d] = sum_{k=0..n-1} x[b, k, d] * w[k].
+void weighted_sum_axis1_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+                             const __nv_bfloat16 *weights, __nv_bfloat16 *out,
+                             int batch, int n, int dim);
+
+// Krea 2 patchify [16, H, W] (NCHW FP32/BF16) -> [H/2 * W/2, 64] BF16,
+// and unpatchify [H/2 * W/2, 64] BF16 -> [16, H, W] FP32.
+void krea2_patchify_f32_to_bf16(cudaStream_t stream, const float *latent_nchw,
+                                __nv_bfloat16 *tokens_bf16, int h, int w);
+
+void krea2_unpatchify_bf16_to_f32(cudaStream_t stream,
+                                  const __nv_bfloat16 *tokens_bf16,
+                                  float *out_nchw, int h, int w);
+
+// Flow-matching Euler step (in FP32 latent space):
+// x[i] += (sigma_next - sigma) * v[i]  (or x0 formulation; ComfyUI FLUX/Krea2:
+// denoised = x - sigma * model_out; d = (x - denoised)/sigma = model_out;
+// x_next = x + (sigma_next - sigma) * model_out).
+void flow_euler_step_f32(cudaStream_t stream, float *x, const float *model_out,
+                         std::size_t count, float dt);
+
+// Flow-matching CFG Euler step in FP32:
+//   v = v_uncond + cfg_scale * (v_cond - v_uncond); x[i] += dt * v.
+void flow_euler_cfg_step_f32(cudaStream_t stream, float *x,
+                             const float *v_cond, const float *v_uncond,
+                             std::size_t count, float cfg_scale, float dt);
+
+// Deterministic Philox4x32-10 normal noise N(0, 1) -> FP32 [count].
+void fill_seeded_normal_f32(cudaStream_t stream, float *output,
+                            std::size_t count, std::uint64_t seed);
+
+// Precompute Krea 2 3-axis RoPE (cos, sin) [total_tokens, 64] FP32 on GPU.
+void build_krea2_rope_tables(cudaStream_t stream, float *cos_out,
+                             float *sin_out, int txt_len, int h_patches,
+                             int w_patches, float theta);
+
+// Precompute 1D RoPE (cos, sin) [seq_len, 64] FP32 on GPU (for Qwen3-VL).
+void build_1d_rope_tables(cudaStream_t stream, float *cos_out, float *sin_out,
+                          int seq_len, int head_dim, float theta);
+
+// Krea 2 sinusoidal timestep embedding (FLUX convention: cos then sin, max_period=10000).
+void krea2_timestep_embed_bf16(cudaStream_t stream, float timestep,
+                               __nv_bfloat16 *out_bf16, int dim);
+
+} // namespace mdit::gpu
