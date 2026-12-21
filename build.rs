@@ -1,0 +1,321 @@
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn find_cuda_root() -> PathBuf {
+    for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
+        if let Ok(v) = env::var(var) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let base = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(last) = dirs.pop() {
+                return last;
+            }
+        }
+    } else {
+        let p = PathBuf::from("/usr/local/cuda");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    panic!("CUDA Toolkit not found. Set CUDA_PATH or CUDA_HOME.");
+}
+
+fn collect_cuda_archs() -> String {
+    if let Ok(custom) = env::var("MDIT_CUDA_ARCHS") {
+        if !custom.trim().is_empty() {
+            return custom;
+        }
+    }
+    let mut archs = Vec::new();
+    if env::var_os("CARGO_FEATURE_SM86").is_some() {
+        archs.push("86-real");
+    }
+    if env::var_os("CARGO_FEATURE_SM89").is_some() {
+        archs.push("89-real");
+    }
+    if env::var_os("CARGO_FEATURE_SM120").is_some() {
+        archs.push("120a-real");
+    }
+    if archs.is_empty() {
+        archs.push("120a-real");
+    }
+    archs.join(";")
+}
+
+fn apply_msvc_env(cmd: &mut Command, target: &str) {
+    if target.contains("msvc") {
+        if let Some(tool) = cc::windows_registry::find_tool(target, "cl.exe") {
+            for (k, v) in tool.get_envs() {
+                cmd.env(k, v);
+            }
+        }
+    }
+}
+
+fn has_ninja(target: &str) -> bool {
+    let mut cmd = Command::new("ninja");
+    apply_msvc_env(&mut cmd, target);
+    cmd.arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn emit_rerun_tree(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                emit_rerun_tree(&p);
+            } else {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+}
+
+fn fetch_and_compress_qwen_tokenizer(manifest_dir: &Path, out_dir: &Path) {
+    let files = ["vocab.json", "merges.txt", "tokenizer_config.json"];
+    let endpoint = env::var("HF_ENDPOINT")
+        .unwrap_or_else(|_| "https://huggingface.co".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let repo = env::var("MDIT_QWEN_TOKENIZER_REPO")
+        .unwrap_or_else(|_| "Qwen/Qwen3-VL-4B-Instruct".to_string());
+
+    let local_override = env::var_os("MDIT_QWEN_TOKENIZER_DIR").map(PathBuf::from);
+    let cache_dir = manifest_dir
+        .join("target")
+        .join("hf_cache")
+        .join("qwen_tokenizer");
+    let gz_dir = out_dir.join("qwen_tokenizer");
+    fs::create_dir_all(&gz_dir).expect("create OUT_DIR/qwen_tokenizer");
+
+    for fname in files {
+        let src_path = if let Some(ref dir) = local_override {
+            let p = dir.join(fname);
+            assert!(
+                p.is_file(),
+                "MDIT_QWEN_TOKENIZER_DIR missing file: {}",
+                p.display()
+            );
+            println!("cargo:rerun-if-changed={}", p.display());
+            p
+        } else {
+            fs::create_dir_all(&cache_dir).expect("create target/hf_cache/qwen_tokenizer");
+            let cached = cache_dir.join(fname);
+            if !cached.is_file() || fs::metadata(&cached).map(|m| m.len()).unwrap_or(0) == 0 {
+                let url = format!("{endpoint}/{repo}/resolve/main/{fname}");
+                let tmp = cache_dir.join(format!("{fname}.tmp"));
+                let curl_bin = if cfg!(target_os = "windows") {
+                    "curl.exe"
+                } else {
+                    "curl"
+                };
+                let status = Command::new(curl_bin)
+                    .args(["-fsSL", "--retry", "3", "--retry-delay", "2", "-o"])
+                    .arg(&tmp)
+                    .arg(&url)
+                    .status()
+                    .unwrap_or_else(|e| {
+                        panic!("Failed to execute {curl_bin} to download {url}: {e}")
+                    });
+                assert!(
+                    status.success(),
+                    "Failed to download {url} from Hugging Face (you can set HF_ENDPOINT or MDIT_QWEN_TOKENIZER_DIR)"
+                );
+                let _ = fs::remove_file(&cached);
+                fs::rename(&tmp, &cached).expect("move downloaded tokenizer file into cache");
+            }
+            cached
+        };
+
+        let gz_path = gz_dir.join(format!("{fname}.gz"));
+        if !gz_path.is_file() {
+            let raw = fs::read(&src_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
+            let mut enc = GzEncoder::new(
+                File::create(&gz_path).expect("create compressed tokenizer asset"),
+                Compression::best(),
+            );
+            enc.write_all(&raw).expect("compress tokenizer asset");
+            enc.finish().expect("finish gzip stream");
+        }
+    }
+}
+
+fn ensure_web_dist(manifest_dir: &Path) {
+    let web_dir = manifest_dir.join("web");
+    let dist_index = web_dir.join("dist").join("index.html");
+    if dist_index.is_file() {
+        return;
+    }
+    let npm_bin = if cfg!(target_os = "windows") {
+        "npm.cmd"
+    } else {
+        "npm"
+    };
+    if !web_dir.join("node_modules").is_dir() {
+        let status = Command::new(npm_bin)
+            .arg("install")
+            .current_dir(&web_dir)
+            .status()
+            .expect("Failed to run npm install for web UI");
+        assert!(status.success(), "npm install in web/ failed");
+    }
+    let status = Command::new(npm_bin)
+        .args(["run", "build"])
+        .current_dir(&web_dir)
+        .status()
+        .expect("Failed to run npm run build for web UI");
+    assert!(status.success(), "npm run build in web/ failed");
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target = env::var("TARGET").unwrap();
+    let is_msvc = target.contains("msvc");
+
+    let csrc_dir = manifest_dir.join("csrc");
+    let web_dist_dir = manifest_dir.join("web").join("dist");
+
+    ensure_web_dist(&manifest_dir);
+    emit_rerun_tree(&csrc_dir);
+    emit_rerun_tree(&web_dist_dir);
+    println!("cargo:rerun-if-env-changed=MDIT_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=HF_ENDPOINT");
+    println!("cargo:rerun-if-env-changed=MDIT_QWEN_TOKENIZER_REPO");
+    println!("cargo:rerun-if-env-changed=MDIT_QWEN_TOKENIZER_DIR");
+
+    let has_krea2_t2i = env::var_os("CARGO_FEATURE_RECIPE_KREA2_T2I").is_some();
+    if has_krea2_t2i {
+        fetch_and_compress_qwen_tokenizer(&manifest_dir, &out_dir);
+    }
+    let cuda_archs = collect_cuda_archs();
+    let cuda_root = find_cuda_root();
+    let cuda_include = cuda_root.join("include");
+    let cuda_lib_dir = if cfg!(target_os = "windows") {
+        cuda_root.join("lib").join("x64")
+    } else {
+        cuda_root.join("lib64")
+    };
+
+    // 1. Configure & build C++/CUDA static libraries via CMake
+    let cmake_build_dir = out_dir.join("cmake-build");
+    let use_ninja = has_ninja(&target);
+
+    let mut cfg = Command::new("cmake");
+    apply_msvc_env(&mut cfg, &target);
+    cfg.arg("-S")
+        .arg(&csrc_dir)
+        .arg("-B")
+        .arg(&cmake_build_dir)
+        .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}"))
+        .arg(format!(
+            "-DMDIT_RECIPE_KREA2_T2I={}",
+            if has_krea2_t2i { "ON" } else { "OFF" }
+        ))
+        .arg("-DCMAKE_BUILD_TYPE=Release");
+    if use_ninja {
+        cfg.arg("-G").arg("Ninja");
+    }
+    if is_msvc {
+        cfg.arg("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL");
+    }
+    let status = cfg.status().expect("Failed to invoke cmake configure");
+    assert!(status.success(), "CMake configure failed");
+
+    let mut bld = Command::new("cmake");
+    apply_msvc_env(&mut bld, &target);
+    bld.arg("--build")
+        .arg(&cmake_build_dir)
+        .arg("--config")
+        .arg("Release")
+        .arg("--parallel");
+    let status = bld.status().expect("Failed to invoke cmake build");
+    assert!(status.success(), "CMake build failed");
+
+    // 2. Compile cxx bridges (core + feature-gated recipes)
+    let mut bridge_rs_files = vec!["src/ffi/core.rs"];
+    let mut bridge_cpp_files = vec![csrc_dir.join("mdit").join("bridge_core.cpp")];
+    if has_krea2_t2i {
+        bridge_rs_files.push("src/ffi/krea2_t2i.rs");
+        bridge_cpp_files.push(
+            csrc_dir
+                .join("mdit-recipes")
+                .join("krea2")
+                .join("t2i_bridge.cpp"),
+        );
+    }
+
+    let mut cxx_b = cxx_build::bridges(bridge_rs_files);
+    for cpp in &bridge_cpp_files {
+        cxx_b.file(cpp);
+    }
+    cxx_b
+        .include(&csrc_dir)
+        .include(csrc_dir.join("mdit"))
+        .include(&cuda_include)
+        .define("MDIT_HAS_SM86", if env::var_os("CARGO_FEATURE_SM86").is_some() { "1" } else { "0" })
+        .define("MDIT_HAS_SM89", if env::var_os("CARGO_FEATURE_SM89").is_some() { "1" } else { "0" })
+        .define("MDIT_HAS_SM120", if env::var_os("CARGO_FEATURE_SM120").is_some() { "1" } else { "0" });
+
+    if is_msvc {
+        cxx_b
+            .flag("/std:c++20")
+            .flag("/utf-8")
+            .flag("/Zc:preprocessor")
+            .flag("/Zc:__cplusplus")
+            .flag("/EHsc")
+            .define("NOMINMAX", None)
+            .define("WIN32_LEAN_AND_MEAN", None);
+    } else {
+        cxx_b.flag("-std=c++20");
+    }
+    cxx_b.compile("mdit-cxx-bridge");
+
+    // 3. Link static C++/CUDA libraries + CUDA runtime/driver/cuBLAS
+    let release_subdir = cmake_build_dir.join("Release");
+    if release_subdir.is_dir() {
+        println!("cargo:rustc-link-search=native={}", release_subdir.display());
+    }
+    println!("cargo:rustc-link-search=native={}", cmake_build_dir.display());
+    println!("cargo:rustc-link-search=native={}", cuda_lib_dir.display());
+
+    if has_krea2_t2i {
+        println!("cargo:rustc-link-lib=static=mdit_recipe_krea2_t2i");
+    }
+    println!("cargo:rustc-link-lib=static=mdit_core");
+    println!("cargo:rustc-link-lib=static=cudart_static");
+    println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cuda");
+
+    if cfg!(target_os = "linux") {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        println!("cargo:rustc-link-lib=dylib=pthread");
+        println!("cargo:rustc-link-lib=dylib=dl");
+        println!("cargo:rustc-link-lib=dylib=rt");
+    }
+}
