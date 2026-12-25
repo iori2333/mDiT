@@ -35,14 +35,11 @@ void flash_attention_d128_bf16(
         "flash_attention_d128_bf16: num_heads must be a positive multiple of "
         "num_kv_heads");
   }
-  if (!prequantized_kv) {
-    prequant_kv_fp8(k_bf16, v_bf16, ws, batch, kv_tokens, num_kv_heads, stream);
-  }
   dispatch_gpu_arch(current_device_arch(), [&]<GpuArch Arch>() {
     flash_attention_d128_arch<Arch>(
-        q_bf16, gate_logits, out_bf16, nullptr, nullptr, nullptr, ws, batch,
-        q_tokens, kv_tokens, num_heads, num_kv_heads, gate_mode, causal,
-        /*fused_nvfp4_out=*/false, stream);
+        q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, nullptr, nullptr,
+        nullptr, ws, batch, q_tokens, kv_tokens, num_heads, num_kv_heads,
+        gate_mode, causal, prequantized_kv, /*fused_nvfp4_out=*/false, stream);
   });
 }
 
@@ -59,14 +56,12 @@ void flash_attention_d128_nvfp4(
         "flash_attention_d128_nvfp4: num_heads must be a positive multiple of "
         "num_kv_heads");
   }
-  if (!prequantized_kv) {
-    prequant_kv_fp8(k_bf16, v_bf16, ws, batch, kv_tokens, num_kv_heads, stream);
-  }
   dispatch_gpu_arch(current_device_arch(), [&]<GpuArch Arch>() {
     flash_attention_d128_arch<Arch>(
-        q_bf16, gate_logits, nullptr, out_packed, out_block_scales,
-        out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads, num_kv_heads,
-        gate_mode, causal, /*fused_nvfp4_out=*/true, stream);
+        q_bf16, k_bf16, v_bf16, gate_logits, nullptr, out_packed,
+        out_block_scales, out_row_scales, ws, batch, q_tokens, kv_tokens,
+        num_heads, num_kv_heads, gate_mode, causal, prequantized_kv,
+        /*fused_nvfp4_out=*/true, stream);
   });
 }
 

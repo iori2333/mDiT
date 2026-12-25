@@ -988,15 +988,20 @@ void prequant_v_fp8_arch<GpuArch::SM120>(const __nv_bfloat16 *v_bf16,
 
 template <>
 void flash_attention_d128_arch<GpuArch::SM120>(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *gate_logits,
+    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
+    const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
     __nv_bfloat16 *out_bf16, std::uint8_t *out_packed,
     std::uint8_t *out_block_scales, float *out_row_scales,
     const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
     int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,
-    bool fused_nvfp4_out, cudaStream_t stream) {
+    bool prequantized_kv, bool fused_nvfp4_out, cudaStream_t stream) {
   if (causal && gate_mode != GateMode::NONE) {
     throw std::invalid_argument(
         "SM 120 FlashAttention-2 does not support causal + gated attention.");
+  }
+  if (!prequantized_kv) {
+    prequant_kv_fp8_arch<GpuArch::SM120>(k_bf16, v_bf16, ws, batch, kv_tokens,
+                                         num_kv_heads, stream);
   }
   if (fused_nvfp4_out) {
     if (causal) {

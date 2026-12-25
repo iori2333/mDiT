@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "89-real;120a-real")
+    set(CMAKE_CUDA_ARCHITECTURES "86-real;89-real;120a-real")
 endif()
 project(mdit LANGUAGES CXX CUDA)
 

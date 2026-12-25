@@ -17,6 +17,28 @@ enum class GpuArch : std::uint16_t {
   SM120 = 120,
 };
 
+// Quantized activation format consumed by quantized linear GEMMs.
+enum class ActFormat : std::uint8_t {
+  INT8,  // SM86 W4A8: int8[M, K] + per-row float[M]
+  FP8,   // SM89/120 W4A8: fp8_e4m3[M, K] + per-row float[M]
+  NVFP4, // SM120 W4A4: u8[M, K/2] + ue4m3[M, K/16] + per-row float[M]
+};
+
+// NVFP4 execution mode selected per layer/arch (all consume standard on-disk
+// NVFP4 checkpoints: packed E2M1 + block-16 FP8 E4M3 scales + FP32 scale_2).
+enum class Nvfp4ActMode : std::uint8_t {
+  W4A8, // SM86: W4A8-INT8 TC; SM89/SM120: W4A8-FP8 TC.
+  W4A4, // SM120: native block-scaled FP4 TC (m16n8k64).
+};
+
+// Execution policy for F8_E4M3 checkpoints (e.g. Qwen3-VL fp8_scaled).
+enum class Fp8LinearPolicy : std::uint8_t {
+  W8A16_BF16, // SM86: bit-exact FP8->BF16 register unpack x BF16 TC (FP32 acc)
+  W8A8_FP8,   // SM89/SM120: native FP8 E4M3 x FP8 E4M3 TC (FP32 acc)
+};
+
+// Compile-time single source of truth for each supported GPU architecture's
+// canonical precision scheme across all recipes.
 template <GpuArch ARCH> struct ArchTraits;
 
 template <> struct ArchTraits<GpuArch::SM86> {
@@ -25,6 +47,12 @@ template <> struct ArchTraits<GpuArch::SM86> {
   static constexpr bool HAS_INT8_FASTPATH = true;
   static constexpr bool HAS_FP8_TC = false;
   static constexpr bool HAS_FP4_TC = false;
+  static constexpr Nvfp4ActMode NVFP4_SMOOTH_MODE = Nvfp4ActMode::W4A8;
+  static constexpr Nvfp4ActMode NVFP4_SENSITIVE_MODE = Nvfp4ActMode::W4A8;
+  static constexpr ActFormat W4A8_ACT_FORMAT = ActFormat::INT8;
+  static constexpr ActFormat NVFP4_SMOOTH_ACT_FORMAT = ActFormat::INT8;
+  static constexpr Fp8LinearPolicy FP8_LINEAR_POLICY =
+      Fp8LinearPolicy::W8A16_BF16;
 };
 
 template <> struct ArchTraits<GpuArch::SM89> {
@@ -33,6 +61,12 @@ template <> struct ArchTraits<GpuArch::SM89> {
   static constexpr bool HAS_INT8_FASTPATH = false;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = false;
+  static constexpr Nvfp4ActMode NVFP4_SMOOTH_MODE = Nvfp4ActMode::W4A8;
+  static constexpr Nvfp4ActMode NVFP4_SENSITIVE_MODE = Nvfp4ActMode::W4A8;
+  static constexpr ActFormat W4A8_ACT_FORMAT = ActFormat::FP8;
+  static constexpr ActFormat NVFP4_SMOOTH_ACT_FORMAT = ActFormat::FP8;
+  static constexpr Fp8LinearPolicy FP8_LINEAR_POLICY =
+      Fp8LinearPolicy::W8A8_FP8;
 };
 
 template <> struct ArchTraits<GpuArch::SM120> {
@@ -41,6 +75,22 @@ template <> struct ArchTraits<GpuArch::SM120> {
   static constexpr bool HAS_INT8_FASTPATH = false;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = true;
+  static constexpr Nvfp4ActMode NVFP4_SMOOTH_MODE = Nvfp4ActMode::W4A4;
+  static constexpr Nvfp4ActMode NVFP4_SENSITIVE_MODE = Nvfp4ActMode::W4A8;
+  static constexpr ActFormat W4A8_ACT_FORMAT = ActFormat::FP8;
+  static constexpr ActFormat NVFP4_SMOOTH_ACT_FORMAT = ActFormat::NVFP4;
+  static constexpr Fp8LinearPolicy FP8_LINEAR_POLICY =
+      Fp8LinearPolicy::W8A8_FP8;
+};
+
+struct ArchPrecisionPolicy {
+  bool has_fp4_tc = false;
+  bool has_fp8_tc = false;
+  Nvfp4ActMode nvfp4_smooth_mode = Nvfp4ActMode::W4A8;
+  Nvfp4ActMode nvfp4_sensitive_mode = Nvfp4ActMode::W4A8;
+  ActFormat nvfp4_smooth_act_fmt = ActFormat::FP8;
+  ActFormat w4a8_act_fmt = ActFormat::FP8;
+  Fp8LinearPolicy fp8_linear_policy = Fp8LinearPolicy::W8A8_FP8;
 };
 
 inline GpuArch gpu_arch_from_cc(int major, int minor) {
@@ -126,6 +176,21 @@ decltype(auto) dispatch_int8_arch(GpuArch arch, Fn &&fn) {
           "INT8 Tensor Core path is restricted to SM 86; use NVFP4 on SM " +
           std::to_string(static_cast<int>(ARCH)) + ".");
     }
+  });
+}
+
+inline ArchPrecisionPolicy arch_precision_policy(GpuArch arch) {
+  return dispatch_gpu_arch(arch, [&]<GpuArch ARCH>() -> ArchPrecisionPolicy {
+    using T = ArchTraits<ARCH>;
+    return ArchPrecisionPolicy{
+        T::HAS_FP4_TC,
+        T::HAS_FP8_TC,
+        T::NVFP4_SMOOTH_MODE,
+        T::NVFP4_SENSITIVE_MODE,
+        T::NVFP4_SMOOTH_ACT_FORMAT,
+        T::W4A8_ACT_FORMAT,
+        T::FP8_LINEAR_POLICY,
+    };
   });
 }
 

@@ -79,12 +79,12 @@ struct Krea2DiTWorkspace {
   __nv_bfloat16 *mlp_buf_up = nullptr;   // [mlp_chunk_size, 16384]
 
   // Activation quant scratch:
-  //   act_hidden_nv4: W4A4 non-sensitive layers (wq/wk/wv/mlp.gate/mlp.up)
-  //   act_hidden_fp8: W4A8 sensitive layers (attn.gate/wo) + W4A8 LoRA A
-  //   act_mlp_fp8   : W4A8 mlp.down + W4A8 mlp.down LoRA A
-  gpu::QuantizedActScratch act_hidden_nv4; // [max_total_tokens, 6144] NVFP4
-  gpu::QuantizedActScratch act_hidden_fp8; // [max_total_tokens, 6144] FP8
-  gpu::QuantizedActScratch act_mlp_fp8;    // [mlp_chunk_size, 16384] FP8
+  //   act_hidden_nv4: W4A4 non-sensitive layers on SM120 (wq/wk/wv/mlp.gate/mlp.up)
+  //   act_hidden_fp8: W4A8 layers (FP8 on SM89/120, INT8 on SM86) + W4A8 LoRA A
+  //   act_mlp_fp8   : W4A8 mlp.down (FP8 on SM89/120, INT8 on SM86) + LoRA A
+  gpu::QuantizedActScratch act_hidden_nv4; // [max_total_tokens, 6144] NVFP4 (SM120 only)
+  gpu::QuantizedActScratch act_hidden_fp8; // [max_total_tokens, 6144] FP8 / INT8
+  gpu::QuantizedActScratch act_mlp_fp8;    // [mlp_chunk_size, 16384] FP8 / INT8
 
   // Independent LoRA intermediate scratch (allocated only if LoRAs loaded)
   gpu::DeviceBuffer<__nv_bfloat16> lora_h_bf16;      // [max_total_tokens, 4 * max_r]
@@ -196,7 +196,8 @@ private:
 
   DeviceId dev_;
   Krea2DiTConfig cfg_;
-  bool has_fp4_tc_ = false;
+  gpu::GpuArch arch_ = gpu::GpuArch::SM120;
+  gpu::ArchPrecisionPolicy policy_{};
   int max_txt_lora_rank_ = 0;
   int max_dit_lora_rank_ = 0;
 

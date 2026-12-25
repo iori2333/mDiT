@@ -1,5 +1,6 @@
 #include "mdit-recipes/flux3_klein/t2i.hpp"
 
+#include "cuda/arch_dispatch.hpp"
 #include "cuda/dit_ops.hpp"
 #include "cuda/runtime.hpp"
 
@@ -194,10 +195,16 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
 
     const std::vector<float> sigmas = compute_flux3_sigmas(req.steps, req.alpha);
 
-    // Bypass monolithic CUDA Graph for >2K resolutions so single graph replays
-    // stay well below Windows WDDM 2s TDR timeout.
-    const bool use_graph =
-        req.use_cuda_graph && (req.steps >= 2) && (img_tokens <= 12288);
+    // Bypass monolithic CUDA Graph for large resolutions on Windows so single
+    // graph replays stay well below Windows WDDM 2s TDR timeout.
+#ifdef _WIN32
+    const int graph_max_tokens =
+        (gpu::query_device_arch(dev_) == gpu::GpuArch::SM86) ? 6144 : 12288;
+    const bool use_graph = req.use_cuda_graph && (req.steps >= 2) &&
+                           (img_tokens <= graph_max_tokens);
+#else
+    const bool use_graph = req.use_cuda_graph && (req.steps >= 2);
+#endif
 
     auto upload_step_params = [&](int step_idx) {
       const float sigma = sigmas[static_cast<std::size_t>(step_idx)];

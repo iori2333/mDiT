@@ -8,7 +8,7 @@ mod tokenizer;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use recipes::{is_cancelled_err, RecipeRegistry};
+use recipes::{arch_precision_labels, is_cancelled_err, RecipeRegistry};
 use request::{default_models_dir, LoadRecipeRequest, MditRequestFile};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ enum Commands {
     BenchGemm {
         #[arg(long, default_value_t = 0)]
         device: i32,
-        /// GEMM mode: w4a4 (SM120) or w4a8 (SM89/SM120); defaults to best supported by device
+        /// GEMM mode: w4a4 (SM120) or w4a8 (SM86/SM89/SM120); defaults to best supported by device
         #[arg(long)]
         mode: Option<String>,
     },
@@ -99,8 +99,13 @@ fn cmd_info(device: i32) -> Result<()> {
     let reg = RecipeRegistry::with_compiled_recipes();
     let count = ffi::core::ffi::cuda_device_count()?;
     let arch = ffi::core::ffi::query_device_arch(device)?;
+    let prec = arch_precision_labels(arch);
     println!("mdit single-binary runtime (Rust + cxx + static C++/CUDA)");
     println!("  CUDA devices:       {count} (cuda:{device} -> SM{arch})");
+    println!(
+        "  Precision policy:   NVFP4={} / {} | FP8 TE={} | Attn={}",
+        prec.nvfp4_smooth, prec.nvfp4_sensitive, prec.fp8_te, prec.attention
+    );
     println!("  Registered recipes: {:?}", reg.ids());
     println!("  Embedded Web UI:    {}", server::has_embedded_ui());
     Ok(())

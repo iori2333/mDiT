@@ -17,12 +17,14 @@ enum class GateMode : int {
   PER_ELEMENT = 2,
 };
 
-// Reusable workspace for FP8-TC FlashAttention-2 prequantized KV (SM89/SM120).
+// Reusable workspace for arch-dispatched FlashAttention-2 KV storage:
+// - SM89/SM120: FP8 K [B, H_kv, padded_kv, 128] + FP8 V_t + V_sc[B*H_kv, 128]
+// - SM86:       INT8 K/V_t + packed [V_sc | K_mean | V_mean] in `v_sc` (3x128)
 struct AttentionWorkspace {
   std::uint8_t *k_fp8 = nullptr;   // [batch * num_kv_heads * padded_kv * 128]
   float *k_sc = nullptr;           // [batch * num_kv_heads * num_kv_tiles]
   std::uint8_t *v_fp8_t = nullptr; // [batch * num_kv_heads * num_kv_tiles * 128 * 64]
-  float *v_sc = nullptr;           // [batch * num_kv_heads * 128]
+  float *v_sc = nullptr;           // SM89/120: [B*H_kv, 128]; SM86: [3, B*H_kv, 128]
 
   static std::size_t k_fp8_bytes(int batch, int kv_tokens, int num_kv_heads) {
     const std::size_t padded_kv =
@@ -40,14 +42,17 @@ struct AttentionWorkspace {
     return static_cast<std::size_t>(batch) *
            static_cast<std::size_t>(num_kv_heads) * tiles * 128U * 64U;
   }
-  static std::size_t v_sc_bytes(int batch, int /*kv_tokens*/, int num_kv_heads) {
-    // Per-KV-head per-channel FP8 V scale: [batch * num_kv_heads, 128] FP32.
-    return static_cast<std::size_t>(batch) *
+  static std::size_t v_sc_bytes(int batch, int /*kv_tokens*/, int num_kv_heads,
+                                GpuArch arch = GpuArch::SM120) {
+    // SM89/SM120: per-KV-head per-channel V_sc [B*H_kv, 128].
+    // SM86 SageAttention: packs V_sc + K_mean + V_mean (3x [B*H_kv, 128]).
+    const std::size_t vecs = (arch == GpuArch::SM86) ? 3U : 1U;
+    return vecs * static_cast<std::size_t>(batch) *
            static_cast<std::size_t>(num_kv_heads) * 128U * sizeof(float);
   }
 };
 
-// Pre-quantize BF16 K and V into SM120 FA2 FP8 buffers (supports batch & GQA).
+// Pre-quantize BF16 K and V into arch KV workspace (supports batch & GQA).
 void prequant_kv_fp8(const __nv_bfloat16 *k_bf16, const __nv_bfloat16 *v_bf16,
                      const AttentionWorkspace &ws, int batch, int kv_tokens,
                      int num_kv_heads, cudaStream_t stream);
@@ -58,7 +63,9 @@ void prequant_v_fp8(const __nv_bfloat16 *v_bf16, const AttentionWorkspace &ws,
                     cudaStream_t stream);
 
 // FlashAttention-2 (D=128) producing BF16 output [batch, q_tokens, num_heads, 128].
-// If prequantized_kv == false, K/V are quantized from k_bf16/v_bf16 into ws first.
+// On SM89/SM120: if prequantized_kv == false, K/V are FP8-quantized into ws first.
+// On SM86: if prequantized_kv == false and kv_tokens < 256, runs exact BF16->FP32
+// FA2 directly on k_bf16/v_bf16; otherwise runs Full-INT8 SageAttention via ws.
 void flash_attention_d128_bf16(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
@@ -79,7 +86,7 @@ void flash_attention_d128_nvfp4(
     GateMode gate_mode, bool causal, bool prequantized_kv,
     cudaStream_t stream);
 
-// Arch-specific hooks (defined in arch/sm{89,120}/flash_attention.cu).
+// Arch-specific hooks (defined in arch/sm{86,89,120}/flash_attention.cu).
 template <GpuArch Arch>
 void prequant_kv_fp8_arch(const __nv_bfloat16 *k_bf16,
                           const __nv_bfloat16 *v_bf16,
@@ -93,11 +100,12 @@ void prequant_v_fp8_arch(const __nv_bfloat16 *v_bf16,
 
 template <GpuArch Arch>
 void flash_attention_d128_arch(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *gate_logits,
+    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
+    const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
     __nv_bfloat16 *out_bf16, std::uint8_t *out_packed,
     std::uint8_t *out_block_scales, float *out_row_scales,
     const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
     int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,
-    bool fused_nvfp4_out, cudaStream_t stream);
+    bool prequantized_kv, bool fused_nvfp4_out, cudaStream_t stream);
 
 } // namespace mdit::gpu

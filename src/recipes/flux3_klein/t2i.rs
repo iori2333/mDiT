@@ -2,8 +2,9 @@ use crate::ffi::flux3_klein_t2i::{
     ffi as flux3_ffi, ProgressEvent, ProgressSink, SendFlux3KleinHandle,
 };
 use crate::recipes::{
-    parse_residency_i32, FieldSpec, GeneratedOutput, LoadedRecipe, ModelFieldSpec,
-    RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset, SelectOption,
+    arch_precision_labels, infer_te_precision, parse_residency_i32, FieldSpec, GeneratedOutput,
+    LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
+    SelectOption,
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest};
 use crate::tokenizer::Krea2Tokenizer;
@@ -138,14 +139,6 @@ fn file_basename(p: &str) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
-}
-
-fn infer_te_precision(path: &str) -> &'static str {
-    if file_basename(path).to_ascii_lowercase().contains("fp8") {
-        "W8A8 FP8"
-    } else {
-        "W4A8 NVFP4"
-    }
 }
 
 pub struct Flux3KleinT2IRegistered;
@@ -568,7 +561,8 @@ impl LoadedRecipe for Flux3KleinT2ILoaded {
         let te_name = file_basename(&self.te_path.to_string_lossy());
         let dit_name = file_basename(&self.dit_path.to_string_lossy());
         let vae_name = file_basename(&self.vae_path.to_string_lossy());
-        let te_prec = infer_te_precision(&te_name);
+        let prec = arch_precision_labels(self.device_arch);
+        let te_prec = infer_te_precision(&te_name, self.device_arch);
         let out_sub = output_dir
             .and_then(|d| d.file_name())
             .map(|s| s.to_string_lossy().into_owned())
@@ -621,14 +615,11 @@ impl LoadedRecipe for Flux3KleinT2ILoaded {
                     "title": "FLUX.3 Klein DiT",
                     "subtitle": dit_name,
                     "kind": "diffusion",
-                    "precision": if self.device_arch >= 120 { "Mixed BF16 + W4A4/W4A8 NVFP4 + CUDA Graph" } else { "Mixed BF16 + W4A8 NVFP4 + CUDA Graph" },
+                    "precision": prec.flux3_dit_short,
                     "details": {
                         "Weights": dit_name,
-                        "Precision": if self.device_arch >= 120 {
-                            "Official BFL Mixed BF16 + SM120 Hybrid W4A4/W4A8 NVFP4"
-                        } else {
-                            "Official BFL Mixed BF16 + SM89 W4A8 NVFP4"
-                        },
+                        "Precision": prec.flux3_dit_detail,
+                        "Attention": prec.attention,
                         "Architecture": "5 Early + 28 Joint Parallel Blocks (3072d)",
                         "Execution": "Static Parameterized CUDA Graph",
                         "Residency": dit_res

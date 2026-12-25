@@ -60,6 +60,7 @@ fn collect_cuda_archs() -> String {
         archs.push("120a-real");
     }
     if archs.is_empty() {
+        archs.push("86-real");
         archs.push("89-real");
         archs.push("120a-real");
     }

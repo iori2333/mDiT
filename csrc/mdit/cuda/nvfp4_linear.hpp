@@ -17,12 +17,7 @@
 
 namespace mdit::gpu {
 
-// NVFP4 execution mode selected at runtime (both consume standard on-disk NVFP4
-// checkpoints: packed E2M1 + block-16 FP8 E4M3 scales + FP32 scale_2).
-enum class Nvfp4ActMode : std::uint8_t {
-  W4A8, // SM86: W4A8-INT8 TC; SM89/SM120: W4A8-FP8 TC.
-  W4A4, // SM120: native block-scaled FP4 TC (m16n8k64).
-};
+// NVFP4 execution mode (`Nvfp4ActMode`) is declared in `cuda/arch_dispatch.hpp`.
 
 struct Nvfp4LinearWeightsView {
   const std::uint8_t *packed;      // [output_features, input_features / 2]
@@ -141,12 +136,19 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
       const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
       int rows, int in_features, int out_features);
 
-  // Direct W8A8 FP8 E4M3 x FP8 E4M3 -> FP32 acc -> BF16 GEMM (row-major W[N,K]).
+  // Direct W8A8 FP8 E4M3 x FP8 E4M3 -> FP32 acc -> BF16 GEMM (SM89/SM120).
   static void linear_fp8_w8a8(cudaStream_t stream, const std::uint8_t *x_fp8,
                               const float *x_row_scales,
                               const std::uint8_t *w_fp8, float w_scale,
                               __nv_bfloat16 *output, int rows, int in_features,
                               int out_features);
+
+  // Direct W8A16 FP8 E4M3 (register unpack to BF16) x BF16 -> FP32 acc -> BF16
+  // GEMM (SM86 path for fp8_scaled checkpoints such as Qwen3-VL-4B).
+  static void linear_fp8_w8a16(cudaStream_t stream, const __nv_bfloat16 *x_bf16,
+                               const std::uint8_t *w_fp8, float w_scale,
+                               __nv_bfloat16 *output, int rows, int in_features,
+                               int out_features);
 
   // Whether `ARCH` supports fusing `bias + GELU_tanh + activation quantization`
   // into the FFN up-projection GEMM epilogue for `mode`.

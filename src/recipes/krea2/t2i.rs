@@ -1,7 +1,8 @@
 use crate::ffi::krea2_t2i::{ffi as krea2_ffi, ProgressEvent, ProgressSink, SendKrea2Handle};
 use crate::recipes::{
-    parse_residency_i32, FieldSpec, GeneratedOutput, LoadedRecipe, ModelFieldSpec,
-    RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset, SelectOption,
+    arch_precision_labels, infer_te_precision, parse_residency_i32, FieldSpec, GeneratedOutput,
+    LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
+    SelectOption,
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest};
 use crate::tokenizer::Krea2Tokenizer;
@@ -154,14 +155,6 @@ fn file_basename(p: &str) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string())
-}
-
-fn infer_te_precision(path: &str) -> &'static str {
-    if file_basename(path).to_ascii_lowercase().contains("fp8") {
-        "W8A8 FP8"
-    } else {
-        "W4A8 NVFP4"
-    }
 }
 
 pub struct Krea2T2IRegistered;
@@ -433,7 +426,7 @@ impl RegisteredRecipe for Krea2T2IRegistered {
             id: self.id(),
             family: "krea2",
             label: "Krea 2 · Text-to-Image",
-            description: "静态 CUDA Graph 文生图管线：Qwen3-VL-4B (W8A8 FP8) + Krea 2 DiT (SM120 W4A4/W4A8 · SM89 W4A8) + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
+            description: "静态 CUDA Graph 文生图管线：Qwen3-VL-4B (FP8/NVFP4) + Krea 2 DiT (SM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8) + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
             residency_options: vec!["dit_resident", "all_resident", "stage_partitioned"],
             model_schema: vec![
                 ModelFieldSpec {
@@ -596,7 +589,8 @@ impl LoadedRecipe for Krea2T2ILoaded {
         let te_name = file_basename(&self.te_path.to_string_lossy());
         let dit_name = file_basename(&self.dit_path.to_string_lossy());
         let vae_name = file_basename(&self.vae_path.to_string_lossy());
-        let te_prec = infer_te_precision(&te_name);
+        let prec = arch_precision_labels(self.device_arch);
+        let te_prec = infer_te_precision(&te_name, self.device_arch);
         let lora_items: Vec<Value> = self
             .resolved_loras
             .iter()
@@ -668,15 +662,12 @@ impl LoadedRecipe for Krea2T2ILoaded {
                     "title": "Krea 2 DiT",
                     "subtitle": dit_name,
                     "kind": "diffusion",
-                    "precision": if self.device_arch >= 120 { "W4A4 / W4A8 + CUDA Graph" } else { "W4A8 + CUDA Graph" },
+                    "precision": prec.krea2_dit_short,
                     "details": {
                         "Weights": dit_name,
-                        "Non-Sensitive": if self.device_arch >= 120 {
-                            "SM120 NVFP4 W4A4 Tensor Core"
-                        } else {
-                            "SM89 NVFP4 W4A8 FP8 Tensor Core"
-                        },
-                        "Sensitive Layers": "attn.gate / attn.wo / mlp.down (W4A8)",
+                        "Non-Sensitive": prec.krea2_dit_smooth_detail,
+                        "Sensitive Layers": prec.krea2_dit_sens_detail,
+                        "Attention": prec.attention,
                         "Execution": "Static CUDA Graph (per-step cancellable)",
                         "Residency": dit_res
                     }

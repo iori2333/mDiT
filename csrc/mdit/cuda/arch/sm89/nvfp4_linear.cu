@@ -1715,6 +1715,16 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_fp8_w8a8(
 }
 
 template <>
+void Nvfp4ArchOps<GpuArch::SM89>::linear_fp8_w8a16(
+    cudaStream_t /*stream*/, const __nv_bfloat16 * /*x_bf16*/,
+    const std::uint8_t * /*w_fp8*/, float /*w_scale*/,
+    __nv_bfloat16 * /*output*/, int /*rows*/, int /*in_features*/,
+    int /*out_features*/) {
+  throw std::invalid_argument(
+      "SM 89 has native FP8 Tensor Cores; use linear_fp8_w8a8.");
+}
+
+template <>
 bool Nvfp4ArchOps<GpuArch::SM89>::supports_fused_ffn_gelu(
     Nvfp4ActMode /*mode*/) noexcept {
   return false;

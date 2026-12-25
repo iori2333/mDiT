@@ -9,12 +9,6 @@
 namespace mdit::models {
 namespace {
 
-bool arch_has_fp4_tc(gpu::GpuArch arch) {
-  return gpu::dispatch_gpu_arch(arch, [&]<gpu::GpuArch ARCH>() -> bool {
-    return gpu::ArchTraits<ARCH>::HAS_FP4_TC;
-  });
-}
-
 void bf16_linear_add(cublasHandle_t blas, cudaStream_t stream,
                      const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
                      __nv_bfloat16 *output, int rows, int in_features,
@@ -45,12 +39,9 @@ Flux3DiT::BlockWeights Flux3DiT::load_block(cublasHandle_t blas,
 
   blk.is_nvfp4 = st.has(prefix + ".q_proj.weight_scale");
   if (blk.is_nvfp4) {
-    // Hybrid W4A4/W4A8 on SM120 (matching Krea2): q/k/v/mlp_in consume smooth
-    // LayerNorm+AdaLN outputs in W4A4; attn_out and heavy-tailed post-SwiGLU
-    // mlp_out use 8-bit FP8 activations (W4A8). On SM89, W4A8 throughout.
-    const gpu::Nvfp4ActMode main_mode =
-        has_fp4_tc_ ? gpu::Nvfp4ActMode::W4A4 : gpu::Nvfp4ActMode::W4A8;
-    const gpu::Nvfp4ActMode out_mode = gpu::Nvfp4ActMode::W4A8;
+    // SM120: Hybrid W4A4/W4A8-FP8; SM89: W4A8-FP8; SM86: W4A8-INT8.
+    const gpu::Nvfp4ActMode main_mode = policy_.nvfp4_smooth_mode;
+    const gpu::Nvfp4ActMode out_mode = policy_.nvfp4_sensitive_mode;
     blk.w_q = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".q_proj",
                                 nullptr, main_mode, scratch);
     blk.w_k = load_nvfp4_linear(dev_, blas, stream, st, prefix + ".k_proj",
@@ -92,7 +83,7 @@ Flux3DiT::BlockWeights Flux3DiT::load_block(cublasHandle_t blas,
 Flux3DiT::Flux3DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
                    const std::string &safetensors_path, Flux3DiTConfig cfg)
     : dev_(dev), cfg_(cfg), arch_(gpu::query_device_arch(dev)),
-      has_fp4_tc_(arch_has_fp4_tc(arch_)) {
+      policy_(gpu::arch_precision_policy(arch_)) {
   SafeTensorsFile st(safetensors_path);
   WeightLoadScratch scratch;
 
@@ -174,7 +165,7 @@ Flux3DiTWorkspace Flux3DiT::allocate_workspace(int max_txt_len, int lat_h,
   const std::size_t v_fp8_b = gpu::align_up_256(
       gpu::AttentionWorkspace::v_fp8_t_bytes(1, total_tokens, cfg_.num_heads));
   const std::size_t v_sc_b = gpu::align_up_256(
-      gpu::AttentionWorkspace::v_sc_bytes(1, total_tokens, cfg_.num_heads));
+      gpu::AttentionWorkspace::v_sc_bytes(1, total_tokens, cfg_.num_heads, arch_));
   const std::size_t attn_scratch_bytes =
       3U * qkv_bytes + k_fp8_b + k_sc_b + v_fp8_b + v_sc_b;
 
@@ -207,14 +198,12 @@ Flux3DiTWorkspace Flux3DiT::allocate_workspace(int max_txt_len, int lat_h,
   ws.mlp_in_bf16 = reinterpret_cast<__nv_bfloat16 *>(base);
   ws.mlp_act_bf16 = reinterpret_cast<__nv_bfloat16 *>(base + mlp_in_b);
 
-  const gpu::ActFormat main_fmt =
-      has_fp4_tc_ ? gpu::ActFormat::NVFP4 : gpu::ActFormat::FP8;
-  ws.act_hidden =
-      gpu::allocate_act_scratch(dev_, main_fmt, total_tokens, H);
-  ws.act_out_attn =
-      gpu::allocate_act_scratch(dev_, gpu::ActFormat::FP8, total_tokens, H);
-  ws.act_out_mlp =
-      gpu::allocate_act_scratch(dev_, gpu::ActFormat::FP8, total_tokens, M);
+  ws.act_hidden = gpu::allocate_act_scratch(
+      dev_, policy_.nvfp4_smooth_act_fmt, total_tokens, H);
+  ws.act_out_attn = gpu::allocate_act_scratch(dev_, policy_.w4a8_act_fmt,
+                                              total_tokens, H);
+  ws.act_out_mlp = gpu::allocate_act_scratch(dev_, policy_.w4a8_act_fmt,
+                                             total_tokens, M);
 
   ws.t_emb = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 256);
   ws.t_hidden = gpu::DeviceBuffer<__nv_bfloat16>(dev_, H);
@@ -284,6 +273,34 @@ void Flux3DiT::run_block(
   const int M = cfg_.mlp_hidden_dim;
   const gpu::AttentionWorkspace attn_ws = ws.attn_ws();
 
+  auto run_attention = [&]() {
+    gpu::per_head_rmsnorm_rope_inplace(
+        stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
+        cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+        gpu::RopeLayout::INTERLEAVED);
+    if (policy_.has_fp8_tc) {
+      gpu::per_head_rmsnorm_rope_to_fp8_k(
+          stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
+          ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+          gpu::RopeLayout::INTERLEAVED);
+      gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, rows, cfg_.num_heads, stream);
+      gpu::flash_attention_d128_bf16(
+          ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(), attn_ws,
+          1, rows, rows, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
+          /*causal=*/false, /*prequantized_kv=*/true, stream);
+    } else {
+      gpu::per_head_rmsnorm_rope_inplace(
+          stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, rows,
+          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+          gpu::RopeLayout::INTERLEAVED);
+      gpu::flash_attention_d128_bf16(
+          ws.q_buf, ws.k_buf, ws.v_buf, nullptr, ws.attn_out_bf16.data(),
+          attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
+          gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/false,
+          stream);
+    }
+  };
+
   if (!blk.is_nvfp4) {
     // Native BF16 block (first image block, all 5 text blocks, last 4 single blocks)
     gpu::layernorm_adaln_spans_bf16(stream, x, prev_res, prev_gate_a,
@@ -298,20 +315,7 @@ void Flux3DiT::run_block(
     gpu::bf16_linear(blas, stream, ws.x_mod_bf16.data(), blk.bf16_v.data(),
                      nullptr, ws.v_buf, rows, H, H);
 
-    gpu::per_head_rmsnorm_rope_inplace(
-        stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-        cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-        gpu::RopeLayout::INTERLEAVED);
-    gpu::per_head_rmsnorm_rope_to_fp8_k(
-        stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
-        ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-        gpu::RopeLayout::INTERLEAVED);
-    gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, rows, cfg_.num_heads, stream);
-
-    gpu::flash_attention_d128_bf16(
-        ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(), attn_ws,
-        1, rows, rows, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
-        /*causal=*/false, /*prequantized_kv=*/true, stream);
+    run_attention();
 
     gpu::bf16_linear(blas, stream, ws.attn_out_bf16.data(),
                      blk.bf16_attn_out.data(), nullptr, ws.out_buf.data(), rows,
@@ -327,12 +331,11 @@ void Flux3DiT::run_block(
   }
 
   // NVFP4 block (content_mode_blocks.image.1..4 and single_blocks.0..23):
-  // Hybrid W4A4/W4A8 on SM120, W4A8 throughout on SM89.
-  const gpu::Nvfp4ActMode main_mode =
-      has_fp4_tc_ ? gpu::Nvfp4ActMode::W4A4 : gpu::Nvfp4ActMode::W4A8;
-  const gpu::ActFormat main_fmt =
-      has_fp4_tc_ ? gpu::ActFormat::NVFP4 : gpu::ActFormat::FP8;
-  constexpr gpu::Nvfp4ActMode out_mode = gpu::Nvfp4ActMode::W4A8;
+  // SM120: Hybrid W4A4/W4A8-FP8; SM89: W4A8-FP8; SM86: W4A8-INT8.
+  const gpu::Nvfp4ActMode main_mode = policy_.nvfp4_smooth_mode;
+  const gpu::ActFormat main_fmt = policy_.nvfp4_smooth_act_fmt;
+  const gpu::Nvfp4ActMode out_mode = policy_.nvfp4_sensitive_mode;
+  const gpu::ActFormat out_fmt = policy_.w4a8_act_fmt;
 
   gpu::fused_layernorm_adaln_quant_spans(
       stream, main_fmt, x, prev_res, prev_gate_a, prev_gate_b, scale_a, shift_a,
@@ -351,23 +354,11 @@ void Flux3DiT::run_block(
                              ws.v_buf, rows, H, H);
   });
 
-  gpu::per_head_rmsnorm_rope_inplace(
-      stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-      cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-      gpu::RopeLayout::INTERLEAVED);
-  gpu::per_head_rmsnorm_rope_to_fp8_k(
-      stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
-      ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-      gpu::RopeLayout::INTERLEAVED);
-  gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, rows, cfg_.num_heads, stream);
+  run_attention();
 
   const gpu::QuantizedActView attn_act = ws.act_out_attn.view();
-  gpu::flash_attention_d128_bf16(
-      ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(), attn_ws, 1,
-      rows, rows, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
-      /*causal=*/false, /*prequantized_kv=*/true, stream);
-  gpu::quantize_rows_bf16(stream, gpu::ActFormat::FP8, ws.attn_out_bf16.data(),
-                          attn_act, rows, H);
+  gpu::quantize_rows_bf16(stream, out_fmt, ws.attn_out_bf16.data(), attn_act,
+                          rows, H);
 
   gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
     using Ops = gpu::Nvfp4ArchOps<ARCH>;
@@ -378,7 +369,7 @@ void Flux3DiT::run_block(
                              ws.mlp_in_bf16, rows, H, 2 * M);
   });
 
-  gpu::fused_swiglu_quant(stream, gpu::ActFormat::FP8, ws.mlp_in_bf16,
+  gpu::fused_swiglu_quant(stream, out_fmt, ws.mlp_in_bf16,
                           ws.act_out_mlp.view(), rows, M);
 
   gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {

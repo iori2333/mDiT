@@ -14,29 +14,29 @@
 
 namespace mdit::gpu {
 
-// Quantized activation format consumed by quantized linear GEMMs.
-enum class ActFormat : std::uint8_t {
-  INT8,  // SM86 w4a8:  int8[M, K] + per-row float[M]
-  FP8,   // SM89/120 w4a8: fp8_e4m3[M, K] + per-row float[M]
-  NVFP4, // SM120 w4a4: u8[M, K/2] + ue4m3[M, K/16] + per-row float[M]
-};
+// Quantized activation format (`ActFormat`) is declared in `cuda/arch_dispatch.hpp`.
 
 struct QuantizedActView {
   void *data = nullptr;
   void *block_scales = nullptr;
   float *row_scales = nullptr;
+  // True when `data` has at least `align_up(rows, 128)` rows allocated,
+  // enabling unconditional 128-row-tile cp.async loads on SM86.
+  bool row_padded_128 = false;
 };
 
 struct QuantizedActScratch {
   DeviceBuffer<std::byte> data;
   DeviceBuffer<std::byte> block_scales;
   DeviceBuffer<float> row_scales;
+  bool row_padded_128 = false;
 
   QuantizedActView view() noexcept {
     return QuantizedActView{
         data.empty() ? nullptr : data.data(),
         block_scales.empty() ? nullptr : block_scales.data(),
         row_scales.empty() ? nullptr : row_scales.data(),
+        row_padded_128,
     };
   }
 
@@ -169,11 +169,13 @@ void fused_swiglu_quant_split(cudaStream_t stream, ActFormat format,
                               int rows, int mlp_dim);
 
 // Split-and-quantize a slice [split_begin .. split_begin + split_count) of
-// [rows, total_splits * split_cols] BF16 into contiguous FP8 buffers.
-void split_quantize_rows_fp8(cudaStream_t stream, const __nv_bfloat16 *src_bf16,
-                             std::uint8_t *dst_fp8_base,
-                             float *dst_scales_base, int rows, int total_splits,
-                             int split_begin, int split_count, int split_cols);
+// [rows, total_splits * split_cols] BF16 into contiguous W4A8 buffers
+// (`ActFormat::FP8` on SM89/SM120, `ActFormat::INT8` on SM86).
+void split_quantize_rows_w4a8(cudaStream_t stream, ActFormat format,
+                              const __nv_bfloat16 *src_bf16,
+                              void *dst_data_base, float *dst_scales_base,
+                              int rows, int total_splits, int split_begin,
+                              int split_count, int split_cols);
 
 // Split-and-quantize a slice [split_begin .. split_begin + split_count) of
 // [rows, total_splits * split_cols] BF16 into contiguous NVFP4 buffers
@@ -232,6 +234,11 @@ void silu_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,
 // Elementwise SiLU(gate) * up from concatenated [rows, 2*mlp_dim] -> [rows, mlp_dim] BF16.
 void swiglu_concat_bf16(cudaStream_t stream, const __nv_bfloat16 *mlp_in,
                         __nv_bfloat16 *out, int rows, int mlp_dim);
+
+// Elementwise SiLU(gate) * up from two separate [rows, mlp_dim] buffers -> [rows, mlp_dim] BF16.
+void swiglu_split_bf16(cudaStream_t stream, const __nv_bfloat16 *gate,
+                       const __nv_bfloat16 *up, __nv_bfloat16 *out, int rows,
+                       int mlp_dim);
 
 // Transpose [channels, h, w] FP32 -> [h * w, channels] BF16 and inverse.
 void nchw_f32_to_nhwc_bf16(cudaStream_t stream, const float *in_nchw,

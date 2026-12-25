@@ -30,6 +30,18 @@ __device__ __forceinline__ float decode_e4m3_nonneg_scale(std::uint8_t bits) {
   return __half2float(__ushort_as_half(h_bits)) * 256.0F;
 }
 
+__device__ __forceinline__ std::uint32_t quantize_i8x4(float2 p0, float2 p1,
+                                                       float inv_scale) {
+  const int q0 = max(-127, min(127, __float2int_rn(p0.x * inv_scale)));
+  const int q1 = max(-127, min(127, __float2int_rn(p0.y * inv_scale)));
+  const int q2 = max(-127, min(127, __float2int_rn(p1.x * inv_scale)));
+  const int q3 = max(-127, min(127, __float2int_rn(p1.y * inv_scale)));
+  return (static_cast<std::uint32_t>(q0) & 0xFFU) |
+         ((static_cast<std::uint32_t>(q1) & 0xFFU) << 8) |
+         ((static_cast<std::uint32_t>(q2) & 0xFFU) << 16) |
+         ((static_cast<std::uint32_t>(q3) & 0xFFU) << 24);
+}
+
 __device__ __forceinline__ std::uint32_t quantize_fp8x4(float2 p0, float2 p1,
                                                         float inv_scale) {
   const __nv_fp8x2_storage_t lo =
@@ -219,6 +231,27 @@ __global__ void swiglu_concat_bf16_kernel(
   float2 gp0, gp1, up0, up1;
   load_bf16x4(gate_v + c, gp0, gp1);
   load_bf16x4(up_v + c, up0, up1);
+  const float2 y0 =
+      make_float2(silu_f32(gp0.x) * up0.x, silu_f32(gp0.y) * up0.y);
+  const float2 y1 =
+      make_float2(silu_f32(gp1.x) * up1.x, silu_f32(gp1.y) * up1.y);
+  reinterpret_cast<uint2 *>(out)[idx] = pack_bf16x4(y0, y1);
+}
+
+__global__ void swiglu_split_bf16_kernel(
+    const __nv_bfloat16 *__restrict__ gate,
+    const __nv_bfloat16 *__restrict__ up, __nv_bfloat16 *__restrict__ out,
+    int rows, int mlp_dim) {
+  const int vec_cols = mlp_dim >> 2;
+  const std::size_t total = static_cast<std::size_t>(rows) * vec_cols;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  float2 gp0, gp1, up0, up1;
+  load_bf16x4(reinterpret_cast<const uint2 *>(gate) + idx, gp0, gp1);
+  load_bf16x4(reinterpret_cast<const uint2 *>(up) + idx, up0, up1);
   const float2 y0 =
       make_float2(silu_f32(gp0.x) * up0.x, silu_f32(gp0.y) * up0.y);
   const float2 y1 =
@@ -547,7 +580,9 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
   if (threadIdx.x == 0) {
-    if constexpr (FORMAT == ActFormat::FP8) {
+    if constexpr (FORMAT == ActFormat::INT8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
+    } else if constexpr (FORMAT == ActFormat::FP8) {
       row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
     } else {
       row_scale_shared = (row_max > 0.0F)
@@ -558,7 +593,16 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
   }
   __syncthreads();
 
-  if constexpr (FORMAT == ActFormat::FP8) {
+  if constexpr (FORMAT == ActFormat::INT8) {
+    const float inv_s = 1.0F / row_scale_shared;
+    auto *out_v =
+        reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
+    for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+      float2 p0, p1;
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_v[col4] = quantize_i8x4(p0, p1, inv_s);
+    }
+  } else if constexpr (FORMAT == ActFormat::FP8) {
     const float inv_s = 1.0F / row_scale_shared;
     auto *out_v =
         reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
@@ -630,6 +674,77 @@ __global__ void gated_residual_add_bf16_kernel(
     xp1.x += op1.x * gp1.x;
     xp1.y += op1.y * gp1.y;
     x_v[col4] = pack_bf16x4(xp0, xp1);
+  }
+}
+
+__global__ void quantize_rows_i8_vec4(const __nv_bfloat16 *__restrict__ input,
+                                      std::int8_t *__restrict__ quantized,
+                                      float *__restrict__ scales, int columns) {
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float row_scale;
+
+  const int vec_cols = columns >> 2;
+  const std::size_t row_vec_offset =
+      static_cast<std::size_t>(blockIdx.x) * vec_cols;
+  const auto *in_vec = reinterpret_cast<const uint2 *>(input) + row_vec_offset;
+  auto *out_vec = reinterpret_cast<std::uint32_t *>(quantized) + row_vec_offset;
+
+  // Single-pass DRAM read for common DiT hidden widths (<= 8192 -> <= 8 uint2/thread).
+  constexpr int MAX_CACHED = 8;
+  if (vec_cols <= THREADS * MAX_CACHED) {
+    uint2 cached[MAX_CACHED];
+    float maximum = 0.0F;
+#pragma unroll
+    for (int i = 0; i < MAX_CACHED; ++i) {
+      const int col4 = static_cast<int>(threadIdx.x) + i * THREADS;
+      if (col4 < vec_cols) {
+        const uint2 raw = in_vec[col4];
+        cached[i] = raw;
+        float2 p0, p1;
+        load_bf16x4(&raw, p0, p1);
+        maximum = fmaxf(maximum, fmaxf(fabsf(p0.x), fabsf(p0.y)));
+        maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
+      }
+    }
+    const float row_maximum = BlockReduce(reduction).Reduce(maximum, Maximum{});
+    if (threadIdx.x == 0) {
+      row_scale = fmaxf(row_maximum, 1.0e-8F) / 127.0F;
+      scales[blockIdx.x] = row_scale;
+    }
+    __syncthreads();
+    const float inv_s = 1.0F / row_scale;
+#pragma unroll
+    for (int i = 0; i < MAX_CACHED; ++i) {
+      const int col4 = static_cast<int>(threadIdx.x) + i * THREADS;
+      if (col4 < vec_cols) {
+        float2 p0, p1;
+        load_bf16x4(&cached[i], p0, p1);
+        out_vec[col4] = quantize_i8x4(p0, p1, inv_s);
+      }
+    }
+    return;
+  }
+
+  float maximum = 0.0F;
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+    float2 p0, p1;
+    load_bf16x4(in_vec + col4, p0, p1);
+    maximum = fmaxf(maximum, fmaxf(fabsf(p0.x), fabsf(p0.y)));
+    maximum = fmaxf(maximum, fmaxf(fabsf(p1.x), fabsf(p1.y)));
+  }
+  const float row_maximum = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    row_scale = fmaxf(row_maximum, 1.0e-8F) / 127.0F;
+    scales[blockIdx.x] = row_scale;
+  }
+  __syncthreads();
+  const float inv_s = 1.0F / row_scale;
+
+  for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+    float2 p0, p1;
+    load_bf16x4(in_vec + col4, p0, p1);
+    out_vec[col4] = quantize_i8x4(p0, p1, inv_s);
   }
 }
 
@@ -915,7 +1030,9 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
   if (threadIdx.x == 0) {
-    if constexpr (FORMAT == ActFormat::FP8) {
+    if constexpr (FORMAT == ActFormat::INT8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
+    } else if constexpr (FORMAT == ActFormat::FP8) {
       row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
     } else {
       row_scale_shared = (row_max > 0.0F)
@@ -926,7 +1043,16 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
   }
   __syncthreads();
 
-  if constexpr (FORMAT == ActFormat::FP8) {
+  if constexpr (FORMAT == ActFormat::INT8) {
+    const float inv_s = 1.0F / row_scale_shared;
+    auto *out_v =
+        reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
+    for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+      float2 p0, p1;
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_v[col4] = quantize_i8x4(p0, p1, inv_s);
+    }
+  } else if constexpr (FORMAT == ActFormat::FP8) {
     const float inv_s = 1.0F / row_scale_shared;
     auto *out_v =
         reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
@@ -1129,7 +1255,9 @@ __global__ void fused_swiglu_quant_kernel(
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
   if (threadIdx.x == 0) {
-    if constexpr (FORMAT == ActFormat::FP8) {
+    if constexpr (FORMAT == ActFormat::INT8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
+    } else if constexpr (FORMAT == ActFormat::FP8) {
       row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
     } else {
       row_scale_shared = (row_max > 0.0F)
@@ -1140,7 +1268,16 @@ __global__ void fused_swiglu_quant_kernel(
   }
   __syncthreads();
 
-  if constexpr (FORMAT == ActFormat::FP8) {
+  if constexpr (FORMAT == ActFormat::INT8) {
+    const float inv_s = 1.0F / row_scale_shared;
+    auto *out_v =
+        reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
+    for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+      float2 p0, p1;
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_v[col4] = quantize_i8x4(p0, p1, inv_s);
+    }
+  } else if constexpr (FORMAT == ActFormat::FP8) {
     const float inv_s = 1.0F / row_scale_shared;
     auto *out_v =
         reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
@@ -1213,7 +1350,9 @@ __global__ void fused_swiglu_quant_split_kernel(
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
   if (threadIdx.x == 0) {
-    if constexpr (FORMAT == ActFormat::FP8) {
+    if constexpr (FORMAT == ActFormat::INT8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
+    } else if constexpr (FORMAT == ActFormat::FP8) {
       row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
     } else {
       row_scale_shared = (row_max > 0.0F)
@@ -1224,7 +1363,16 @@ __global__ void fused_swiglu_quant_split_kernel(
   }
   __syncthreads();
 
-  if constexpr (FORMAT == ActFormat::FP8) {
+  if constexpr (FORMAT == ActFormat::INT8) {
+    const float inv_s = 1.0F / row_scale_shared;
+    auto *out_v =
+        reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
+    for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
+      float2 p0, p1;
+      load_bf16x4(s_staged + col4, p0, p1);
+      out_v[col4] = quantize_i8x4(p0, p1, inv_s);
+    }
+  } else if constexpr (FORMAT == ActFormat::FP8) {
     const float inv_s = 1.0F / row_scale_shared;
     auto *out_v =
         reinterpret_cast<std::uint32_t *>(out_data) + row * vec_cols;
@@ -1267,9 +1415,10 @@ __global__ void fused_swiglu_quant_split_kernel(
   }
 }
 
-__global__ void split_quantize_rows_fp8_kernel(
+template <ActFormat FORMAT>
+__global__ void split_quantize_rows_w4a8_kernel(
     const __nv_bfloat16 *__restrict__ src_bf16,
-    std::uint8_t *__restrict__ dst_fp8_base,
+    std::uint8_t *__restrict__ dst_data_base,
     float *__restrict__ dst_scales_base, int rows, int total_splits,
     int split_begin, int split_cols) {
   constexpr int Q_THREADS = 64;
@@ -1296,20 +1445,28 @@ __global__ void split_quantize_rows_fp8_kernel(
   }
   const float row_max = BlockReduce(reduction).Reduce(maximum, Maximum{});
   if (threadIdx.x == 0) {
-    row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
+    if constexpr (FORMAT == ActFormat::INT8) {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / 127.0F;
+    } else {
+      row_scale_shared = fmaxf(row_max, 1.0e-8F) / FP8_ACT_RANGE;
+    }
     dst_scales_base[static_cast<std::size_t>(s_out) * rows + row] =
         row_scale_shared;
   }
   __syncthreads();
   const float inv_s = 1.0F / row_scale_shared;
   auto *out_v = reinterpret_cast<std::uint32_t *>(
-                    dst_fp8_base +
+                    dst_data_base +
                     static_cast<std::size_t>(s_out) * rows * split_cols) +
                 row * vec_cols;
   for (int col4 = threadIdx.x; col4 < vec_cols; col4 += Q_THREADS) {
     float2 p0, p1;
     load_bf16x4(in_v + col4, p0, p1);
-    out_v[col4] = quantize_fp8x4(p0, p1, inv_s);
+    if constexpr (FORMAT == ActFormat::INT8) {
+      out_v[col4] = quantize_i8x4(p0, p1, inv_s);
+    } else {
+      out_v[col4] = quantize_fp8x4(p0, p1, inv_s);
+    }
   }
 }
 
@@ -1847,7 +2004,17 @@ QuantizedActScratch allocate_act_scratch(DeviceId device, ActFormat format,
   const std::size_t elems =
       static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(max_cols);
   switch (format) {
-  case ActFormat::INT8:
+  case ActFormat::INT8: {
+    const std::size_t padded_rows =
+        (static_cast<std::size_t>(max_rows) + 127U) &
+        ~static_cast<std::size_t>(127U);
+    scratch.data = DeviceBuffer<std::byte>(
+        device, padded_rows * static_cast<std::size_t>(max_cols));
+    scratch.row_scales =
+        DeviceBuffer<float>(device, static_cast<std::size_t>(max_rows));
+    scratch.row_padded_128 = true;
+    return scratch;
+  }
   case ActFormat::FP8:
     scratch.data = DeviceBuffer<std::byte>(device, elems);
     scratch.row_scales =
@@ -1899,7 +2066,11 @@ void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
   if (rows <= 0 || cols <= 0 || (cols % 16) != 0) {
     throw std::invalid_argument("quantize_rows_bf16 requires cols % 16 == 0.");
   }
-  if (format == ActFormat::FP8) {
+  if (format == ActFormat::INT8) {
+    quantize_rows_i8_vec4<<<rows, THREADS, 0, stream>>>(
+        input, static_cast<std::int8_t *>(out_act.data), out_act.row_scales,
+        cols);
+  } else if (format == ActFormat::FP8) {
     quantize_rows_fp8_vec4<<<rows, THREADS, 0, stream>>>(
         input, static_cast<std::uint8_t *>(out_act.data), out_act.row_scales,
         cols);
@@ -1909,7 +2080,7 @@ void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
         static_cast<std::uint8_t *>(out_act.block_scales), out_act.row_scales,
         rows, cols);
   } else {
-    throw std::invalid_argument("Unsupported ActFormat on SM120.");
+    throw std::invalid_argument("Unsupported ActFormat in quantize_rows_bf16.");
   }
   check_cuda(cudaPeekAtLastError(), "Launch quantize_rows_bf16");
 }
@@ -1968,6 +2139,8 @@ void fused_residual_rmsnorm_adaln_quant(
     launch.template operator()<ActFormat::NVFP4>();
   } else if (format == ActFormat::FP8) {
     launch.template operator()<ActFormat::FP8>();
+  } else if (format == ActFormat::INT8) {
+    launch.template operator()<ActFormat::INT8>();
   } else {
     throw std::invalid_argument("Unsupported ActFormat.");
   }
@@ -2041,6 +2214,10 @@ void fused_swiglu_quant(cudaStream_t stream, ActFormat format,
     fused_swiglu_quant_kernel<ActFormat::FP8>
         <<<rows, THREADS, smem_bytes, stream>>>(
             gate_up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
+  } else if (format == ActFormat::INT8) {
+    fused_swiglu_quant_kernel<ActFormat::INT8>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            gate_up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
   } else {
     throw std::invalid_argument("Unsupported ActFormat for fused_swiglu_quant");
   }
@@ -2062,6 +2239,10 @@ void fused_swiglu_quant_split(cudaStream_t stream, ActFormat format,
     fused_swiglu_quant_split_kernel<ActFormat::FP8>
         <<<rows, THREADS, smem_bytes, stream>>>(
             gate, up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
+  } else if (format == ActFormat::INT8) {
+    fused_swiglu_quant_split_kernel<ActFormat::INT8>
+        <<<rows, THREADS, smem_bytes, stream>>>(
+            gate, up, out_act.data, blk, out_act.row_scales, rows, mlp_dim);
   } else {
     throw std::invalid_argument(
         "Unsupported ActFormat for fused_swiglu_quant_split");
@@ -2069,20 +2250,31 @@ void fused_swiglu_quant_split(cudaStream_t stream, ActFormat format,
   check_cuda(cudaPeekAtLastError(), "Launch fused_swiglu_quant_split_kernel");
 }
 
-void split_quantize_rows_fp8(cudaStream_t stream, const __nv_bfloat16 *src_bf16,
-                             std::uint8_t *dst_fp8_base,
-                             float *dst_scales_base, int rows, int total_splits,
-                             int split_begin, int split_count, int split_cols) {
+void split_quantize_rows_w4a8(cudaStream_t stream, ActFormat format,
+                              const __nv_bfloat16 *src_bf16,
+                              void *dst_data_base, float *dst_scales_base,
+                              int rows, int total_splits, int split_begin,
+                              int split_count, int split_cols) {
   if ((split_cols % 4) != 0) {
     throw std::invalid_argument(
-        "split_quantize_rows_fp8 requires split_cols % 4 == 0.");
+        "split_quantize_rows_w4a8 requires split_cols % 4 == 0.");
   }
   const dim3 grid(static_cast<unsigned int>(rows),
                   static_cast<unsigned int>(split_count));
-  split_quantize_rows_fp8_kernel<<<grid, 64, 0, stream>>>(
-      src_bf16, dst_fp8_base, dst_scales_base, rows, total_splits, split_begin,
-      split_cols);
-  check_cuda(cudaPeekAtLastError(), "Launch split_quantize_rows_fp8_kernel");
+  auto *dst_u8 = static_cast<std::uint8_t *>(dst_data_base);
+  if (format == ActFormat::INT8) {
+    split_quantize_rows_w4a8_kernel<ActFormat::INT8><<<grid, 64, 0, stream>>>(
+        src_bf16, dst_u8, dst_scales_base, rows, total_splits, split_begin,
+        split_cols);
+  } else if (format == ActFormat::FP8) {
+    split_quantize_rows_w4a8_kernel<ActFormat::FP8><<<grid, 64, 0, stream>>>(
+        src_bf16, dst_u8, dst_scales_base, rows, total_splits, split_begin,
+        split_cols);
+  } else {
+    throw std::invalid_argument(
+        "split_quantize_rows_w4a8 supports ActFormat::INT8 or ActFormat::FP8.");
+  }
+  check_cuda(cudaPeekAtLastError(), "Launch split_quantize_rows_w4a8_kernel");
 }
 
 void split_quantize_rows_nvfp4(cudaStream_t stream,
@@ -2212,6 +2404,19 @@ void swiglu_concat_bf16(cudaStream_t stream, const __nv_bfloat16 *mlp_in,
   check_cuda(cudaPeekAtLastError(), "Launch swiglu_concat_bf16_kernel");
 }
 
+void swiglu_split_bf16(cudaStream_t stream, const __nv_bfloat16 *gate,
+                       const __nv_bfloat16 *up, __nv_bfloat16 *out, int rows,
+                       int mlp_dim) {
+  if ((mlp_dim % 4) != 0) {
+    throw std::invalid_argument("swiglu_split_bf16 requires mlp_dim % 4 == 0");
+  }
+  const std::size_t total = static_cast<std::size_t>(rows) * (mlp_dim >> 2);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  swiglu_split_bf16_kernel<<<grid, THREADS, 0, stream>>>(gate, up, out, rows,
+                                                         mlp_dim);
+  check_cuda(cudaPeekAtLastError(), "Launch swiglu_split_bf16_kernel");
+}
+
 void layernorm_adaln_spans_bf16(
     cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
     const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
@@ -2264,6 +2469,8 @@ void fused_layernorm_adaln_quant_spans(
     launch.template operator()<ActFormat::NVFP4>();
   } else if (format == ActFormat::FP8) {
     launch.template operator()<ActFormat::FP8>();
+  } else if (format == ActFormat::INT8) {
+    launch.template operator()<ActFormat::INT8>();
   } else {
     throw std::invalid_argument(
         "Unsupported ActFormat for fused_layernorm_adaln_quant_spans");

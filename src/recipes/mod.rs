@@ -185,3 +185,74 @@ pub fn parse_residency_i32(residency: &str) -> Result<i32> {
         ),
     }
 }
+
+/// Canonical per-architecture precision labels mirroring C++ `ArchPrecisionPolicy`.
+#[derive(Debug, Clone, Copy)]
+pub struct ArchPrecisionLabels {
+    pub nvfp4_smooth: &'static str,
+    pub nvfp4_sensitive: &'static str,
+    pub fp8_te: &'static str,
+    pub nvfp4_te: &'static str,
+    pub attention: &'static str,
+    pub krea2_dit_short: &'static str,
+    pub krea2_dit_smooth_detail: &'static str,
+    pub krea2_dit_sens_detail: &'static str,
+    pub flux3_dit_short: &'static str,
+    pub flux3_dit_detail: &'static str,
+}
+
+pub fn arch_precision_labels(device_arch: i32) -> ArchPrecisionLabels {
+    if device_arch >= 120 {
+        ArchPrecisionLabels {
+            nvfp4_smooth: "W4A4 (NVFP4 TC)",
+            nvfp4_sensitive: "W4A8-FP8",
+            fp8_te: "W8A8 FP8",
+            nvfp4_te: "W4A8-FP8 NVFP4",
+            attention: "FP8->FP16 FA2",
+            krea2_dit_short: "W4A4 / W4A8-FP8 + CUDA Graph",
+            krea2_dit_smooth_detail: "SM120 NVFP4 W4A4 Tensor Core",
+            krea2_dit_sens_detail: "attn.gate / attn.wo / mlp.down (W4A8-FP8)",
+            flux3_dit_short: "Mixed BF16 + W4A4/W4A8-FP8 NVFP4 + CUDA Graph",
+            flux3_dit_detail: "Official BFL Mixed BF16 + SM120 Hybrid W4A4/W4A8-FP8 NVFP4",
+        }
+    } else if device_arch >= 89 {
+        ArchPrecisionLabels {
+            nvfp4_smooth: "W4A8-FP8",
+            nvfp4_sensitive: "W4A8-FP8",
+            fp8_te: "W8A8 FP8",
+            nvfp4_te: "W4A8-FP8 NVFP4",
+            attention: "FP8->FP16 FA2",
+            krea2_dit_short: "W4A8-FP8 + CUDA Graph",
+            krea2_dit_smooth_detail: "SM89 NVFP4 W4A8-FP8 Tensor Core",
+            krea2_dit_sens_detail: "attn.gate / attn.wo / mlp.down (W4A8-FP8)",
+            flux3_dit_short: "Mixed BF16 + W4A8-FP8 NVFP4 + CUDA Graph",
+            flux3_dit_detail: "Official BFL Mixed BF16 + SM89 W4A8-FP8 NVFP4",
+        }
+    } else {
+        ArchPrecisionLabels {
+            nvfp4_smooth: "W4A8-INT8",
+            nvfp4_sensitive: "W4A8-INT8",
+            fp8_te: "W8A16 (FP8->BF16 TC)",
+            nvfp4_te: "W4A8-INT8 NVFP4",
+            attention: "Full-INT8 SageAttention (kv>=256) / BF16 FA2",
+            krea2_dit_short: "W4A8-INT8 + SageAttn + CUDA Graph",
+            krea2_dit_smooth_detail: "SM86 NVFP4 W4A8-INT8 Tensor Core",
+            krea2_dit_sens_detail: "attn.gate / attn.wo / mlp.down (W4A8-INT8)",
+            flux3_dit_short: "Mixed BF16 + W4A8-INT8 NVFP4 + SageAttn + CUDA Graph",
+            flux3_dit_detail: "Official BFL Mixed BF16 + SM86 W4A8-INT8 NVFP4",
+        }
+    }
+}
+
+pub fn infer_te_precision(path: &str, device_arch: i32) -> &'static str {
+    let labels = arch_precision_labels(device_arch);
+    let fname = Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    if fname.to_ascii_lowercase().contains("fp8") {
+        labels.fp8_te
+    } else {
+        labels.nvfp4_te
+    }
+}

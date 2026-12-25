@@ -73,9 +73,9 @@ struct Flux3DiTWorkspace {
   __nv_bfloat16 *mlp_act_bf16 = nullptr; // [max_total_tokens, 9216] (BF16 blocks)
 
   // Quantized activation scratch for NVFP4 blocks
-  gpu::QuantizedActScratch act_hidden;   // [max_total_tokens, 3072] NVFP4 on SM120, FP8 on SM89
-  gpu::QuantizedActScratch act_out_attn; // [max_total_tokens, 3072] FP8 (W4A8 output proj)
-  gpu::QuantizedActScratch act_out_mlp;  // [max_total_tokens, 9216] FP8 (W4A8 output proj)
+  gpu::QuantizedActScratch act_hidden;   // [max_total_tokens, 3072] NVFP4 (SM120) / FP8 (SM89) / INT8 (SM86)
+  gpu::QuantizedActScratch act_out_attn; // [max_total_tokens, 3072] FP8 (SM89/120) / INT8 (SM86)
+  gpu::QuantizedActScratch act_out_mlp;  // [max_total_tokens, 9216] FP8 (SM89/120) / INT8 (SM86)
 
   // Timestep & modulation vectors (all tiny, fixed size)
   gpu::DeviceBuffer<__nv_bfloat16> t_emb;          // [256]
@@ -146,8 +146,7 @@ private:
     gpu::DeviceBuffer<__nv_bfloat16> bf16_mlp_out;
 
     // NVFP4 weights (when is_nvfp4):
-    // SM120 uses Hybrid W4A4/W4A8 (q/k/v/mlp_in in W4A4; attn_out/mlp_out in W4A8).
-    // SM89 uses W4A8 throughout.
+    // SM120: Hybrid W4A4/W4A8-FP8; SM89: W4A8-FP8; SM86: W4A8-INT8.
     gpu::Nvfp4PreparedWeight w_q;
     gpu::Nvfp4PreparedWeight w_k;
     gpu::Nvfp4PreparedWeight w_v;
@@ -173,7 +172,7 @@ private:
   DeviceId dev_;
   Flux3DiTConfig cfg_;
   gpu::GpuArch arch_;
-  bool has_fp4_tc_ = false;
+  gpu::ArchPrecisionPolicy policy_{};
   std::size_t total_weight_bytes_ = 0;
 
   // Input / time / modulation / final projections (all BF16, bias=False)
