@@ -34,33 +34,6 @@ __device__ __forceinline__ void atomic_max_nonneg_f32(float *addr, float val) {
   atomicMax(reinterpret_cast<unsigned int *>(addr), __float_as_uint(val));
 }
 
-__device__ __forceinline__ void
-quantize_block16_fixed_s2_attn(float v0, float v1, float v2, float v3,
-                               std::uint8_t &out_b0, std::uint8_t &out_b1,
-                               std::uint8_t &out_scale_e4m3) {
-  constexpr float FIXED_S2 = 0.125F; // covers block amax up to 336.0
-  constexpr float INV_6_S2 = 1.0F / (6.0F * FIXED_S2);
-  float bmax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-  bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFU, bmax, 1));
-  bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFU, bmax, 2));
-
-  std::uint8_t e4m3_bits = 0U;
-  float inv_eff = 0.0F;
-  if (bmax > 0.0F) {
-    e4m3_bits = static_cast<std::uint8_t>(
-        __nv_cvt_float_to_fp8(bmax * INV_6_S2, __NV_SATFINITE, __NV_E4M3));
-    const float eff = decode_e4m3_nonneg_scale_attn(e4m3_bits) * FIXED_S2;
-    if (eff > 0.0F) {
-      inv_eff = 1.0F / eff;
-    }
-  }
-  out_scale_e4m3 = e4m3_bits;
-  out_b0 = static_cast<std::uint8_t>(__nv_cvt_float2_to_fp4x2(
-      make_float2(v0 * inv_eff, v1 * inv_eff), __NV_E2M1, cudaRoundNearest));
-  out_b1 = static_cast<std::uint8_t>(__nv_cvt_float2_to_fp4x2(
-      make_float2(v2 * inv_eff, v3 * inv_eff), __NV_E2M1, cudaRoundNearest));
-}
-
 __device__ __forceinline__ std::uint16_t f2_to_e4m3x2(float a, float b) {
   return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
@@ -709,14 +682,17 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
   };
 
   if constexpr (KV_ALIGNED) {
+#pragma unroll 1
     for (int kv_tile = 0; kv_tile < active_kv_tiles; ++kv_tile) {
       process_kv_tile(kv_tile, false);
     }
   } else {
     const int full_tiles = min(active_kv_tiles, kv_tokens / BC);
+#pragma unroll 1
     for (int kv_tile = 0; kv_tile < full_tiles; ++kv_tile) {
       process_kv_tile(kv_tile, false);
     }
+#pragma unroll 1
     for (int kv_tile = full_tiles; kv_tile < active_kv_tiles; ++kv_tile) {
       process_kv_tile(kv_tile, true);
     }
@@ -744,7 +720,23 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
   }
 
   if constexpr (FUSED_NVFP4_OUT) {
-    constexpr float FIXED_S2 = 0.125F;
+    // Stage o_h[16][2] into dead sK/sV SMEM so all 32 accumulator registers
+    // die before NVFP4 quantization (0 local memory spills).
+    __syncthreads();
+    auto *sO0 = reinterpret_cast<__half2(*)[64]>(sK);
+    auto *sO1 = reinterpret_cast<__half2(*)[64]>(sV);
+    const int warp_s_row = warp * 8 + grp;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+      sO0[warp_s_row][n * 4 + t] =
+          *reinterpret_cast<const __half2 *>(&o_h[n][0]);
+      sO1[warp_s_row][n * 4 + t] =
+          *reinterpret_cast<const __half2 *>(&o_h[n][1]);
+    }
+    __syncwarp();
+
+    constexpr float FIXED_S2 = 0.125F; // covers block amax up to 336.0
+    constexpr float INV_6_S2 = 1.0F / (6.0F * FIXED_S2);
     const int lane_grp_base = lane & ~3;
     const std::size_t total_rows =
         static_cast<std::size_t>(batch) * static_cast<std::size_t>(q_tokens);
@@ -754,8 +746,14 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
         static_cast<std::size_t>(num_heads) * (D / 2);
     const std::size_t head_packed_off =
         static_cast<std::size_t>(head) * (D / 2);
+    const int d_thread_base = t * 32;
 
-    auto emit_nvfp4_row = [&](int local_row, float factor, int row_slot) {
+#pragma unroll 1
+    for (int r_pass = 0; r_pass < 2; ++r_pass) {
+      const __half2 *row_h2 =
+          (r_pass == 0) ? sO0[warp_s_row] : sO1[warp_s_row];
+      const int local_row = (r_pass == 0) ? g_row0 : g_row1;
+      const float factor = (r_pass == 0) ? factor0 : factor1;
       const std::size_t flat_row =
           static_cast<std::size_t>(batch_idx) * q_tokens +
           static_cast<std::size_t>(local_row);
@@ -767,69 +765,96 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
                      head_off;
         }
       }
-      std::uint8_t blk_sc[8];
-#pragma unroll
-      for (int b = 0; b < 8; ++b) {
-        const float2 p0 = __half22float2(
-            *reinterpret_cast<const __half2 *>(&o_h[2 * b + 0][row_slot]));
-        const float2 p1 = __half22float2(
-            *reinterpret_cast<const __half2 *>(&o_h[2 * b + 1][row_slot]));
-        const float2 vs0 = *reinterpret_cast<const float2 *>(
-            &v_head_sc[b * 16 + t * 2]);
-        const float2 vs1 = *reinterpret_cast<const float2 *>(
-            &v_head_sc[b * 16 + 8 + t * 2]);
-        float v0 = p0.x * (factor * vs0.x);
-        float v1 = p0.y * (factor * vs0.y);
-        float v2 = p1.x * (factor * vs1.x);
-        float v3 = p1.y * (factor * vs1.y);
-        if constexpr (GATE == GateMode::PER_ELEMENT) {
-          if (local_row < q_tokens) {
-            const float2 g01 = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162 *>(gate_row + b * 16 +
-                                                          t * 2));
-            const float2 g23 = __bfloat1622float2(
-                *reinterpret_cast<const __nv_bfloat162 *>(gate_row + b * 16 +
-                                                          8 + t * 2));
-            v0 *= fast_sigmoid(g01.x);
-            v1 *= fast_sigmoid(g01.y);
-            v2 *= fast_sigmoid(g23.x);
-            v3 *= fast_sigmoid(g23.y);
+
+      std::uint32_t sc_pair_u32 = 0U;
+#pragma unroll 1
+      for (int k = 0; k < 2; ++k) {
+        const int d0 = d_thread_base + k * 16;
+        auto load_scaled4 = [&](int dq, float &x0, float &x1, float &x2,
+                                float &x3) {
+          const uint2 hu = *reinterpret_cast<const uint2 *>(row_h2 + dq / 2);
+          const float4 vs = *reinterpret_cast<const float4 *>(v_head_sc + dq);
+          const float2 p0 =
+              __half22float2(*reinterpret_cast<const __half2 *>(&hu.x));
+          const float2 p1 =
+              __half22float2(*reinterpret_cast<const __half2 *>(&hu.y));
+          x0 = p0.x * (factor * vs.x);
+          x1 = p0.y * (factor * vs.y);
+          x2 = p1.x * (factor * vs.z);
+          x3 = p1.y * (factor * vs.w);
+          if constexpr (GATE == GateMode::PER_ELEMENT) {
+            if (local_row < q_tokens) {
+              const uint2 g = *reinterpret_cast<const uint2 *>(gate_row + dq);
+              const float2 gf0 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162 *>(&g.x));
+              const float2 gf1 = __bfloat1622float2(
+                  *reinterpret_cast<const __nv_bfloat162 *>(&g.y));
+              x0 *= fast_sigmoid(gf0.x);
+              x1 *= fast_sigmoid(gf0.y);
+              x2 *= fast_sigmoid(gf1.x);
+              x3 *= fast_sigmoid(gf1.y);
+            }
+          }
+        };
+
+        float bmax = 0.0F;
+#pragma unroll 1
+        for (int q = 0; q < 4; ++q) {
+          float x0, x1, x2, x3;
+          load_scaled4(d0 + q * 4, x0, x1, x2, x3);
+          bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(x0), fabsf(x1)),
+                                   fmaxf(fabsf(x2), fabsf(x3))));
+        }
+
+        std::uint8_t e4m3_bits = 0U;
+        float inv_eff = 0.0F;
+        if (bmax > 0.0F) {
+          e4m3_bits = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(
+              bmax * INV_6_S2, __NV_SATFINITE, __NV_E4M3));
+          const float eff =
+              decode_e4m3_nonneg_scale_attn(e4m3_bits) * FIXED_S2;
+          if (eff > 0.0F) {
+            inv_eff = 1.0F / eff;
           }
         }
-        std::uint8_t pb0, pb1;
-        quantize_block16_fixed_s2_attn(v0, v1, v2, v3, pb0, pb1, blk_sc[b]);
-        const unsigned pair_lane =
-            static_cast<unsigned>(pb0) | (static_cast<unsigned>(pb1) << 8);
-        const unsigned l0_v =
-            __shfl_sync(0xFFFFFFFFU, pair_lane, lane_grp_base);
-        const unsigned l1_v =
-            __shfl_sync(0xFFFFFFFFU, pair_lane, lane_grp_base + 1);
-        const unsigned l2_v =
-            __shfl_sync(0xFFFFFFFFU, pair_lane, lane_grp_base + 2);
-        const unsigned l3_v =
-            __shfl_sync(0xFFFFFFFFU, pair_lane, lane_grp_base + 3);
-        if (t == 0 && local_row < q_tokens) {
-          const std::uint32_t w0 = (l0_v & 0xFFU) | ((l1_v & 0xFFU) << 8) |
-                                   ((l2_v & 0xFFU) << 16) |
-                                   ((l3_v & 0xFFU) << 24);
-          const std::uint32_t w1 = (l0_v >> 8) | ((l1_v >> 8) << 8) |
-                                   ((l2_v >> 8) << 16) | ((l3_v >> 8) << 24);
+        std::uint32_t w0 = 0U;
+        std::uint32_t w1 = 0U;
+#pragma unroll 1
+        for (int q = 0; q < 4; ++q) {
+          float x0, x1, x2, x3;
+          load_scaled4(d0 + q * 4, x0, x1, x2, x3);
+          const std::uint32_t b_lo = static_cast<std::uint8_t>(
+              __nv_cvt_float2_to_fp4x2(make_float2(x0 * inv_eff, x1 * inv_eff),
+                                       __NV_E2M1, cudaRoundNearest));
+          const std::uint32_t b_hi = static_cast<std::uint8_t>(
+              __nv_cvt_float2_to_fp4x2(make_float2(x2 * inv_eff, x3 * inv_eff),
+                                       __NV_E2M1, cudaRoundNearest));
+          const std::uint32_t pair16 = b_lo | (b_hi << 8);
+          if (q < 2) {
+            w0 |= pair16 << (q * 16);
+          } else {
+            w1 |= pair16 << ((q - 2) * 16);
+          }
+        }
+        if (local_row < q_tokens) {
           *reinterpret_cast<uint2 *>(out_packed + flat_row * packed_stride +
-                                     head_packed_off + b * 8) =
+                                     head_packed_off + (d0 >> 1)) =
               make_uint2(w0, w1);
         }
+        sc_pair_u32 |= static_cast<std::uint32_t>(e4m3_bits) << (k * 8);
       }
+
+      const std::uint32_t s0 =
+          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 0);
+      const std::uint32_t s1 =
+          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 1);
+      const std::uint32_t s2 =
+          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 2);
+      const std::uint32_t s3 =
+          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 3);
       if (t == 0 && local_row < q_tokens) {
-        const std::uint32_t s_lo =
-            static_cast<std::uint32_t>(blk_sc[0]) |
-            (static_cast<std::uint32_t>(blk_sc[1]) << 8) |
-            (static_cast<std::uint32_t>(blk_sc[2]) << 16) |
-            (static_cast<std::uint32_t>(blk_sc[3]) << 24);
-        const std::uint32_t s_hi =
-            static_cast<std::uint32_t>(blk_sc[4]) |
-            (static_cast<std::uint32_t>(blk_sc[5]) << 8) |
-            (static_cast<std::uint32_t>(blk_sc[6]) << 16) |
-            (static_cast<std::uint32_t>(blk_sc[7]) << 24);
+        const std::uint32_t s_lo = s0 | (s1 << 16);
+        const std::uint32_t s_hi = s2 | (s3 << 16);
         auto *sc_u2 = reinterpret_cast<uint2 *>(out_scales);
         sc_u2[static_cast<std::size_t>(head) * rows_even + flat_row] =
             make_uint2(s_lo, s_hi);
@@ -841,10 +866,7 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
           out_row_scales[flat_row] = FIXED_S2;
         }
       }
-    };
-
-    emit_nvfp4_row(g_row0, factor0, 0);
-    emit_nvfp4_row(g_row1, factor1, 1);
+    }
   } else {
     auto emit_bf16_row = [&](int local_row, float factor, int row_slot) {
       if (local_row >= q_tokens) {
