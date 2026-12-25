@@ -5,7 +5,7 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 ## Highlights
 
 - **Single Executable**: Compiles into a standalone `mdit` binary (~17 MB) bundling static C++/CUDA kernels, selected recipes, the Axum HTTP/SSE server, the embedded Web UI, and gzip-compressed tokenizer assets.
-- **High-Throughput CUDA Backend**: Custom SM120 Blackwell Tensor Core kernels (`W4A4` / `W4A8` hybrid NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA Gated FlashAttention-2), K-loop fused multi-LoRA execution, per-step static CUDA Graphs, and tiled 2D Wan2.1 VAE decoding.
+- **High-Throughput CUDA Backend**: Custom SM120 Blackwell (`W4A4` / `W4A8` hybrid NVFP4 GEMM) and SM89 Ada Lovelace (`W4A8` NVFP4 GEMM) Tensor Core kernels, `W8A8` FP8 GEMM, FP8→FP16 GQA Gated FlashAttention-2, K-loop fused multi-LoRA execution, per-step static CUDA Graphs, and tiled 2D Wan2.1 VAE decoding.
 - **Compile-Time Recipe & Arch Selection**: Cargo features gate which GPU architectures (`sm86`, `sm89`, `sm120`) and static recipes (`recipe-krea2-t2i`) are compiled and linked via `cxx` (no hand-written C ABI).
 - **Dynamic Recipe Registry & Schema-Driven UI**: `mdit serve` starts immediately without preloading weights; recipes declare their own `model_schema` and `request_schema`, and the Web UI renders controls dynamically, scans local `models/`, and validates drag-and-drop Request JSON files.
 - **Cooperative GPU Cancellation**: Cancelling an active request, disconnecting SSE, switching/unloading a recipe, or sending `SIGINT` (`Ctrl+C`) cleanly interrupts running CUDA loops at the next step/tile boundary and releases VRAM.
@@ -22,8 +22,9 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 # Default build (all recipes + SM120, auto-fetches tokenizer from HF into target/hf_cache)
 cargo build --release
 
-# Custom GPU arch / recipe selection
-cargo build --release --no-default-features --features all-recipes,sm120
+# Custom GPU arch / recipe selection (SM89 Ada, SM120 Blackwell, or fat multi-arch binary)
+cargo build --release --no-default-features --features all-recipes,sm89
+cargo build --release --no-default-features --features all-recipes,sm89,sm120
 ```
 
 Optional build-time environment variables:
@@ -66,8 +67,8 @@ In the Web UI, open **Model Config** (or drop a Request JSON directly onto the p
 # Inspect detected GPU arch, compiled recipes, and embedded UI status
 ./target/release/mdit info
 
-# Benchmark SM120 NVFP4 GEMM
-./target/release/mdit bench-gemm --mode w4a4
+# Benchmark NVFP4 GEMM (auto-selects w4a4 on SM120, w4a8 on SM89)
+./target/release/mdit bench-gemm
 ```
 
 ## Request JSON Format

@@ -196,6 +196,7 @@ private:
 
   DeviceId dev_;
   Krea2DiTConfig cfg_;
+  bool has_fp4_tc_ = false;
   int max_txt_lora_rank_ = 0;
   int max_dit_lora_rank_ = 0;
 

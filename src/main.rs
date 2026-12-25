@@ -86,12 +86,13 @@ enum Commands {
         #[arg(long)]
         open: bool,
     },
-    /// Benchmark SM120 NVFP4 GEMM on reference shapes
+    /// Benchmark NVFP4 GEMM on reference shapes
     BenchGemm {
         #[arg(long, default_value_t = 0)]
         device: i32,
-        #[arg(long, default_value = "w4a4")]
-        mode: String,
+        /// GEMM mode: w4a4 (SM120) or w4a8 (SM89/SM120); defaults to best supported by device
+        #[arg(long)]
+        mode: Option<String>,
     },
 }
 
@@ -123,8 +124,9 @@ fn cmd_export(src: PathBuf, dst: PathBuf, device: i32, keep_vision: bool) -> Res
     Ok(())
 }
 
-fn cmd_bench_gemm(device: i32, mode: &str) -> Result<()> {
+fn cmd_bench_gemm(device: i32, mode_opt: Option<&str>) -> Result<()> {
     let arch = ffi::core::ffi::query_device_arch(device)?;
+    let mode = mode_opt.unwrap_or(if arch >= 120 { "w4a4" } else { "w4a8" });
     let shapes = [
         ("wq / gate / wo", 32700, 6144, 6144),
         ("wk / wv (4:1 GQA)", 32700, 6144, 1536),
@@ -335,7 +337,7 @@ async fn main() -> Result<()> {
             device,
             keep_vision,
         } => cmd_export(src, dst, device, keep_vision),
-        Commands::BenchGemm { device, mode } => cmd_bench_gemm(device, &mode),
+        Commands::BenchGemm { device, mode } => cmd_bench_gemm(device, mode.as_deref()),
         Commands::Generate {
             request,
             models_dir,
