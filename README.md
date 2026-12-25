@@ -19,7 +19,7 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 
 ## Supported GPU Architectures & Unified Precision Policy
 
-All target GPU architectures consume the exact same checkpoint files (ComfyUI NVFP4 DiT + `qwen3vl_4b_fp8_scaled` or NVFP4 text encoder + BF16 VAE) and select their precision path automatically at runtime via `arch_precision_policy`:
+All target GPU architectures consume the exact same checkpoint files (ComfyUI NVFP4 DiT + official `qwen3vl_4b_fp8_scaled` text encoder + BF16 VAE) and select their precision path automatically at runtime via `arch_precision_policy`:
 
 | GPU Architecture | NVFP4 DiT (Smooth / Sensitive) | FP8 Text Encoder | Attention (`D=128`) | Measured E2E Highlights |
 | --- | --- | --- | --- | --- |

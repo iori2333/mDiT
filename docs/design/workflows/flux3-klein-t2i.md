@@ -11,7 +11,7 @@
 
 ```mermaid
 flowchart LR
-    P["Prompt\nChatML user->assistant\n右填充至 80 倍数 (pad=151643)"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16 / NVFP4\n8 层 tap (20480d)\nvalid_len 因果掩码 + pad pos=1"]
+    P["Prompt\nChatML user->assistant\n右填充至 80 倍数 (pad=151643)"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16\n8 层 tap (20480d)\nvalid_len 因果掩码 + pad pos=1"]
     TE --> COND["txt_in (20480->3072)\n+ 4D Interleaved RoPE"]
     COND --> DIT["FLUX.3 Klein DiT (Flow-Map)\n5 Early + 28 Single Blocks · C=3072\n28 NVFP4 (SM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8) + 10 原生 BF16\n单图参数化静态 CUDA Graph (16 steps, 无 CFG)"]
     DIT --> VAE["FLUX.2 Full VAE (512ch)\nBN 反归一化 + 2x2 Unpatchify\nGroupNorm32 + 2D Conv (tile=128)"]
@@ -81,11 +81,10 @@ flowchart LR
 
 测试环境：SM86 默认精度（`W4A8-INT8` + 原生 BF16 + Full-INT8 SageAttention + Qwen3-VL `W8A16`），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
 
-| 场景 | 分辨率 | 驻留模式 / TE | Text Encode | Cond + Graph | DiT 16 步去噪 | VAE Decode | 引擎总计 |
+| 场景 | 分辨率 | 驻留模式 | Text Encode | Cond + Graph | DiT 16 步去噪 | VAE Decode | 引擎总计 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 官方示例（人像+足球） | `1024×1024` | `dit_resident` / FP8 (`W8A16`) | `23.3 ms` | `76.9 + 6.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.22 s`** | **`5.92 s`** |
-| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` / FP8 (`W8A16`) | `26.1 ms` | `79.7 + 6.1 ms` | **`5.04 s`** (`0.315 s/it`) | **`0.21 s`** | **`6.72 s`** |
-| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` / NVFP4 (`W4A8-INT8`) | `17.4 ms` | `78.6 + 5.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.61 s`** |
-| 密集霓虹文字咖啡馆压测 | `1024×1024` | `stage_partitioned` / FP8 (`W8A16`) | `30.8 ms` | `77.0 + 5.7 ms` | **`5.17 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.85 s`** |
+| 官方示例（人像+足球） | `1024×1024` | `dit_resident` | `23.3 ms` | `76.9 + 6.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.22 s`** | **`5.92 s`** |
+| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` | `26.1 ms` | `79.7 + 6.1 ms` | **`5.04 s`** (`0.315 s/it`) | **`0.21 s`** | **`6.72 s`** |
+| 密集霓虹文字咖啡馆压测 | `1024×1024` | `stage_partitioned` | `30.8 ms` | `77.0 + 5.7 ms` | **`5.17 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.85 s`** |
 
 > 对照精确 BF16-FA2 参考图（`5.93 s` 去噪）：`BK=128` W4A8-INT8 GEMM + `BR=128` 直累 INT32 SageAttention 合计带来 **+17.7%** 去噪提速（相对首版 SM86 基线 `5.43–5.50 s` 提速 **+7.7%–8.9%**，`dit_resident` 总计 **`5.92 s`**），端到端 PSNR **`28.16 dB`**（MAE `4.58/255`），霓虹招牌与黑板菜单文字 100% 拼写准确且视觉无损。`nsys` 剖析显示去噪热路径 96%+ 集中在 Tensor Core GEMM 与 SageAttention。

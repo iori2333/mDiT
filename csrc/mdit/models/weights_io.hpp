@@ -146,16 +146,6 @@ load_nvfp4_linear(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
                   const LoraIndex *loras, gpu::Nvfp4ActMode act_mode,
                   WeightLoadScratch &scratch);
 
-// Load and row-concatenate two NVFP4 linear layers (e.g. mlp.gate + mlp.up ->
-// W_gate_up [out0 + out1, in]) with joint scale_2 and optional LoRA merging.
-gpu::Nvfp4PreparedWeight
-load_nvfp4_concat2_linear(DeviceId dev, cublasHandle_t blas,
-                          cudaStream_t stream, const SafeTensorsFile &st,
-                          const std::string &base_key0,
-                          const std::string &base_key1, const LoraIndex *loras,
-                          gpu::Nvfp4ActMode act_mode,
-                          WeightLoadScratch &scratch);
-
 // Independent W4A8 NVFP4 LoRA bypass for a single projection:
 //   y += (x_fp8 @ A_nvfp4^T)_fp8 @ B_nvfp4^T
 struct Nvfp4LoraLayer {

@@ -1,11 +1,9 @@
 #pragma once
 
 #include "cuda/buffer.hpp"
-#include "cuda/nvfp4_linear.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -34,7 +32,7 @@ struct Qwen3VLConfig {
 
 class Qwen3VLEncoder {
 public:
-  Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
+  Qwen3VLEncoder(DeviceId dev, cudaStream_t stream,
                  const std::string &safetensors_path,
                  Qwen3VLConfig cfg = Qwen3VLConfig{});
   ~Qwen3VLEncoder() = default;
@@ -59,7 +57,7 @@ private:
     gpu::DeviceBuffer<__nv_bfloat16> post_attn_ln;
     gpu::DeviceBuffer<__nv_bfloat16> q_norm;
     gpu::DeviceBuffer<__nv_bfloat16> k_norm;
-    // W8A8 FP8 weights (preferred, directly from qwen3vl_4b_fp8_scaled)
+    // Official FP8 E4M3 weights (from qwen3vl_4b_fp8_scaled)
     Fp8LinearWeight fp8_q;
     Fp8LinearWeight fp8_k;
     Fp8LinearWeight fp8_v;
@@ -67,19 +65,11 @@ private:
     Fp8LinearWeight fp8_gate;
     Fp8LinearWeight fp8_up;
     Fp8LinearWeight fp8_down;
-    // W4A8 NVFP4 fallback weights (when loading an NVFP4 checkpoint)
-    gpu::Nvfp4PreparedWeight w_q;
-    gpu::Nvfp4PreparedWeight w_k;
-    gpu::Nvfp4PreparedWeight w_v;
-    gpu::Nvfp4PreparedWeight w_o;
-    gpu::Nvfp4PreparedWeight w_gate_up;
-    gpu::Nvfp4PreparedWeight w_down;
   };
 
   DeviceId dev_;
   Qwen3VLConfig cfg_;
   SafeTensorsFile st_; // kept open for CPU-mmap embed_tokens lookup
-  bool use_fp8_w8a8_ = false;
   std::vector<LayerWeights> layers_;
   std::size_t total_weight_bytes_ = 0;
 };

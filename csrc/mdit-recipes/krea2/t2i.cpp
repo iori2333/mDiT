@@ -78,8 +78,8 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
   gpu::DeviceGuard guard(dev_);
 
   if (cfg_.residency == ResidencyMode::ALL_RESIDENT) {
-    qwen_ = std::make_unique<models::Qwen3VLEncoder>(
-        dev_, blas_.get(), stream_.get(), cfg_.qwen3vl_path);
+    qwen_ = std::make_unique<models::Qwen3VLEncoder>(dev_, stream_.get(),
+                                                     cfg_.qwen3vl_path);
     dit_ = std::make_unique<models::Krea2DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path, cfg_.loras);
     vae_ = std::make_unique<models::Wan21VAE>(dev_, stream_.get(), cfg_.vae_path);
@@ -133,7 +133,7 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
   result.height = req.height;
 
   // -------------------------------------------------------------------------
-  // Stage 1: Qwen3-VL-4B NVFP4 text encoding (positive + optional negative)
+  // Stage 1: Qwen3-VL-4B FP8 text encoding (positive + optional negative)
   // -------------------------------------------------------------------------
   emit_progress(on_progress, "text_encode", 0, req.steps, 0.0, t_total0, 0.02);
   gpu::DeviceBuffer<__nv_bfloat16> pos_taps;
@@ -144,8 +144,8 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     if (qwen_ptr == nullptr) {
       NvtxScope s1_load("Stage1::LoadQwen3VL");
       const auto t0 = Clock::now();
-      local_qwen = std::make_unique<models::Qwen3VLEncoder>(
-          dev_, blas_.get(), stream_.get(), cfg_.qwen3vl_path);
+      local_qwen = std::make_unique<models::Qwen3VLEncoder>(dev_, stream_.get(),
+                                                            cfg_.qwen3vl_path);
       qwen_ptr = local_qwen.get();
       result.timings.load_text_ms = elapsed_ms(t0, Clock::now());
     }

@@ -9,7 +9,7 @@
 
 ```mermaid
 flowchart LR
-    P["Prompt (+可选 Negative)\n内嵌 Qwen BPE + Krea2 模板"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16 / NVFP4\n12 层 tap (30720d)"]
+    P["Prompt (+可选 Negative)\n内嵌 Qwen BPE + Krea2 模板"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16\n12 层 tap (30720d)"]
     TE --> COND["txtfusion + txtmlp\n+ 3-Axis Interleaved RoPE"]
     COND --> DIT["Krea 2 SingleStreamDiT\n28 层 · C=6144 · 48:12 GQA\nSM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8+SageAttn\nK-loop 多 LoRA · 逐 Step CUDA Graph (8 steps)"]
     DIT --> VAE["Wan2.1 VAE\n3D->2D 折叠 NHWC\n分块羽化解码 (tile=64)"]
@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - **Text Encoder（`Qwen3VLEncoder`）**：
-  - 消费官方 `qwen3vl_4b_fp8_scaled.safetensors`（SM89/SM120 走 `W8A8` FP8，SM86 走 bit-exact `W8A16` FP8→BF16 TC，均 FP32 累加、零权重精度损；亦兼容 `mdit export` 导出的 NVFP4）。
+  - 消费官方 `qwen3vl_4b_fp8_scaled.safetensors`（SM89/SM120 走 `W8A8` FP8，SM86 走 bit-exact `W8A16` FP8→BF16 TC，均 FP32 累加、零权重精度损）。
   - 跳过无用的 `model.visual.*` 视觉塔；`embed_tokens` 留 CPU mmap 查表节省显存；提取 12 个中间层 `{2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35}` 拼接输出 `[out_len, 12, 2560]`。
 - **DiT（`Krea2DiT`）**：
   - 28 层 Single-Stream Transformer：`hidden=6144`，`H_q=48 / H_kv=12`（4:1 GQA），`D=128`，`mlp_hidden=16384`，带逐元素 Attention Gate（`GateMode::PER_ELEMENT`）。
@@ -67,7 +67,7 @@ flowchart LR
 
 | 场景 | 分辨率 | LoRA / CFG | Text Encode | DiT Load+LoRA | DiT 8 步去噪 | VAE Decode | 引擎冷启动总计 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Fast + CFG + NVFP4 TE | `1024×576` | 无 LoRA · `cfg=3.0` | `30.5 ms` | `1.25 s` | **`6.90 s`** (`0.86 s/it`) | `0.15 s` | **`9.15 s`** |
+| Fast + CFG | `1024×576` | 无 LoRA · `cfg=3.0` | `47.5 ms` | `1.25 s` | **`6.91 s`** (`0.86 s/it`) | `0.15 s` | **`9.26 s`** |
 | FHD 无 LoRA | `1920×1088` | 无 LoRA · `cfg=1.0` | `28.0 ms` | `1.25 s` | **`12.93 s`** (`1.62 s/it`) | `0.36 s` | **`15.48 s`** |
 | 原生 4K + 6 LoRA | `3840×2160` | 6 LoRA · `cfg=1.0` | `27.9 ms` | `1.70 s` | **`81.45 s`** (`10.18 s/it`) | `1.10 s` | **`85.26 s`** |
 

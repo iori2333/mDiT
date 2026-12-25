@@ -2,6 +2,7 @@
 #include "cuda/arch_dispatch.hpp"
 #include "cuda/attention.hpp"
 #include "cuda/dit_ops.hpp"
+#include "cuda/nvfp4_linear.hpp"
 #include "cuda/runtime.hpp"
 
 #include <cstring>
@@ -11,15 +12,18 @@
 
 namespace mdit::models {
 
-Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
-                               cudaStream_t stream,
+Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cudaStream_t stream,
                                const std::string &safetensors_path,
                                Qwen3VLConfig cfg)
     : dev_(dev), cfg_(cfg), st_(safetensors_path) {
   gpu::DeviceGuard guard(dev_);
   const auto &probe = st_.meta("model.layers.0.self_attn.q_proj.weight");
-  use_fp8_w8a8_ = (probe.dtype == TensorDType::F8_E4M3);
-  const auto act_mode = gpu::Nvfp4ActMode::W4A8;
+  if (probe.dtype != TensorDType::F8_E4M3) {
+    throw std::invalid_argument(
+        "Qwen3VLEncoder requires an official FP8 E4M3 checkpoint "
+        "(e.g. qwen3vl_4b_fp8_scaled.safetensors): " +
+        safetensors_path);
+  }
   WeightLoadScratch scratch;
   layers_.reserve(static_cast<std::size_t>(cfg_.num_layers_to_run));
 
@@ -35,38 +39,18 @@ Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
     total_weight_bytes_ += lw.input_ln.bytes() + lw.post_attn_ln.bytes() +
                            lw.q_norm.bytes() + lw.k_norm.bytes();
 
-    if (use_fp8_w8a8_) {
-      lw.fp8_q = load_fp8_linear(dev_, stream, st_, p + ".self_attn.q_proj", scratch);
-      lw.fp8_k = load_fp8_linear(dev_, stream, st_, p + ".self_attn.k_proj", scratch);
-      lw.fp8_v = load_fp8_linear(dev_, stream, st_, p + ".self_attn.v_proj", scratch);
-      lw.fp8_o = load_fp8_linear(dev_, stream, st_, p + ".self_attn.o_proj", scratch);
-      lw.fp8_gate = load_fp8_linear(dev_, stream, st_, p + ".mlp.gate_proj", scratch);
-      lw.fp8_up = load_fp8_linear(dev_, stream, st_, p + ".mlp.up_proj", scratch);
-      lw.fp8_down = load_fp8_linear(dev_, stream, st_, p + ".mlp.down_proj", scratch);
-      total_weight_bytes_ +=
-          lw.fp8_q.allocated_bytes() + lw.fp8_k.allocated_bytes() +
-          lw.fp8_v.allocated_bytes() + lw.fp8_o.allocated_bytes() +
-          lw.fp8_gate.allocated_bytes() + lw.fp8_up.allocated_bytes() +
-          lw.fp8_down.allocated_bytes();
-    } else {
-      lw.w_q = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.q_proj",
-                                 nullptr, act_mode, scratch);
-      lw.w_k = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.k_proj",
-                                 nullptr, act_mode, scratch);
-      lw.w_v = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.v_proj",
-                                 nullptr, act_mode, scratch);
-      lw.w_o = load_nvfp4_linear(dev_, blas, stream, st_, p + ".self_attn.o_proj",
-                                 nullptr, act_mode, scratch);
-      lw.w_gate_up = load_nvfp4_concat2_linear(
-          dev_, blas, stream, st_, p + ".mlp.gate_proj", p + ".mlp.up_proj",
-          nullptr, act_mode, scratch);
-      lw.w_down = load_nvfp4_linear(dev_, blas, stream, st_, p + ".mlp.down_proj",
-                                    nullptr, act_mode, scratch);
-      total_weight_bytes_ +=
-          lw.w_q.allocated_bytes() + lw.w_k.allocated_bytes() +
-          lw.w_v.allocated_bytes() + lw.w_o.allocated_bytes() +
-          lw.w_gate_up.allocated_bytes() + lw.w_down.allocated_bytes();
-    }
+    lw.fp8_q = load_fp8_linear(dev_, stream, st_, p + ".self_attn.q_proj", scratch);
+    lw.fp8_k = load_fp8_linear(dev_, stream, st_, p + ".self_attn.k_proj", scratch);
+    lw.fp8_v = load_fp8_linear(dev_, stream, st_, p + ".self_attn.v_proj", scratch);
+    lw.fp8_o = load_fp8_linear(dev_, stream, st_, p + ".self_attn.o_proj", scratch);
+    lw.fp8_gate = load_fp8_linear(dev_, stream, st_, p + ".mlp.gate_proj", scratch);
+    lw.fp8_up = load_fp8_linear(dev_, stream, st_, p + ".mlp.up_proj", scratch);
+    lw.fp8_down = load_fp8_linear(dev_, stream, st_, p + ".mlp.down_proj", scratch);
+    total_weight_bytes_ +=
+        lw.fp8_q.allocated_bytes() + lw.fp8_k.allocated_bytes() +
+        lw.fp8_v.allocated_bytes() + lw.fp8_o.allocated_bytes() +
+        lw.fp8_gate.allocated_bytes() + lw.fp8_up.allocated_bytes() +
+        lw.fp8_down.allocated_bytes();
     layers_.push_back(std::move(lw));
   }
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL weight load");
@@ -94,9 +78,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   const gpu::GpuArch arch = gpu::query_device_arch(dev_);
   const gpu::ArchPrecisionPolicy policy = gpu::arch_precision_policy(arch);
   const bool use_fp8_w8a16 =
-      use_fp8_w8a8_ &&
       (policy.fp8_linear_policy == gpu::Fp8LinearPolicy::W8A16_BF16);
-  const gpu::Nvfp4ActMode mode = policy.nvfp4_sensitive_mode;
   const gpu::ActFormat act_fmt = policy.w4a8_act_fmt;
 
   // 1. CPU-mmap embed_tokens lookup -> upload [seq_len, hidden] BF16.
@@ -213,15 +195,6 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     });
   };
 
-  auto linear_w4a8 = [&](const gpu::QuantizedActView &act,
-                         const gpu::Nvfp4PreparedWeight &w, __nv_bfloat16 *out,
-                         int in_f, int out_f) {
-    gpu::dispatch_gpu_arch(arch, [&]<gpu::GpuArch ARCH>() {
-      gpu::Nvfp4ArchOps<ARCH>::linear_prequantized(
-          stream, mode, act, w, nullptr, out, seq_len, in_f, out_f);
-    });
-  };
-
   __nv_bfloat16 *mlp_gate_buf = gate_up_buf.data();
   __nv_bfloat16 *mlp_up_buf =
       gate_up_buf.data() + static_cast<std::size_t>(seq_len) * inter;
@@ -240,20 +213,13 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
       linear_w8a16(norm_buf.data(), lw.fp8_q, q_buf.data(), hidden, q_dim);
       linear_w8a16(norm_buf.data(), lw.fp8_k, k_buf.data(), hidden, kv_dim);
       linear_w8a16(norm_buf.data(), lw.fp8_v, v_buf.data(), hidden, kv_dim);
-    } else if (use_fp8_w8a8_) {
+    } else {
       gpu::fused_rmsnorm_quant(stream, act_fmt, x.data(), lw.input_ln.data(),
                                act_hidden.view(), seq_len, hidden,
                                cfg_.rms_norm_eps);
       linear_w8a8(act_hidden.view(), lw.fp8_q, q_buf.data(), hidden, q_dim);
       linear_w8a8(act_hidden.view(), lw.fp8_k, k_buf.data(), hidden, kv_dim);
       linear_w8a8(act_hidden.view(), lw.fp8_v, v_buf.data(), hidden, kv_dim);
-    } else {
-      gpu::fused_rmsnorm_quant(stream, act_fmt, x.data(), lw.input_ln.data(),
-                               act_hidden.view(), seq_len, hidden,
-                               cfg_.rms_norm_eps);
-      linear_w4a8(act_hidden.view(), lw.w_q, q_buf.data(), hidden, q_dim);
-      linear_w4a8(act_hidden.view(), lw.w_k, k_buf.data(), hidden, kv_dim);
-      linear_w4a8(act_hidden.view(), lw.w_v, v_buf.data(), hidden, kv_dim);
     }
 
     // Per-head QK-norm + Split-Half 1D RoPE + Causal 4:1 GQA Attention
@@ -302,29 +268,16 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
     } else {
       gpu::quantize_rows_bf16(stream, act_fmt, attn_out_buf.data(),
                               act_q.view(), seq_len, q_dim);
-      if (use_fp8_w8a8_) {
-        linear_w8a8(act_q.view(), lw.fp8_o, o_buf.data(), q_dim, hidden);
-      } else {
-        linear_w4a8(act_q.view(), lw.w_o, o_buf.data(), q_dim, hidden);
-      }
+      linear_w8a8(act_q.view(), lw.fp8_o, o_buf.data(), q_dim, hidden);
       gpu::fused_residual_rmsnorm_adaln_quant(
           stream, act_fmt, x.data(), o_buf.data(), nullptr,
           lw.post_attn_ln.data(), nullptr, nullptr, act_hidden.view(), seq_len,
           hidden, cfg_.rms_norm_eps);
-      if (use_fp8_w8a8_) {
-        linear_w8a8(act_hidden.view(), lw.fp8_gate, mlp_gate_buf, hidden,
-                    inter);
-        linear_w8a8(act_hidden.view(), lw.fp8_up, mlp_up_buf, hidden, inter);
-        gpu::fused_swiglu_quant_split(stream, act_fmt, mlp_gate_buf, mlp_up_buf,
-                                      act_inter.view(), seq_len, inter);
-        linear_w8a8(act_inter.view(), lw.fp8_down, o_buf.data(), inter, hidden);
-      } else {
-        linear_w4a8(act_hidden.view(), lw.w_gate_up, gate_up_buf.data(), hidden,
-                    inter * 2);
-        gpu::fused_swiglu_quant(stream, act_fmt, gate_up_buf.data(),
-                                act_inter.view(), seq_len, inter);
-        linear_w4a8(act_inter.view(), lw.w_down, o_buf.data(), inter, hidden);
-      }
+      linear_w8a8(act_hidden.view(), lw.fp8_gate, mlp_gate_buf, hidden, inter);
+      linear_w8a8(act_hidden.view(), lw.fp8_up, mlp_up_buf, hidden, inter);
+      gpu::fused_swiglu_quant_split(stream, act_fmt, mlp_gate_buf, mlp_up_buf,
+                                    act_inter.view(), seq_len, inter);
+      linear_w8a8(act_inter.view(), lw.fp8_down, o_buf.data(), inter, hidden);
     }
     gpu::residual_add_bf16(stream, x.data(), o_buf.data(),
                            static_cast<std::size_t>(seq_len) * hidden);

@@ -1,6 +1,6 @@
 use crate::ffi::krea2_t2i::{ffi as krea2_ffi, ProgressEvent, ProgressSink, SendKrea2Handle};
 use crate::recipes::{
-    arch_precision_labels, infer_te_precision, parse_residency_i32, FieldSpec, GeneratedOutput,
+    arch_precision_labels, parse_residency_i32, FieldSpec, GeneratedOutput,
     LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
     SelectOption,
 };
@@ -184,13 +184,7 @@ impl Krea2T2IRegistered {
             list.first().cloned().unwrap_or_default()
         };
         Krea2T2IModels {
-            text_encoder: pick(
-                "text_encoders",
-                &[
-                    "qwen3vl_4b_fp8_scaled.safetensors",
-                    "qwen3vl_4b_nvfp4.safetensors",
-                ],
-            ),
+            text_encoder: pick("text_encoders", &["qwen3vl_4b_fp8_scaled.safetensors"]),
             dit: pick("diffusion_models", &["krea2_turbo_nvfp4.safetensors"]),
             vae: pick("vae", &["qwen_image_vae.safetensors"]),
             loras: Vec::new(),
@@ -426,7 +420,7 @@ impl RegisteredRecipe for Krea2T2IRegistered {
             id: self.id(),
             family: "krea2",
             label: "Krea 2 · Text-to-Image",
-            description: "静态 CUDA Graph 文生图管线：Qwen3-VL-4B (FP8/NVFP4) + Krea 2 DiT (SM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8) + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
+            description: "静态 CUDA Graph 文生图管线：Qwen3-VL-4B (FP8) + Krea 2 DiT (SM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8) + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
             residency_options: vec!["dit_resident", "all_resident", "stage_partitioned"],
             model_schema: vec![
                 ModelFieldSpec {
@@ -590,7 +584,7 @@ impl LoadedRecipe for Krea2T2ILoaded {
         let dit_name = file_basename(&self.dit_path.to_string_lossy());
         let vae_name = file_basename(&self.vae_path.to_string_lossy());
         let prec = arch_precision_labels(self.device_arch);
-        let te_prec = infer_te_precision(&te_name, self.device_arch);
+        let te_prec = prec.fp8_te;
         let lora_items: Vec<Value> = self
             .resolved_loras
             .iter()

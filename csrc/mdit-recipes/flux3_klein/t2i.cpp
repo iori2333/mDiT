@@ -88,8 +88,7 @@ T2IRecipe::T2IRecipe(DeviceId dev, T2IRecipeConfig config)
 
   if (cfg_.residency == ResidencyMode::ALL_RESIDENT) {
     qwen_ = std::make_unique<models::Qwen3VLEncoder>(
-        dev_, blas_.get(), stream_.get(), cfg_.qwen3vl_path,
-        flux3_qwen3vl_config());
+        dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
     dit_ = std::make_unique<models::Flux3DiT>(
         dev_, blas_.get(), stream_.get(), cfg_.dit_path);
     vae_ = std::make_unique<models::Flux2VAE>(dev_, stream_.get(),
@@ -146,8 +145,7 @@ T2IResult T2IRecipe::generate(const T2IRequest &req,
     if (qwen_ptr == nullptr) {
       const auto t0 = Clock::now();
       local_qwen = std::make_unique<models::Qwen3VLEncoder>(
-          dev_, blas_.get(), stream_.get(), cfg_.qwen3vl_path,
-          flux3_qwen3vl_config());
+          dev_, stream_.get(), cfg_.qwen3vl_path, flux3_qwen3vl_config());
       timings.load_text_ms = elapsed_ms(t0, Clock::now());
       qwen_ptr = local_qwen.get();
     }

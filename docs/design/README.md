@@ -62,12 +62,12 @@ flowchart TD
 
 ### 2.1 目标硬件与统一精度策略矩阵
 
-所有目标架构消费**完全相同的磁盘 Checkpoint**（ComfyUI NVFP4 + `qwen3vl_4b_fp8_scaled` / `nvfp4` + BF16 VAE），不暴露碎片化 `--precision` 开关，运行时由 `arch_precision_policy(GpuArch)` 自动选定该架构的唯一标准精度路径：
+所有目标架构消费**完全相同的磁盘 Checkpoint**（ComfyUI NVFP4 DiT + 官方 `qwen3vl_4b_fp8_scaled` + BF16 VAE），不暴露碎片化 `--precision` 开关，运行时由 `arch_precision_policy(GpuArch)` 自动选定该架构的唯一标准精度路径：
 
 | 模块 / 层类型 | **SM120 (Blackwell)** | **SM89 (Ada Lovelace)** | **SM86 (Ampere)** |
 | --- | --- | --- | --- |
 | **NVFP4 平滑层**（`q/k/v`、`mlp.gate`/`up`/`mlp_in`） | **`W4A4`**（原生 FP4 TC） | **`W4A8-FP8`**（FP8 TC） | **`W4A8-INT8`**（`BK=128` 零 SMEM-B 重排 INT8 TC） |
-| **NVFP4 敏感层 / 旁路**（`attn.gate`/`wo`/`mlp.down`、`attn_out`/`mlp_out`、`txtfusion`、LoRA、NVFP4 TE） | **`W4A8-FP8`** | **`W4A8-FP8`** | **`W4A8-INT8`**（`k=128/256` FP32 提升 + FP32 LoRA 重缩放） |
+| **NVFP4 敏感层 / 旁路**（`attn.gate`/`wo`/`mlp.down`、`attn_out`/`mlp_out`、`txtfusion`、LoRA） | **`W4A8-FP8`** | **`W4A8-FP8`** | **`W4A8-INT8`**（`k=128/256` FP32 提升 + FP32 LoRA 重缩放） |
 | **FP8 (`F8_E4M3`) 文本编码器**（`qwen3vl_4b_fp8_scaled`） | **`W8A8-FP8`**（FP32 acc） | **`W8A8-FP8`**（FP32 acc） | **`W8A16`**（bit-exact E4M3→BF16 寄存器解包 × BF16 TC） |
 | **原生 BF16 层**（FLUX.3 10 个官方 BF16 块、Krea 2 首尾/调制层） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） |
 | **Attention（`D=128`）** | **FP8→FP16 FA2** | **FP8→FP16 FA2** | **Full-INT8 SageAttention**（`kv≥256`，`BR=128` 直累 INT32 + 精确 FP32 分母）<br>短序列 `kv<256` 自动走**精确 BF16→FP32 FA2** |

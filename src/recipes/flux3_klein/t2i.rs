@@ -2,7 +2,7 @@ use crate::ffi::flux3_klein_t2i::{
     ffi as flux3_ffi, ProgressEvent, ProgressSink, SendFlux3KleinHandle,
 };
 use crate::recipes::{
-    arch_precision_labels, infer_te_precision, parse_residency_i32, FieldSpec, GeneratedOutput,
+    arch_precision_labels, parse_residency_i32, FieldSpec, GeneratedOutput,
     LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
     SelectOption,
 };
@@ -168,13 +168,7 @@ impl Flux3KleinT2IRegistered {
             list.first().cloned().unwrap_or_default()
         };
         Flux3KleinT2IModels {
-            text_encoder: pick(
-                "text_encoders",
-                &[
-                    "qwen3vl_4b_fp8_scaled.safetensors",
-                    "qwen3vl_4b_nvfp4.safetensors",
-                ],
-            ),
+            text_encoder: pick("text_encoders", &["qwen3vl_4b_fp8_scaled.safetensors"]),
             dit: pick(
                 "diffusion_models",
                 &[
@@ -562,7 +556,7 @@ impl LoadedRecipe for Flux3KleinT2ILoaded {
         let dit_name = file_basename(&self.dit_path.to_string_lossy());
         let vae_name = file_basename(&self.vae_path.to_string_lossy());
         let prec = arch_precision_labels(self.device_arch);
-        let te_prec = infer_te_precision(&te_name, self.device_arch);
+        let te_prec = prec.fp8_te;
         let out_sub = output_dir
             .and_then(|d| d.file_name())
             .map(|s| s.to_string_lossy().into_owned())
