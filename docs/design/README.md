@@ -11,8 +11,8 @@
 | **总览** | [README.md](./README.md)（本文） | 三层静态架构、真实目录布局、单二进制构建链路与扩展指南 |
 | **核心模块** | [cuda-backend.md](./cuda-backend.md) | SM120 / SM89 / SM86 编译期分派与统一精度策略、NVFP4 (`W4A4`/`W4A8-FP8`/`W4A8-INT8`) 与 FP8 (`W8A8`/`W8A16`) GEMM、FP8 FA2 / INT8 SageAttention、融合 DiT/VAE 算子与 ComfyUI 权重 I/O |
 | **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、显存驻留策略、协作式 GPU 取消、Axum HTTP/SSE 服务、内嵌元数据与 Schema 驱动前端 |
-| **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + K-loop 融合多 LoRA + Wan2.1 2D VAE（原生 4K 实测） |
-| **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (Hybrid W4A4/W4A8 + 原生 BF16) + FLUX.2 512ch VAE（1K/2K 实测与精度消融） |
+| **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + K-loop 融合多 LoRA + Wan2.1 2D VAE（SM120 / SM86 原生 4K 与 FHD 实测） |
+| **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + 原生 BF16) + FLUX.2 512ch VAE（SM120 / SM86 实测与精度消融） |
 
 ---
 
@@ -51,19 +51,6 @@ flowchart TD
 ### 各层职责边界
 1. **`csrc/mdit/cuda/`（Layer 1：通用 CUDA 算子与运行时底座）**
    - 纯 GPU 计算与内存原语（无 HTTP、无应用状态），按 `GpuArch`（`SM86` / `SM89` / `SM120`）在编译期门控编译和零开销分派，并以 `ArchTraits<ARCH>` / `ArchPrecisionPolicy` 作为全仓库唯一精度真相源。
-
-### 2.1 目标硬件与统一精度策略矩阵
-
-所有目标架构消费**完全相同的磁盘 Checkpoint**（ComfyUI NVFP4 + `qwen3vl_4b_fp8_scaled` / `nvfp4` + BF16 VAE），不暴露碎片化 `--precision` 开关，运行时由 `arch_precision_policy(GpuArch)` 自动选定该架构的唯一标准精度路径：
-
-| 模块 / 层类型 | **SM120 (Blackwell)** | **SM89 (Ada Lovelace)** | **SM86 (Ampere)** |
-| --- | --- | --- | --- |
-| **NVFP4 平滑层**（`q/k/v`、`mlp.gate`/`up`/`mlp_in`） | **`W4A4`**（原生 FP4 TC） | **`W4A8-FP8`**（FP8 TC） | **`W4A8-INT8`**（零 SMEM-B 重排 INT8 TC） |
-| **NVFP4 敏感层 / 旁路**（`attn.gate`/`wo`/`mlp.down`、`attn_out`/`mlp_out`、`txtfusion`、LoRA、NVFP4 TE） | **`W4A8-FP8`** | **`W4A8-FP8`** | **`W4A8-INT8`**（`k=128/256` FP32 提升 + FP32 LoRA 重缩放） |
-| **FP8 (`F8_E4M3`) 文本编码器**（`qwen3vl_4b_fp8_scaled`） | **`W8A8-FP8`**（FP32 acc） | **`W8A8-FP8`**（FP32 acc） | **`W8A16`**（bit-exact E4M3→BF16 寄存器解包 × BF16 TC） |
-| **原生 BF16 层**（FLUX.3 10 个官方 BF16 块、Krea 2 首尾/调制层） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） |
-| **Attention（`D=128`）** | **FP8→FP16 FA2** | **FP8→FP16 FA2** | **Full-INT8 SageAttention**（`kv≥256`，K/V 通道均值平滑）<br>短序列 `kv<256` 自动走**精确 BF16→FP32 FA2** |
-| **VAE（Wan2.1 / FLUX.2）** | **BF16 NHWC Implicit-GEMM** | **BF16 NHWC Implicit-GEMM** | **BF16 NHWC Implicit-GEMM** |
 2. **`csrc/mdit/models/`（Layer 2：可复用单模型组件）**
    - 封装单个模型的 SafeTensors mmap 加载、权重重排与前向原语（`Qwen3VLEncoder`、`Krea2DiT`、`Flux3DiT`、`WanVAE`、`Flux2VAE`），不耦合具体采样工作流或显存驻留策略。
 3. **`csrc/mdit-recipes/`（Layer 3：Workflow 特化静态 Recipe）**
@@ -72,6 +59,19 @@ flowchart TD
    - 所有 Rust↔C++ 交互严格走 `cxx` 静态桥接，禁用手写 `extern "C"` 胶水；各 Recipe 自声明 `model_schema`、`request_schema` 与 `pipeline_spec`。
 5. **`web/`（Schema 驱动前端）**
    - 不硬编码任何具体 Recipe 的表单或字段，完全根据后端下发的 Schema 动态渲染参数面板、校验拖放的 Request JSON 并展示实时管线拓扑。
+
+### 2.1 目标硬件与统一精度策略矩阵
+
+所有目标架构消费**完全相同的磁盘 Checkpoint**（ComfyUI NVFP4 + `qwen3vl_4b_fp8_scaled` / `nvfp4` + BF16 VAE），不暴露碎片化 `--precision` 开关，运行时由 `arch_precision_policy(GpuArch)` 自动选定该架构的唯一标准精度路径：
+
+| 模块 / 层类型 | **SM120 (Blackwell)** | **SM89 (Ada Lovelace)** | **SM86 (Ampere)** |
+| --- | --- | --- | --- |
+| **NVFP4 平滑层**（`q/k/v`、`mlp.gate`/`up`/`mlp_in`） | **`W4A4`**（原生 FP4 TC） | **`W4A8-FP8`**（FP8 TC） | **`W4A8-INT8`**（`BK=128` 零 SMEM-B 重排 INT8 TC） |
+| **NVFP4 敏感层 / 旁路**（`attn.gate`/`wo`/`mlp.down`、`attn_out`/`mlp_out`、`txtfusion`、LoRA、NVFP4 TE） | **`W4A8-FP8`** | **`W4A8-FP8`** | **`W4A8-INT8`**（`k=128/256` FP32 提升 + FP32 LoRA 重缩放） |
+| **FP8 (`F8_E4M3`) 文本编码器**（`qwen3vl_4b_fp8_scaled`） | **`W8A8-FP8`**（FP32 acc） | **`W8A8-FP8`**（FP32 acc） | **`W8A16`**（bit-exact E4M3→BF16 寄存器解包 × BF16 TC） |
+| **原生 BF16 层**（FLUX.3 10 个官方 BF16 块、Krea 2 首尾/调制层） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） | **原生 BF16**（cuBLAS FP32 acc） |
+| **Attention（`D=128`）** | **FP8→FP16 FA2** | **FP8→FP16 FA2** | **Full-INT8 SageAttention**（`kv≥256`，`BR=128` 直累 INT32 + 精确 FP32 分母）<br>短序列 `kv<256` 自动走**精确 BF16→FP32 FA2** |
+| **VAE（Wan2.1 / FLUX.2）** | **BF16 NHWC Implicit-GEMM** | **BF16 NHWC Implicit-GEMM** | **BF16 NHWC Implicit-GEMM** |
 
 ---
 
@@ -97,7 +97,7 @@ mdit/
 │   │   │   ├── mma_sm80.cuh           # 通用 cp.async / ldmatrix / swizzle 工具
 │   │   │   ├── nvfp4.hpp / .cu        # ComfyUI 128x4 scale 与 nibble 编解码、LoRA 辅助
 │   │   │   ├── nvfp4_linear.hpp / .cpp# Nvfp4PreparedWeight 与 Nvfp4ArchOps<ARCH>
-│   │   │   ├── attention.hpp / .cpp   # FP8 FlashAttention-2 接口与 KV 工作区
+│   │   │   ├── attention.hpp / .cpp   # FP8 FA2 / INT8 SageAttention / BF16 FA2 统一接口与 KV 工作区
 │   │   │   ├── dit_ops.hpp / .cu      # RMSNorm/LayerNorm+AdaLN+Quant、RoPE、SwiGLU+Quant、Euler/CFG、Philox
 │   │   │   ├── vae_ops.hpp / .cu      # 2D NHWC Implicit-GEMM Conv、GroupNorm32、Wan RMSNorm、Unpatchify、Tile 羽化
 │   │   │   └── arch/

@@ -49,7 +49,7 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 针对微调 LoRA 幅值远小于主权重（单层仅 `0.25%–3.24%`）导致离线合并重定量会损失 `72%–81%` 增量的问题：
 - 保持官方 NVFP4 基座权重原样不动。
 - 加载期将任意 `0..N` 个 LoRA 按 `rms(A_i) = 1.0` 均衡缩放并拼接为 16-col 块对齐的独立 NVFP4 旁路（`A`、`B`）。
-- 推理期先用 `W4A8` 计算低秩隐层 `h = X @ A^T`，随后在 `nvfp4_w4a4_lora` / `nvfp4_w4a8_lora` 内核中，**同一个 CTA 的寄存器累加器内先完成 `LoRA B` K-tile 并按 `(h_scale * b_scale_2) / (x_scale * w_scale_2)` 重缩放到基座标尺，再直接累加主权重 K-loop**。每层仅写 1 次 BF16 输出到 HBM，彻底消除独立 `LoRA B add` 的 HBM RMW 带宽墙。
+- 推理期先用 `W4A8`（SM120/SM89 为 `W4A8-FP8`，SM86 为 `W4A8-INT8`）计算低秩隐层 `h = X @ A^T`，随后在融合内核中于同一 CTA 寄存器累加器内先完成 `LoRA B` K-tile 再接续主权重 K-loop：SM120/SM89（`nvfp4_w4a4_lora` / `nvfp4_w4a8_lora`）按 `(h_scale * b_scale_2) / (x_scale * w_scale_2)` 重缩放到基座标尺，SM86（`nvfp4_w4a8_bk128_lora_sm86_kernel`）直接在同一 FP32 累加器中分别按各自 `smax * act_scale * scale_2` 累加（`168–170 TFLOPS`，`0 / 0` spill）。每层仅写 1 次 BF16 输出到 HBM，彻底消除独立 `LoRA B add` 的 HBM RMW 带宽墙。
 
 ### 2.4 为何采用 Hybrid W4A4/W4A8 而非全 W4A4
 - LayerNorm / RMSNorm + AdaLN 之后的隐藏状态分布平滑，4-bit 激活量化误差极低，适合 `W4A4`。
@@ -74,10 +74,11 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 ## 4. 通用 DiT 与 VAE 融合算子
 
 ### 4.1 DiT 融合算子（`dit_ops.hpp / .cu`）
-- **跨块残差 + 归一化 + AdaLN + 动态量化**：
+- **跨块残差 + 归一化 + AdaLN + 动态量化**（统一支持 `ActFormat::{NVFP4, FP8, INT8}`）：
   - `fused_residual_rmsnorm_adaln_quant`（Krea 2 零中心化 RMSNorm）。
   - `layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans`（FLUX.3 无权重 LayerNorm，支持 2-span 调制参数 `[image, text]` 与上一块门控残差融合 `x += prev_res * prev_gate`）。
-- **单遍 QK-Norm + RoPE + FP8 K 预量化**：`per_head_rmsnorm_rope_inplace`（Q）与 `per_head_rmsnorm_rope_to_fp8_k`（K），统一支持 `INTERLEAVED`（Krea 2 / FLUX.3）与 `SPLIT_HALF`（Qwen3-VL），支持 1D 常规/右填充（pad 位置映射为 `pos=1`）、3D 图像+文本 RoPE、以及 FLUX.3 4D RoPE（`axes=[32,32,32,32]`，`image_rope_scale=0.5`）。
+  - SM86 `ActFormat::INT8` 暂存区（`QuantizedActScratch`）自动按 128 行对齐填充并置 `row_padded_128 = true`，使 `BK=128` GEMM/LoRA 走无分支 `cp.async.cg`；`quantize_rows_i8_vec4` 对 `columns <= 8192` 采用寄存器缓存单遍读取 DRAM。
+- **单遍 QK-Norm + RoPE + KV 预量化**：`per_head_rmsnorm_rope_inplace`（Q 及 SM86 K）与 `per_head_rmsnorm_rope_to_fp8_k`（SM89/SM120 K 融合 FP8 预量化），统一支持 `INTERLEAVED`（Krea 2 / FLUX.3）与 `SPLIT_HALF`（Qwen3-VL），支持 1D 常规/右填充（pad 位置映射为 `pos=1`）、3D 图像+文本 RoPE、以及 FLUX.3 4D RoPE（`axes=[32,32,32,32]`，`image_rope_scale=0.5`）；SM86 长序列通过 `compute_kv_stats_sm86_kernel` + `prequant_kv_sage_sm86_kernel` 完成 K/V 通道均值平滑与 INT8 预量化。
 - **激活与量化融合**：`fused_swiglu_quant`（拼接 `[gate, up]`）、`fused_swiglu_quant_split`（分离 `gate`/`up`）与 `split_quantize_rows_w4a8` 统一支持 `NVFP4` / `FP8` / `INT8`；另有 `swiglu_split_bf16` 专供 SM86 Qwen3-VL `W8A16` 路径。
 - **静态 CUDA Graph 设备指针原语**：`flux_timestep_embed_ptr_bf16` 与 `flow_euler_step_ptr_f32` 直接从设备内存读取 `sigma`、`target_sigma`、`dt`，使整个去噪循环只需捕获 1 份静态图并在各步间通过 16 字节异步 H2D 更新标量参数即可复用。
 

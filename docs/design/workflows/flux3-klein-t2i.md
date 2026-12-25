@@ -11,9 +11,9 @@
 
 ```mermaid
 flowchart LR
-    P["Prompt\nChatML user->assistant\n右填充至 80 倍数 (pad=151643)"] --> TE["Qwen3-VL-4B\nW8A8 FP8\n8 层 tap (20480d)\nvalid_len 因果掩码 + pad pos=1"]
+    P["Prompt\nChatML user->assistant\n右填充至 80 倍数 (pad=151643)"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16 / NVFP4\n8 层 tap (20480d)\nvalid_len 因果掩码 + pad pos=1"]
     TE --> COND["txt_in (20480->3072)\n+ 4D Interleaved RoPE"]
-    COND --> DIT["FLUX.3 Klein DiT (Flow-Map)\n5 Early + 28 Single Blocks · C=3072\n28 NVFP4 (Hybrid W4A4/W4A8) + 10 原生 BF16\n单图参数化静态 CUDA Graph (16 steps, 无 CFG)"]
+    COND --> DIT["FLUX.3 Klein DiT (Flow-Map)\n5 Early + 28 Single Blocks · C=3072\n28 NVFP4 (SM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8) + 10 原生 BF16\n单图参数化静态 CUDA Graph (16 steps, 无 CFG)"]
     DIT --> VAE["FLUX.2 Full VAE (512ch)\nBN 反归一化 + 2x2 Unpatchify\nGroupNorm32 + 2D Conv (tile=128)"]
     VAE --> OUT["RGB 输出 (1K / 2K / 4K)"]
 ```
@@ -61,7 +61,7 @@ flowchart LR
 
 - **单图复用全 16 步**：相比按每步捕获一张图，`Flux3DiT::forward_step_ptr` 与 `flow_euler_step_ptr_f32` 直接从设备数组 `d_step_params[4] = {sigma*1000, target*1000, 0.0, target-sigma}` 读取步参，**整个 16 步去噪仅需捕获 1 份 `cudaGraphExec_t`**（捕获耗时仅 `2–6 ms`），每步开始前仅异步 H2D 拷贝 16 字节标量并 `cudaGraphLaunch`。
 - **Windows WDDM TDR 保护**：仅在 Windows 平台（`#ifdef _WIN32`）对超高分辨率（SM89/SM120 `img_tokens > 12288`，SM86 `img_tokens > 6144`）自动平滑回退至非图异步流发射，避免单次 graph replay 触发 WDDM 2s TDR 超时；Linux 无 TDR 限制，全分辨率启用静态图。
-- **跨块残差融合与 Scratch 复用**：`layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans` 将上一块门控残差加融合进下一块归一化；Attention 临时区（`Q/K/V/FP8 KV`）与 MLP 临时区（`mlp_in_bf16 / mlp_act_bf16`）共享 `shared_scratch`。
+- **跨块残差融合与 Scratch 复用**：`layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans` 将上一块门控残差加融合进下一块归一化；Attention 临时区（`Q/K/V/8-bit KV`）与 MLP 临时区（`mlp_in_bf16 / mlp_act_bf16`）共享 `shared_scratch`。
 
 ---
 

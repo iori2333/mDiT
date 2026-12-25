@@ -9,9 +9,9 @@
 
 ```mermaid
 flowchart LR
-    P["Prompt (+可选 Negative)\n内嵌 Qwen BPE + Krea2 模板"] --> TE["Qwen3-VL-4B\nW8A8 FP8 / NVFP4\n12 层 tap (30720d)"]
+    P["Prompt (+可选 Negative)\n内嵌 Qwen BPE + Krea2 模板"] --> TE["Qwen3-VL-4B\nSM89/120 W8A8 · SM86 W8A16 / NVFP4\n12 层 tap (30720d)"]
     TE --> COND["txtfusion + txtmlp\n+ 3-Axis Interleaved RoPE"]
-    COND --> DIT["Krea 2 SingleStreamDiT\n28 层 · C=6144 · 48:12 GQA\nHybrid W4A4/W4A8 + K-loop 多 LoRA\n逐 Step CUDA Graph (8 steps)"]
+    COND --> DIT["Krea 2 SingleStreamDiT\n28 层 · C=6144 · 48:12 GQA\nSM120 W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8+SageAttn\nK-loop 多 LoRA · 逐 Step CUDA Graph (8 steps)"]
     DIT --> VAE["Wan2.1 VAE\n3D->2D 折叠 NHWC\n分块羽化解码 (tile=64)"]
     VAE --> OUT["RGB 输出 (最高原生 4K 3840x2160)"]
 ```
@@ -34,7 +34,7 @@ flowchart LR
   - **W4A4**（5 层）：`wq`、`wk`、`wv`、`mlp.gate`、`mlp.up`（接收平滑 RMSNorm+AdaLN 输出，实测 `289–325 TFLOPS`）。
   - **W4A8**（3 个敏感层 + 融合层）：`attn.gate`、`attn.wo`、`mlp.down`、`txtfusion`、`LoRA A`（FA2 输出 BF16→FP8，重尾 SwiGLU/Attention 输出 SNR 提升 **+11 dB**，实测 `171–174 TFLOPS`）。
 - **SM89（Ada Lovelace）**：全 NVFP4 层自动切换为 **`W4A8-FP8`**，共享同一套权重与模型代码。
-- **SM86（Ampere）**：全 NVFP4 层与 K-loop 融合 LoRA 自动切换为 **`W4A8-INT8`**（零 SMEM-B 重排 INT8 TC），DiT 自注意力走 Full-INT8 SageAttention（`kv≥256`），TxtFusion 自动走精确 BF16→FP32 FA2（`kv<256`）。
+- **SM86（Ampere）**：全 NVFP4 层与 K-loop 融合 LoRA 自动切换为 **`W4A8-INT8`**（`BK=128` 零 SMEM-B 重排 INT8 TC），DiT 自注意力走 `BR=128` 直累 INT32 Full-INT8 SageAttention（`kv≥256`，精确 FP32 分母），TxtFusion 自动走精确 BF16→FP32 FA2（`kv<256`）。
 
 ### 2.2 K-loop 融合 `0..N` LoRA（避免重定量擦除）
 - 6 个风格/光影 LoRA 单层相对幅值仅 `0.25%–3.24%`，直接合并回基座并做 RTN NVFP4 重定量会损失 `72%–81%` 的增量。
@@ -46,7 +46,7 @@ flowchart LR
 ## 3. 显存控制与逐 Step CUDA Graph
 
 - **Conditioning 与 Workspace 解耦**：`Krea2Conditioning` 独立保存每个 prompt 预计算的 `txtfusion + txtmlp` 结果与 3-axis RoPE 表；开启 CFG 时，正/负向条件共用同一份 `Krea2DiTWorkspace`（按 `max(pos_txt_len, neg_txt_len)` 分配）。
-- **共享 Scratch + 2-Chunk MLP**：Attention 临时缓冲（`Q/K/V/Gate/FP8 KV`）与 2-Chunk MLP 缓冲（`chunk_size = 16,350`）复用同一块 `shared_scratch`，将原生 4K（`L ≈ 32,700`）激活显存峰值控制在 **`~1.55 GB`**。
+- **共享 Scratch + 2-Chunk MLP**：Attention 临时缓冲（`Q/K/V/Gate/8-bit KV`）与 2-Chunk MLP 缓冲（`chunk_size = 16,350`）复用同一块 `shared_scratch`，将原生 4K（`L ≈ 32,700`）激活显存峰值控制在 **`~1.55 GB`**。
 - **逐 Step CUDA Graph**：按单去噪步分别捕获 `cudaGraphExec_t`（`cudaStreamCaptureModeThreadLocal`），单步内包含完整 28 层前向（及 CFG 分支 + `flow_euler_cfg_step_f32`），在保持步内零 host launch gap 的同时，允许步间实时推送 SSE 进度与响应协作取消。
 
 ---
@@ -73,7 +73,7 @@ flowchart LR
 
 > FHD 对照精确 BF16-FA2 参考图（`16.52 s` 去噪）：`BK=128` W4A8-INT8 GEMM 与 `BR=128` 直累 INT32 SageAttention 合计带来 **+27.8%** 去噪提速（相对首版 SM86 基线 `14.69 s` 提速 **+13.6%**；原生 4K + 6 LoRA 从 `94.32 s` 降至 **`81.45 s`**，提速 **+15.8%**，单步 `10.18 s/it` 逼近 RTX 5060 Ti SM120 的 `10.12 s/it`），视觉细节一致（FHD 相对 BF16-FA2 PSNR `25.04 dB`，MAE `7.45/255`）。
 
-### 4K 三档显存驻留峰值（16 GB WDDM 可用净显存 ~13.0 GB）
+### 4.3 4K 三档显存驻留峰值（16 GB WDDM 可用净显存 ~13.0 GB；RTX 3080 20 GB 三档均可安全常驻）
 
 | `residency` 模式 | 常驻组件 | 4K 峰值显存 | 说明 |
 | --- | --- | ---: | --- |

@@ -9,9 +9,9 @@
 所有 Rust↔C++ 交互严格通过 `cxx` 静态代码生成完成，禁止手写 `extern "C"` 或裸指针胶水：
 
 - **`src/ffi/core.rs` ↔ `csrc/mdit/bridge_core.{hpp,cpp}`**：
-  - `query_device_arch(device_id)`：返回 GPU Compute Capability（如 `120`、`89`），用于自动选择 GEMM benchmark 模式与管线精度标签。
+  - `query_device_arch(device_id)`：返回 GPU Compute Capability（`120` / `89` / `86`），驱动 `arch_precision_labels(arch)`（`src/recipes/mod.rs`）统一生成 `mdit info` 精度策略输出、GEMM benchmark 默认模式与前端管线精度标签。
   - `quantize_bf16_to_nvfp4(...)`：供 `mdit export` 调用的 GPU 量化原语。
-  - `bench_nvfp4_gemm(...)`：供 `mdit bench-gemm` 使用。
+  - `bench_nvfp4_gemm(...)`：供 `mdit bench-gemm` 使用（SM120 默认 `w4a4`，SM89/SM86 默认 `w4a8`）。
 - **`src/ffi/krea2_t2i.rs` ↔ `csrc/mdit-recipes/krea2/t2i_bridge.{hpp,cpp}`**。
 - **`src/ffi/flux3_klein_t2i.rs` ↔ `csrc/mdit-recipes/flux3_klein/t2i_bridge.{hpp,cpp}`**。
 
@@ -28,7 +28,7 @@ C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步�
   - `model_schema`：所需模型槽位及扫描目录分类（`text_encoders` / `diffusion_models` / `vae` / 可选 `loras`）。
   - `request_schema`：按 `primary` / `sampling` / `advanced` 分组的 UI 控件定义（`textarea`、`resolution` + 预设、`integer`、`number`、`seed`、`select`、`boolean`）、默认值与范围约束。
   - `default_load` / `default_params`：一键加载与前端初始化默认值。
-  - `pipeline_spec`：加载后根据当前设备架构（SM120/SM89）、显存驻留模式和权重精度动态生成静态管线拓扑图节点，供前端 `WorkflowPreview` 实时展示。
+  - `pipeline_spec`：加载后根据当前设备架构（SM120 / SM89 / SM86，`arch_precision_labels(arch)`）、显存驻留模式和权重格式动态生成静态管线拓扑图节点，供前端 `WorkflowPreview` 实时展示。
 - **严格参数校验**：`validate_params` 与 `generate` 均在 Recipe 内部反序列化并校验各自的参数结构体，共享的 `server.rs` 与 `web/` 代码不硬编码任何 Recipe 的字段名。
 
 ---
