@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda/half_traits.hpp"
 #include "cuda/runtime.hpp"
 #include "types.hpp"
 
@@ -44,6 +45,8 @@ template <GpuArch ARCH> struct ArchTraits;
 template <> struct ArchTraits<GpuArch::SM86> {
   static constexpr int CC_MAJOR = 8;
   static constexpr int CC_MINOR = 6;
+  static constexpr bool HAS_BF16_TC = true;
+  static constexpr HalfDType VAE_HALF_DTYPE = HalfDType::BF16;
   static constexpr bool HAS_INT8_FASTPATH = true;
   static constexpr bool HAS_FP8_TC = false;
   static constexpr bool HAS_FP4_TC = false;
@@ -58,6 +61,8 @@ template <> struct ArchTraits<GpuArch::SM86> {
 template <> struct ArchTraits<GpuArch::SM89> {
   static constexpr int CC_MAJOR = 8;
   static constexpr int CC_MINOR = 9;
+  static constexpr bool HAS_BF16_TC = true;
+  static constexpr HalfDType VAE_HALF_DTYPE = HalfDType::BF16;
   static constexpr bool HAS_INT8_FASTPATH = false;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = false;
@@ -72,6 +77,8 @@ template <> struct ArchTraits<GpuArch::SM89> {
 template <> struct ArchTraits<GpuArch::SM120> {
   static constexpr int CC_MAJOR = 12;
   static constexpr int CC_MINOR = 0;
+  static constexpr bool HAS_BF16_TC = true;
+  static constexpr HalfDType VAE_HALF_DTYPE = HalfDType::BF16;
   static constexpr bool HAS_INT8_FASTPATH = false;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = true;
@@ -84,6 +91,8 @@ template <> struct ArchTraits<GpuArch::SM120> {
 };
 
 struct ArchPrecisionPolicy {
+  bool has_bf16_tc = true;
+  HalfDType vae_half_dtype = HalfDType::BF16;
   bool has_fp4_tc = false;
   bool has_fp8_tc = false;
   Nvfp4ActMode nvfp4_smooth_mode = Nvfp4ActMode::W4A8;
@@ -183,6 +192,8 @@ inline ArchPrecisionPolicy arch_precision_policy(GpuArch arch) {
   return dispatch_gpu_arch(arch, [&]<GpuArch ARCH>() -> ArchPrecisionPolicy {
     using T = ArchTraits<ARCH>;
     return ArchPrecisionPolicy{
+        T::HAS_BF16_TC,
+        T::VAE_HALF_DTYPE,
         T::HAS_FP4_TC,
         T::HAS_FP8_TC,
         T::NVFP4_SMOOTH_MODE,

@@ -2,7 +2,6 @@
 #include "cuda/runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>
-#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -58,20 +57,11 @@ ldmatrix_x4(std::uint32_t &r0, std::uint32_t &r1, std::uint32_t &r2,
       : "r"(addr));
 }
 
-__device__ __forceinline__ void
-mma_m16n8k16_bf16_f32(float &d0, float &d1, float &d2, float &d3,
-                      std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
-                      std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
+template <typename HalfT>
 __global__ void wan_unscale_nchw_to_nhwc_kernel(
-    const float *__restrict__ latent_nchw, __nv_bfloat16 *__restrict__ out_nhwc,
-    int h, int w) {
+    const float *__restrict__ latent_nchw, HalfT *__restrict__ out_nhwc, int h,
+    int w) {
+  using HT = HalfTraits<HalfT>;
   const int hw = h * w;
   const int idx =
       static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
@@ -83,15 +73,17 @@ __global__ void wan_unscale_nchw_to_nhwc_kernel(
   const float val = latent_nchw[static_cast<std::size_t>(c) * hw + pix] *
                         WAN21_STD[c] +
                     WAN21_MEAN[c];
-  out_nhwc[idx] = __float2bfloat16(val);
+  out_nhwc[idx] = HT::from_float(val);
 }
 
 // FLUX.2 VAE BatchNorm denorm + 2x2 unpatchify:
-//   [128, lat_h, lat_w] FP32 -> [2*lat_h, 2*lat_w, 32] NHWC BF16
+//   [128, lat_h, lat_w] FP32 -> [2*lat_h, 2*lat_w, 32] NHWC HalfT
+template <typename HalfT>
 __global__ void flux2_bn_unpatchify_nchw_to_nhwc_kernel(
     const float *__restrict__ latent_nchw, const float *__restrict__ bn_mean,
     const float *__restrict__ bn_var, float bn_eps,
-    __nv_bfloat16 *__restrict__ out_nhwc, int lat_h, int lat_w) {
+    HalfT *__restrict__ out_nhwc, int lat_h, int lat_w) {
+  using HT = HalfTraits<HalfT>;
   const int out_h = lat_h * 2;
   const int out_w = lat_w * 2;
   const int total = out_h * out_w * 32;
@@ -114,21 +106,23 @@ __global__ void flux2_bn_unpatchify_nchw_to_nhwc_kernel(
       (static_cast<std::size_t>(c_in) * lat_h + ly) * lat_w + lx;
   const float std_v = sqrtf(bn_var[c_in] + bn_eps);
   const float val = latent_nchw[in_off] * std_v + bn_mean[c_in];
-  out_nhwc[idx] = __float2bfloat16(val);
+  out_nhwc[idx] = HT::from_float(val);
 }
 
-// Pass 1 of GroupNorm32 on NHWC BF16: fast FP32 sum & sum_sq per group.
+// Pass 1 of GroupNorm32 on NHWC HalfT: fast FP32 sum & sum_sq per group.
 // Grid: (num_pix_tiles, 32), Block: 256.
-// Channels in FLUX.2 VAE are {96, 192, 384} -> group_c in {3, 6, 12}.
-__global__ void groupnorm32_stats_nhwc_kernel(
-    const __nv_bfloat16 *__restrict__ x, float *__restrict__ stats_buf,
-    int pixels, int channels) {
+template <typename HalfT>
+__global__ void groupnorm32_stats_nhwc_kernel(const HalfT *__restrict__ x,
+                                              float *__restrict__ stats_buf,
+                                              int pixels, int channels) {
+  using HT = HalfTraits<HalfT>;
+  using Vec2 = typename HT::Vec2;
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage red_sum;
   __shared__ BlockReduce::TempStorage red_sq;
 
   const int g = static_cast<int>(blockIdx.y);
-  const int group_c = channels >> 5; // 3, 6, or 12
+  const int group_c = channels >> 5;
   const int c0 = g * group_c;
   const int stride = static_cast<int>(gridDim.x) * THREADS;
   const int start = static_cast<int>(blockIdx.x) * THREADS + threadIdx.x;
@@ -138,21 +132,20 @@ __global__ void groupnorm32_stats_nhwc_kernel(
   if ((group_c & 1) == 0) {
     const int pairs = group_c >> 1;
     for (int p = start; p < pixels; p += stride) {
-      const __nv_bfloat162 *row2 = reinterpret_cast<const __nv_bfloat162 *>(
+      const Vec2 *row2 = reinterpret_cast<const Vec2 *>(
           x + static_cast<std::size_t>(p) * channels + c0);
 #pragma unroll 4
       for (int i = 0; i < pairs; ++i) {
-        const float2 f = __bfloat1622float2(row2[i]);
+        const float2 f = HT::to_float2(row2[i]);
         local_sum += f.x + f.y;
         local_sq = __fmaf_rn(f.x, f.x, __fmaf_rn(f.y, f.y, local_sq));
       }
     }
   } else {
     for (int p = start; p < pixels; p += stride) {
-      const __nv_bfloat16 *row =
-          x + static_cast<std::size_t>(p) * channels + c0;
+      const HalfT *row = x + static_cast<std::size_t>(p) * channels + c0;
       for (int i = 0; i < group_c; ++i) {
-        const float v = __bfloat162float(row[i]);
+        const float v = HT::to_float(row[i]);
         local_sum += v;
         local_sq = __fmaf_rn(v, v, local_sq);
       }
@@ -166,15 +159,14 @@ __global__ void groupnorm32_stats_nhwc_kernel(
   }
 }
 
-// Pass 2 of GroupNorm32 on NHWC BF16: vectorized per-pixel apply + optional SiLU.
-// Zero integer modulo/div per element; caches per-channel scale & bias in SMEM!
-// Grid: ((pixels * (channels / 2) + 255) / 256), Block: 256.
-template <bool APPLY_SILU>
+// Pass 2 of GroupNorm32 on NHWC HalfT: vectorized per-pixel apply + optional SiLU.
+template <typename HalfT, bool APPLY_SILU>
 __global__ void groupnorm32_apply_nhwc_kernel(
-    const __nv_bfloat16 *__restrict__ x,
-    const __nv_bfloat16 *__restrict__ weight,
-    const __nv_bfloat16 *__restrict__ bias, const float *__restrict__ stats_buf,
-    __nv_bfloat16 *__restrict__ out, int pixels, int channels, float eps) {
+    const HalfT *__restrict__ x, const HalfT *__restrict__ weight,
+    const HalfT *__restrict__ bias, const float *__restrict__ stats_buf,
+    HalfT *__restrict__ out, int pixels, int channels, float eps) {
+  using HT = HalfTraits<HalfT>;
+  using Vec2 = typename HT::Vec2;
   __shared__ float s_scale[512];
   __shared__ float s_shift[512];
 
@@ -186,14 +178,13 @@ __global__ void groupnorm32_apply_nhwc_kernel(
     const float mean = stats_buf[g] * inv_n;
     const float var = fmaxf(stats_buf[32 + g] * inv_n - mean * mean, 0.0F);
     const float inv_std = rsqrtf(var + eps);
-    const float w = __bfloat162float(weight[c]);
-    const float b = __bfloat162float(bias[c]);
+    const float w = HT::to_float(weight[c]);
+    const float b = HT::to_float(bias[c]);
     s_scale[c] = inv_std * w;
     s_shift[c] = b - mean * inv_std * w;
   }
   __syncthreads();
 
-  // Each thread processes one pixel's channel pair [2*i, 2*i+1] via 32-bit bf16x2 IO.
   const int c_pairs = channels >> 1;
   const std::size_t total_pairs = static_cast<std::size_t>(pixels) * c_pairs;
   const std::size_t idx =
@@ -203,23 +194,23 @@ __global__ void groupnorm32_apply_nhwc_kernel(
   }
   const int cp = static_cast<int>(idx % c_pairs);
   const int c0 = cp << 1;
-  const float2 f = __bfloat1622float2(
-      reinterpret_cast<const __nv_bfloat162 *>(x)[idx]);
+  const float2 f = HT::to_float2(reinterpret_cast<const Vec2 *>(x)[idx]);
   float v0 = __fmaf_rn(f.x, s_scale[c0], s_shift[c0]);
   float v1 = __fmaf_rn(f.y, s_scale[c0 + 1], s_shift[c0 + 1]);
   if constexpr (APPLY_SILU) {
     v0 = v0 * __frcp_rn(1.0F + __expf(-v0));
     v1 = v1 * __frcp_rn(1.0F + __expf(-v1));
   }
-  reinterpret_cast<__nv_bfloat162 *>(out)[idx] = __floats2bfloat162_rn(v0, v1);
+  reinterpret_cast<Vec2 *>(out)[idx] = HT::from_float2(v0, v1);
 }
 
 // 1 warp (32 threads) per pixel for C <= 384 (Wan2.1 C in {96, 192, 384}).
-template <bool APPLY_SILU>
-__global__ void wan_rmsnorm_nhwc_kernel(const __nv_bfloat16 *__restrict__ x,
-                                        const __nv_bfloat16 *__restrict__ gamma,
-                                        __nv_bfloat16 *__restrict__ out,
-                                        int pixels, int channels) {
+template <typename HalfT, bool APPLY_SILU>
+__global__ void wan_rmsnorm_nhwc_kernel(const HalfT *__restrict__ x,
+                                        const HalfT *__restrict__ gamma,
+                                        HalfT *__restrict__ out, int pixels,
+                                        int channels) {
+  using HT = HalfTraits<HalfT>;
   constexpr int WARPS_PER_CTA = THREADS / 32;
   const int pix =
       static_cast<int>(blockIdx.x) * WARPS_PER_CTA + (threadIdx.x >> 5);
@@ -227,34 +218,34 @@ __global__ void wan_rmsnorm_nhwc_kernel(const __nv_bfloat16 *__restrict__ x,
   if (pix >= pixels) {
     return;
   }
-  const __nv_bfloat16 *x_row = x + static_cast<std::size_t>(pix) * channels;
-  __nv_bfloat16 *o_row = out + static_cast<std::size_t>(pix) * channels;
+  const HalfT *x_row = x + static_cast<std::size_t>(pix) * channels;
+  HalfT *o_row = out + static_cast<std::size_t>(pix) * channels;
 
   float sq = 0.0F;
   for (int c = lane; c < channels; c += 32) {
-    const float v = __bfloat162float(x_row[c]);
+    const float v = HT::to_float(x_row[c]);
     sq += v * v;
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
   }
-  // Exact Wan2.1 RMS_norm: F.normalize(x, dim=1) * sqrt(C) * gamma
   const float norm = fmaxf(sqrtf(sq), 1.0e-12F);
   const float scale = sqrtf(static_cast<float>(channels)) / norm;
 
   for (int c = lane; c < channels; c += 32) {
-    float v = __bfloat162float(x_row[c]) * scale * __bfloat162float(gamma[c]);
+    float v = HT::to_float(x_row[c]) * scale * HT::to_float(gamma[c]);
     if constexpr (APPLY_SILU) {
       v = v / (1.0F + __expf(-v));
     }
-    o_row[c] = __float2bfloat16(v);
+    o_row[c] = HT::from_float(v);
   }
 }
 
-__global__ void upsample2x_nearest_nhwc_kernel(
-    const __nv_bfloat16 *__restrict__ in, __nv_bfloat16 *__restrict__ out,
-    int h, int w, int channels) {
+template <typename HalfT>
+__global__ void upsample2x_nearest_nhwc_kernel(const HalfT *__restrict__ in,
+                                               HalfT *__restrict__ out, int h,
+                                               int w, int channels) {
   const int out_h = h * 2;
   const int out_w = w * 2;
   const std::size_t total =
@@ -270,21 +261,48 @@ __global__ void upsample2x_nearest_nhwc_kernel(
   const int ox = pix - oy * out_w;
   const int iy = oy >> 1;
   const int ix = ox >> 1;
-  out[idx] =
-      in[(static_cast<std::size_t>(iy) * w + ix) * channels + c];
+  out[idx] = in[(static_cast<std::size_t>(iy) * w + ix) * channels + c];
 }
 
-// Tensor Core 2D 3x3 Implicit-GEMM Conv on NHWC BF16 (adapted from mltx).
+template <typename HalfT>
+__global__ void add_bias_half_kernel(HalfT *__restrict__ x,
+                                     const HalfT *__restrict__ bias, int rows,
+                                     int cols) {
+  using HT = HalfTraits<HalfT>;
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx < total) {
+    const int c = static_cast<int>(idx % static_cast<std::size_t>(cols));
+    x[idx] = HT::from_float(HT::to_float(x[idx]) + HT::to_float(bias[c]));
+  }
+}
+
+template <typename HalfT>
+__global__ void residual_add_half_kernel(HalfT *__restrict__ x,
+                                         const HalfT *__restrict__ out,
+                                         std::size_t count) {
+  using HT = HalfTraits<HalfT>;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx < count) {
+    x[idx] = HT::from_float(HT::to_float(x[idx]) + HT::to_float(out[idx]));
+  }
+}
+
+// Tensor Core 2D 3x3 Implicit-GEMM Conv on NHWC HalfT (BF16 or FP16, FP32 acc).
 // Tile: BM=128 pixels, BN=128 channels, BK=32, STAGES=2 (32 KiB SMEM/CTA).
 // Requires in_channels % 32 == 0 and out_channels % 16 == 0.
-template <bool HAS_RESIDUAL>
-__global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
-    const __nv_bfloat16 *__restrict__ input,
-    const __nv_bfloat16 *__restrict__ weight_ohwi,
-    const __nv_bfloat16 *__restrict__ bias,
-    const __nv_bfloat16 *__restrict__ residual,
-    __nv_bfloat16 *__restrict__ output, int height, int width, int in_channels,
+template <typename HalfT, bool HAS_RESIDUAL>
+__global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_kernel(
+    const HalfT *__restrict__ input, const HalfT *__restrict__ weight_ohwi,
+    const HalfT *__restrict__ bias, const HalfT *__restrict__ residual,
+    HalfT *__restrict__ output, int height, int width, int in_channels,
     int out_channels) {
+  using HT = HalfTraits<HalfT>;
+  using Vec2 = typename HT::Vec2;
+
   constexpr int BM = 128;
   constexpr int BN = 128;
   constexpr int BK = 32;
@@ -294,8 +312,8 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
   constexpr int LD_ROWS_PER_PASS = CTA_THREADS / 4;
   constexpr int LD_ITERS = BM / LD_ROWS_PER_PASS;
 
-  alignas(16) __shared__ __nv_bfloat16 sA[STAGES][BM][BK];
-  alignas(16) __shared__ __nv_bfloat16 sB[STAGES][BN][BK];
+  alignas(16) __shared__ HalfT sA[STAGES][BM][BK];
+  alignas(16) __shared__ HalfT sB[STAGES][BN][BK];
 
   const int m_block = static_cast<int>(blockIdx.x) * BM;
   const int n_block = static_cast<int>(blockIdx.y) * BN;
@@ -331,7 +349,7 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
     a_w[i] = gm_c - a_h[i] * width;
   }
 
-  const __nv_bfloat16 *b_row_ptr[LD_ITERS];
+  const HalfT *b_row_ptr[LD_ITERS];
   bool b_n_valid[LD_ITERS];
 #pragma unroll
   for (int i = 0; i < LD_ITERS; ++i) {
@@ -355,7 +373,7 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
       const int iw = a_w[i] + dw;
       const bool valid = a_m_valid[i] && (ih >= 0) && (ih < height) &&
                          (iw >= 0) && (iw < width);
-      const __nv_bfloat16 *src_a =
+      const HalfT *src_a =
           valid ? (input +
                    (static_cast<std::size_t>(ih) * width + iw) * in_channels +
                    c_base)
@@ -435,22 +453,21 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
         }
 #pragma unroll
         for (int m = 0; m < WM_TILES; ++m) {
-          mma_m16n8k16_bf16_f32(acc[m][n2][0], acc[m][n2][1], acc[m][n2][2],
-                                acc[m][n2][3], a_frag[m][0], a_frag[m][1],
-                                a_frag[m][2], a_frag[m][3], b_buf[cur_b][0],
-                                b_buf[cur_b][1]);
-          mma_m16n8k16_bf16_f32(acc[m][n2 + 1][0], acc[m][n2 + 1][1],
-                                acc[m][n2 + 1][2], acc[m][n2 + 1][3],
-                                a_frag[m][0], a_frag[m][1], a_frag[m][2],
-                                a_frag[m][3], b_buf[cur_b][2],
-                                b_buf[cur_b][3]);
+          HT::mma_m16n8k16_f32(acc[m][n2][0], acc[m][n2][1], acc[m][n2][2],
+                               acc[m][n2][3], a_frag[m][0], a_frag[m][1],
+                               a_frag[m][2], a_frag[m][3], b_buf[cur_b][0],
+                               b_buf[cur_b][1]);
+          HT::mma_m16n8k16_f32(acc[m][n2 + 1][0], acc[m][n2 + 1][1],
+                               acc[m][n2 + 1][2], acc[m][n2 + 1][3],
+                               a_frag[m][0], a_frag[m][1], a_frag[m][2],
+                               a_frag[m][3], b_buf[cur_b][2], b_buf[cur_b][3]);
         }
       }
     }
     cur_stage ^= 1;
   }
 
-  // Epilogue: add bias + optional residual -> store BF16.
+  // Epilogue: add bias + optional residual -> store HalfT.
   const int wm_base = m_block + warp_m * (WM_TILES * 16);
   const int wn_base = n_block + warp_n * 64;
 #pragma unroll
@@ -463,22 +480,20 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
       if (col0 >= out_channels) {
         continue;
       }
-      const float b0 = (bias != nullptr) ? __bfloat162float(bias[col0]) : 0.0F;
-      const float b1 =
-          (bias != nullptr) ? __bfloat162float(bias[col0 + 1]) : 0.0F;
+      const float b0 = (bias != nullptr) ? HT::to_float(bias[col0]) : 0.0F;
+      const float b1 = (bias != nullptr) ? HT::to_float(bias[col0 + 1]) : 0.0F;
       if (row0 < m_total) {
         float v0 = acc[m][n][0] + b0;
         float v1 = acc[m][n][1] + b1;
         const std::size_t off0 =
             static_cast<std::size_t>(row0) * out_channels + col0;
         if constexpr (HAS_RESIDUAL) {
-          const float2 r = __bfloat1622float2(
-              *reinterpret_cast<const __nv_bfloat162 *>(residual + off0));
+          const float2 r =
+              HT::to_float2(*reinterpret_cast<const Vec2 *>(residual + off0));
           v0 += r.x;
           v1 += r.y;
         }
-        *reinterpret_cast<__nv_bfloat162 *>(output + off0) =
-            __floats2bfloat162_rn(v0, v1);
+        *reinterpret_cast<Vec2 *>(output + off0) = HT::from_float2(v0, v1);
       }
       if (row1 < m_total) {
         float v2 = acc[m][n][2] + b0;
@@ -486,26 +501,25 @@ __global__ void __launch_bounds__(256, 2) conv2d_3x3_implicit_gemm_bf16_kernel(
         const std::size_t off1 =
             static_cast<std::size_t>(row1) * out_channels + col0;
         if constexpr (HAS_RESIDUAL) {
-          const float2 r = __bfloat1622float2(
-              *reinterpret_cast<const __nv_bfloat162 *>(residual + off1));
+          const float2 r =
+              HT::to_float2(*reinterpret_cast<const Vec2 *>(residual + off1));
           v2 += r.x;
           v3 += r.y;
         }
-        *reinterpret_cast<__nv_bfloat162 *>(output + off1) =
-            __floats2bfloat162_rn(v2, v3);
+        *reinterpret_cast<Vec2 *>(output + off1) = HT::from_float2(v2, v3);
       }
     }
   }
 }
 
-// Generic direct 2D 3x3 Conv for small boundary layers (16->384, 96->3).
-__global__ void conv2d_3x3_generic_bf16_kernel(
-    const __nv_bfloat16 *__restrict__ input,
-    const __nv_bfloat16 *__restrict__ weight_ohwi,
-    const __nv_bfloat16 *__restrict__ bias,
-    const __nv_bfloat16 *__restrict__ residual,
-    __nv_bfloat16 *__restrict__ output, int height, int width, int in_channels,
+// Generic direct 2D 3x3 Conv for small boundary layers (16->384, 96->3, 128->3).
+template <typename HalfT>
+__global__ void conv2d_3x3_generic_kernel(
+    const HalfT *__restrict__ input, const HalfT *__restrict__ weight_ohwi,
+    const HalfT *__restrict__ bias, const HalfT *__restrict__ residual,
+    HalfT *__restrict__ output, int height, int width, int in_channels,
     int out_channels) {
+  using HT = HalfTraits<HalfT>;
   const std::size_t total =
       static_cast<std::size_t>(height) * width * out_channels;
   const std::size_t idx =
@@ -518,35 +532,36 @@ __global__ void conv2d_3x3_generic_bf16_kernel(
   const int y = pix / width;
   const int x = pix - y * width;
 
-  const __nv_bfloat16 *w_oc =
+  const HalfT *w_oc =
       weight_ohwi + static_cast<std::size_t>(oc) * 9 * in_channels;
-  float acc = (bias != nullptr) ? __bfloat162float(bias[oc]) : 0.0F;
+  float acc = (bias != nullptr) ? HT::to_float(bias[oc]) : 0.0F;
   for (int tap = 0; tap < 9; ++tap) {
     const int iy = y + static_cast<int>(TAP2D_DH[tap]);
     const int ix = x + static_cast<int>(TAP2D_DW[tap]);
     if (iy >= 0 && iy < height && ix >= 0 && ix < width) {
-      const __nv_bfloat16 *in_p =
+      const HalfT *in_p =
           input + (static_cast<std::size_t>(iy) * width + ix) * in_channels;
-      const __nv_bfloat16 *w_p = w_oc + tap * in_channels;
+      const HalfT *w_p = w_oc + tap * in_channels;
       for (int ic = 0; ic < in_channels; ++ic) {
-        acc = __fmaf_rn(__bfloat162float(in_p[ic]), __bfloat162float(w_p[ic]),
-                        acc);
+        acc = __fmaf_rn(HT::to_float(in_p[ic]), HT::to_float(w_p[ic]), acc);
       }
     }
   }
   if (residual != nullptr) {
-    acc += __bfloat162float(residual[idx]);
+    acc += HT::to_float(residual[idx]);
   }
-  output[idx] = __float2bfloat16(acc);
+  output[idx] = HT::from_float(acc);
 }
 
 struct MaxOp {
   __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
 };
 
-// Row-wise in-place softmax on [rows, cols] BF16 (with FP32 accumulation).
-__global__ void row_softmax_bf16_inplace_kernel(__nv_bfloat16 *__restrict__ x,
-                                                int rows, int cols) {
+// Row-wise in-place softmax on [rows, cols] HalfT (with FP32 accumulation).
+template <typename HalfT>
+__global__ void row_softmax_inplace_kernel(HalfT *__restrict__ x, int rows,
+                                           int cols) {
+  using HT = HalfTraits<HalfT>;
   using BlockReduce = cub::BlockReduce<float, THREADS>;
   __shared__ BlockReduce::TempStorage red;
   __shared__ float s_val;
@@ -554,10 +569,10 @@ __global__ void row_softmax_bf16_inplace_kernel(__nv_bfloat16 *__restrict__ x,
   if (row >= rows) {
     return;
   }
-  __nv_bfloat16 *row_ptr = x + static_cast<std::size_t>(row) * cols;
+  HalfT *row_ptr = x + static_cast<std::size_t>(row) * cols;
   float mx = -1.0e30F;
   for (int c = threadIdx.x; c < cols; c += THREADS) {
-    mx = fmaxf(mx, __bfloat162float(row_ptr[c]));
+    mx = fmaxf(mx, HT::to_float(row_ptr[c]));
   }
   mx = BlockReduce(red).Reduce(mx, MaxOp{});
   if (threadIdx.x == 0) {
@@ -568,7 +583,7 @@ __global__ void row_softmax_bf16_inplace_kernel(__nv_bfloat16 *__restrict__ x,
 
   float sum = 0.0F;
   for (int c = threadIdx.x; c < cols; c += THREADS) {
-    sum += __expf(__bfloat162float(row_ptr[c]) - row_max);
+    sum += __expf(HT::to_float(row_ptr[c]) - row_max);
   }
   sum = BlockReduce(red).Sum(sum);
   if (threadIdx.x == 0) {
@@ -578,16 +593,18 @@ __global__ void row_softmax_bf16_inplace_kernel(__nv_bfloat16 *__restrict__ x,
   const float inv_sum = s_val;
 
   for (int c = threadIdx.x; c < cols; c += THREADS) {
-    const float p = __expf(__bfloat162float(row_ptr[c]) - row_max) * inv_sum;
-    row_ptr[c] = __float2bfloat16(p);
+    const float p = __expf(HT::to_float(row_ptr[c]) - row_max) * inv_sum;
+    row_ptr[c] = HT::from_float(p);
   }
 }
 
+template <typename HalfT>
 __global__ void accumulate_rgb_tile_f32_kernel(
-    const __nv_bfloat16 *__restrict__ tile_rgb, float *__restrict__ rgb_accum,
+    const HalfT *__restrict__ tile_rgb, float *__restrict__ rgb_accum,
     float *__restrict__ weight_accum, int full_h, int full_w, int y0, int x0,
     int tile_h, int tile_w, int feather_top, int feather_bottom,
     int feather_left, int feather_right) {
+  using HT = HalfTraits<HalfT>;
   const int total = tile_h * tile_w;
   const int idx =
       static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
@@ -604,7 +621,8 @@ __global__ void accumulate_rgb_tile_f32_kernel(
 
   float wy = 1.0F;
   if (feather_top > 0 && ty < feather_top) {
-    wy = fminf(wy, static_cast<float>(ty + 1) / static_cast<float>(feather_top + 1));
+    wy = fminf(wy, static_cast<float>(ty + 1) /
+                       static_cast<float>(feather_top + 1));
   }
   if (feather_bottom > 0 && (tile_h - 1 - ty) < feather_bottom) {
     wy = fminf(wy, static_cast<float>(tile_h - ty) /
@@ -612,7 +630,8 @@ __global__ void accumulate_rgb_tile_f32_kernel(
   }
   float wx = 1.0F;
   if (feather_left > 0 && tx < feather_left) {
-    wx = fminf(wx, static_cast<float>(tx + 1) / static_cast<float>(feather_left + 1));
+    wx = fminf(wx, static_cast<float>(tx + 1) /
+                       static_cast<float>(feather_left + 1));
   }
   if (feather_right > 0 && (tile_w - 1 - tx) < feather_right) {
     wx = fminf(wx, static_cast<float>(tile_w - tx) /
@@ -622,9 +641,9 @@ __global__ void accumulate_rgb_tile_f32_kernel(
 
   const std::size_t g_pix = static_cast<std::size_t>(gy) * full_w + gx;
   const std::size_t t_off = static_cast<std::size_t>(idx) * 3;
-  rgb_accum[g_pix * 3 + 0] += __bfloat162float(tile_rgb[t_off + 0]) * w;
-  rgb_accum[g_pix * 3 + 1] += __bfloat162float(tile_rgb[t_off + 1]) * w;
-  rgb_accum[g_pix * 3 + 2] += __bfloat162float(tile_rgb[t_off + 2]) * w;
+  rgb_accum[g_pix * 3 + 0] += HT::to_float(tile_rgb[t_off + 0]) * w;
+  rgb_accum[g_pix * 3 + 1] += HT::to_float(tile_rgb[t_off + 1]) * w;
+  rgb_accum[g_pix * 3 + 2] += HT::to_float(tile_rgb[t_off + 2]) * w;
   weight_accum[g_pix] += w;
 }
 
@@ -649,39 +668,40 @@ __global__ void finalize_rgb_f32_to_u8_kernel(
 
 } // namespace
 
-void wan_unscale_nchw_to_nhwc_bf16(cudaStream_t stream,
-                                   const float *latent_nchw,
-                                   __nv_bfloat16 *out_nhwc, int h, int w) {
+template <typename HalfT>
+void wan_unscale_nchw_to_nhwc(cudaStream_t stream, const float *latent_nchw,
+                              HalfT *out_nhwc, int h, int w) {
   const int total = h * w * 16;
   const int grid = (total + THREADS - 1) / THREADS;
-  wan_unscale_nchw_to_nhwc_kernel<<<grid, THREADS, 0, stream>>>(
+  wan_unscale_nchw_to_nhwc_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
       latent_nchw, out_nhwc, h, w);
   check_cuda(cudaPeekAtLastError(), "Launch wan_unscale_nchw_to_nhwc_kernel");
 }
 
-void flux2_bn_unpatchify_nchw_to_nhwc_bf16(
-    cudaStream_t stream, const float *latent_nchw, const float *bn_mean,
-    const float *bn_var, float bn_eps, __nv_bfloat16 *out_nhwc, int lat_h,
-    int lat_w) {
+template <typename HalfT>
+void flux2_bn_unpatchify_nchw_to_nhwc(cudaStream_t stream,
+                                      const float *latent_nchw,
+                                      const float *bn_mean, const float *bn_var,
+                                      float bn_eps, HalfT *out_nhwc, int lat_h,
+                                      int lat_w) {
   const int total = (lat_h * 2) * (lat_w * 2) * 32;
   const int grid = (total + THREADS - 1) / THREADS;
-  flux2_bn_unpatchify_nchw_to_nhwc_kernel<<<grid, THREADS, 0, stream>>>(
+  flux2_bn_unpatchify_nchw_to_nhwc_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
       latent_nchw, bn_mean, bn_var, bn_eps, out_nhwc, lat_h, lat_w);
   check_cuda(cudaPeekAtLastError(),
              "Launch flux2_bn_unpatchify_nchw_to_nhwc_kernel");
 }
 
-void groupnorm32_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
-                           const __nv_bfloat16 *weight,
-                           const __nv_bfloat16 *bias, __nv_bfloat16 *out,
-                           float *stats_buf, int pixels, int channels,
-                           float eps, bool apply_silu) {
+template <typename HalfT>
+void groupnorm32_nhwc(cudaStream_t stream, const HalfT *x, const HalfT *weight,
+                      const HalfT *bias, HalfT *out, float *stats_buf,
+                      int pixels, int channels, float eps, bool apply_silu) {
   check_cuda(cudaMemsetAsync(stats_buf, 0, 64U * sizeof(float), stream),
              "Zero GroupNorm32 stats");
   const int pix_tiles =
       std::max(1, std::min(32, (pixels + THREADS - 1) / THREADS));
   const dim3 grid_stats(static_cast<unsigned>(pix_tiles), 32U);
-  groupnorm32_stats_nhwc_kernel<<<grid_stats, THREADS, 0, stream>>>(
+  groupnorm32_stats_nhwc_kernel<HalfT><<<grid_stats, THREADS, 0, stream>>>(
       x, stats_buf, pixels, channels);
   check_cuda(cudaPeekAtLastError(), "Launch groupnorm32_stats_nhwc_kernel");
 
@@ -689,124 +709,147 @@ void groupnorm32_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
       static_cast<std::size_t>(pixels) * static_cast<std::size_t>(channels >> 1);
   const int grid_apply = static_cast<int>((total_pairs + THREADS - 1) / THREADS);
   if (apply_silu) {
-    groupnorm32_apply_nhwc_kernel<true><<<grid_apply, THREADS, 0, stream>>>(
-        x, weight, bias, stats_buf, out, pixels, channels, eps);
+    groupnorm32_apply_nhwc_kernel<HalfT, true>
+        <<<grid_apply, THREADS, 0, stream>>>(x, weight, bias, stats_buf, out,
+                                             pixels, channels, eps);
   } else {
-    groupnorm32_apply_nhwc_kernel<false><<<grid_apply, THREADS, 0, stream>>>(
-        x, weight, bias, stats_buf, out, pixels, channels, eps);
+    groupnorm32_apply_nhwc_kernel<HalfT, false>
+        <<<grid_apply, THREADS, 0, stream>>>(x, weight, bias, stats_buf, out,
+                                             pixels, channels, eps);
   }
   check_cuda(cudaPeekAtLastError(), "Launch groupnorm32_apply_nhwc_kernel");
 }
 
-void wan_rmsnorm_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
-                           const __nv_bfloat16 *gamma, __nv_bfloat16 *out,
-                           int pixels, int channels, bool apply_silu) {
+template <typename HalfT>
+void wan_rmsnorm_nhwc(cudaStream_t stream, const HalfT *x, const HalfT *gamma,
+                      HalfT *out, int pixels, int channels, bool apply_silu) {
   constexpr int WARPS_PER_CTA = THREADS / 32;
   const int grid = (pixels + WARPS_PER_CTA - 1) / WARPS_PER_CTA;
   if (apply_silu) {
-    wan_rmsnorm_nhwc_kernel<true><<<grid, THREADS, 0, stream>>>(
+    wan_rmsnorm_nhwc_kernel<HalfT, true><<<grid, THREADS, 0, stream>>>(
         x, gamma, out, pixels, channels);
   } else {
-    wan_rmsnorm_nhwc_kernel<false><<<grid, THREADS, 0, stream>>>(
+    wan_rmsnorm_nhwc_kernel<HalfT, false><<<grid, THREADS, 0, stream>>>(
         x, gamma, out, pixels, channels);
   }
   check_cuda(cudaPeekAtLastError(), "Launch wan_rmsnorm_nhwc_kernel");
 }
 
-void upsample2x_nearest_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *in,
-                                  __nv_bfloat16 *out, int h, int w,
-                                  int channels) {
+template <typename HalfT>
+void upsample2x_nearest_nhwc(cudaStream_t stream, const HalfT *in, HalfT *out,
+                             int h, int w, int channels) {
   const std::size_t total =
       static_cast<std::size_t>(h * 2) * (w * 2) * channels;
   const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-  upsample2x_nearest_nhwc_kernel<<<grid, THREADS, 0, stream>>>(in, out, h, w,
-                                                               channels);
+  upsample2x_nearest_nhwc_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
+      in, out, h, w, channels);
   check_cuda(cudaPeekAtLastError(), "Launch upsample2x_nearest_nhwc_kernel");
 }
 
-void conv2d_3x3_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *input,
-                          const __nv_bfloat16 *weight_ohwi,
-                          const __nv_bfloat16 *bias,
-                          const __nv_bfloat16 *residual, __nv_bfloat16 *output,
-                          int height, int width, int in_channels,
-                          int out_channels) {
+template <typename HalfT>
+void vae_linear_nhwc(cublasHandle_t blas, cudaStream_t stream,
+                     const HalfT *input, const HalfT *weights,
+                     const HalfT *bias, HalfT *output, int rows,
+                     int in_features, int out_features) {
+  constexpr cudaDataType_t DT = HalfTraits<HalfT>::CUDA_DTYPE;
+  check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream for VAE");
+  const float alpha = 1.0F;
+  const float beta = 0.0F;
+  check_cublas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out_features, rows,
+                            in_features, &alpha, weights, DT, in_features,
+                            input, DT, in_features, &beta, output, DT,
+                            out_features, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+               "VAE 1x1 linear GEMM");
+  if (bias != nullptr) {
+    const std::size_t total =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(out_features);
+    const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+    add_bias_half_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
+        output, bias, rows, out_features);
+    check_cuda(cudaPeekAtLastError(), "Launch add_bias_half_kernel");
+  }
+}
+
+template <typename HalfT>
+void vae_residual_add(cudaStream_t stream, HalfT *x, const HalfT *out,
+                      std::size_t count) {
+  const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
+  residual_add_half_kernel<HalfT><<<grid, THREADS, 0, stream>>>(x, out, count);
+  check_cuda(cudaPeekAtLastError(), "Launch residual_add_half_kernel");
+}
+
+template <typename HalfT>
+void conv2d_3x3_nhwc(cudaStream_t stream, const HalfT *input,
+                     const HalfT *weight_ohwi, const HalfT *bias,
+                     const HalfT *residual, HalfT *output, int height,
+                     int width, int in_channels, int out_channels) {
   if ((in_channels % 32) == 0 && (out_channels % 16) == 0) {
     const int m_total = height * width;
     const dim3 grid(static_cast<unsigned>((m_total + 127) / 128),
                     static_cast<unsigned>((out_channels + 127) / 128));
     if (residual != nullptr) {
-      conv2d_3x3_implicit_gemm_bf16_kernel<true><<<grid, 256, 0, stream>>>(
+      conv2d_3x3_implicit_gemm_kernel<HalfT, true><<<grid, 256, 0, stream>>>(
           input, weight_ohwi, bias, residual, output, height, width,
           in_channels, out_channels);
     } else {
-      conv2d_3x3_implicit_gemm_bf16_kernel<false><<<grid, 256, 0, stream>>>(
+      conv2d_3x3_implicit_gemm_kernel<HalfT, false><<<grid, 256, 0, stream>>>(
           input, weight_ohwi, bias, nullptr, output, height, width, in_channels,
           out_channels);
     }
     check_cuda(cudaPeekAtLastError(),
-               "Launch conv2d_3x3_implicit_gemm_bf16_kernel");
+               "Launch conv2d_3x3_implicit_gemm_kernel");
   } else {
     const std::size_t total =
         static_cast<std::size_t>(height) * width * out_channels;
     const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-    conv2d_3x3_generic_bf16_kernel<<<grid, THREADS, 0, stream>>>(
+    conv2d_3x3_generic_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
         input, weight_ohwi, bias, residual, output, height, width, in_channels,
         out_channels);
-    check_cuda(cudaPeekAtLastError(), "Launch conv2d_3x3_generic_bf16_kernel");
+    check_cuda(cudaPeekAtLastError(), "Launch conv2d_3x3_generic_kernel");
   }
 }
 
-void wan_mid_attention_nhwc_bf16(cublasHandle_t blas, cudaStream_t stream,
-                                 const __nv_bfloat16 *qkv_bf16,
-                                 __nv_bfloat16 *scores_bf16,
-                                 __nv_bfloat16 *out_bf16, int pixels,
-                                 int channels) {
+template <typename HalfT>
+void wan_mid_attention_nhwc(cublasHandle_t blas, cudaStream_t stream,
+                            const HalfT *qkv_buf, HalfT *scores_buf,
+                            HalfT *out_buf, int pixels, int channels) {
+  constexpr cudaDataType_t DT = HalfTraits<HalfT>::CUDA_DTYPE;
   check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream for VAE attn");
-  // qkv_bf16 is row-major [pixels, 3 * channels] -> Q/K/V have ld = 3 * channels.
   const int ld_qkv = 3 * channels;
-  const __nv_bfloat16 *q = qkv_bf16;
-  const __nv_bfloat16 *k = qkv_bf16 + channels;
-  const __nv_bfloat16 *v = qkv_bf16 + 2 * channels;
+  const HalfT *q = qkv_buf;
+  const HalfT *k = qkv_buf + channels;
+  const HalfT *v = qkv_buf + 2 * channels;
 
-  // 1. S[pixels, pixels] = (Q @ K^T) * (1 / sqrt(channels))
-  // Row-major S = Q @ K^T <=> Col-major S^T = K @ Q^T:
-  // A=K (col-major [channels, pixels], ld=ld_qkv), op=T -> [pixels, channels]
-  // B=Q (col-major [channels, pixels], ld=ld_qkv), op=N -> [channels, pixels]
   const float scale = 1.0F / std::sqrt(static_cast<float>(channels));
   const float beta = 0.0F;
   check_cublas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, pixels, pixels,
-                            channels, &scale, k, CUDA_R_16BF, ld_qkv, q,
-                            CUDA_R_16BF, ld_qkv, &beta, scores_bf16,
-                            CUDA_R_16BF, pixels, CUBLAS_COMPUTE_32F,
+                            channels, &scale, k, DT, ld_qkv, q, DT, ld_qkv,
+                            &beta, scores_buf, DT, pixels, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "VAE middle attention Q@K^T");
 
-  // 2. Softmax along each row of S[pixels, pixels].
-  row_softmax_bf16_inplace_kernel<<<pixels, THREADS, 0, stream>>>(
-      scores_bf16, pixels, pixels);
+  row_softmax_inplace_kernel<HalfT><<<pixels, THREADS, 0, stream>>>(
+      scores_buf, pixels, pixels);
   check_cuda(cudaPeekAtLastError(), "Launch VAE middle attention softmax");
 
-  // 3. O[pixels, channels] = S[pixels, pixels] @ V[pixels, channels]
-  // Row-major O = S @ V <=> Col-major O^T = V^T @ S^T:
-  // A=V (col-major [channels, pixels], ld=ld_qkv), op=N -> [channels, pixels]
-  // B=S (col-major [pixels, pixels], ld=pixels), op=N -> [pixels, pixels]
   const float alpha1 = 1.0F;
   check_cublas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, channels, pixels,
-                            pixels, &alpha1, v, CUDA_R_16BF, ld_qkv,
-                            scores_bf16, CUDA_R_16BF, pixels, &beta, out_bf16,
-                            CUDA_R_16BF, channels, CUBLAS_COMPUTE_32F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            pixels, &alpha1, v, DT, ld_qkv, scores_buf, DT,
+                            pixels, &beta, out_buf, DT, channels,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "VAE middle attention P@V");
 }
 
-void accumulate_rgb_tile_f32(cudaStream_t stream, const __nv_bfloat16 *tile_rgb,
+template <typename HalfT>
+void accumulate_rgb_tile_f32(cudaStream_t stream, const HalfT *tile_rgb,
                              float *rgb_accum, float *weight_accum, int full_h,
                              int full_w, int y0, int x0, int tile_h, int tile_w,
                              int feather_top, int feather_bottom,
                              int feather_left, int feather_right) {
   const int total = tile_h * tile_w;
   const int grid = (total + THREADS - 1) / THREADS;
-  accumulate_rgb_tile_f32_kernel<<<grid, THREADS, 0, stream>>>(
+  accumulate_rgb_tile_f32_kernel<HalfT><<<grid, THREADS, 0, stream>>>(
       tile_rgb, rgb_accum, weight_accum, full_h, full_w, y0, x0, tile_h, tile_w,
       feather_top, feather_bottom, feather_left, feather_right);
   check_cuda(cudaPeekAtLastError(), "Launch accumulate_rgb_tile_f32_kernel");
@@ -820,5 +863,35 @@ void finalize_rgb_f32_to_u8(cudaStream_t stream, const float *rgb_accum,
       rgb_accum, weight_accum, rgb_u8, pixels);
   check_cuda(cudaPeekAtLastError(), "Launch finalize_rgb_f32_to_u8_kernel");
 }
+
+#define MDIT_INSTANTIATE_VAE_OPS(T)                                            \
+  template void wan_unscale_nchw_to_nhwc<T>(cudaStream_t, const float *, T *,  \
+                                            int, int);                         \
+  template void flux2_bn_unpatchify_nchw_to_nhwc<T>(                           \
+      cudaStream_t, const float *, const float *, const float *, float, T *,   \
+      int, int);                                                               \
+  template void groupnorm32_nhwc<T>(cudaStream_t, const T *, const T *,        \
+                                    const T *, T *, float *, int, int, float,  \
+                                    bool);                                     \
+  template void wan_rmsnorm_nhwc<T>(cudaStream_t, const T *, const T *, T *,   \
+                                    int, int, bool);                           \
+  template void upsample2x_nearest_nhwc<T>(cudaStream_t, const T *, T *, int,  \
+                                           int, int);                          \
+  template void vae_linear_nhwc<T>(cublasHandle_t, cudaStream_t, const T *,    \
+                                   const T *, const T *, T *, int, int, int);  \
+  template void vae_residual_add<T>(cudaStream_t, T *, const T *,              \
+                                    std::size_t);                              \
+  template void conv2d_3x3_nhwc<T>(cudaStream_t, const T *, const T *,         \
+                                   const T *, const T *, T *, int, int, int,   \
+                                   int);                                       \
+  template void wan_mid_attention_nhwc<T>(cublasHandle_t, cudaStream_t,        \
+                                          const T *, T *, T *, int, int);      \
+  template void accumulate_rgb_tile_f32<T>(                                    \
+      cudaStream_t, const T *, float *, float *, int, int, int, int, int, int, \
+      int, int, int, int);
+
+MDIT_INSTANTIATE_VAE_OPS(__nv_bfloat16)
+MDIT_INSTANTIATE_VAE_OPS(__half)
+#undef MDIT_INSTANTIATE_VAE_OPS
 
 } // namespace mdit::gpu

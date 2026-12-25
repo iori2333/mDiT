@@ -180,42 +180,10 @@ void ensure_buf(gpu::DeviceBuffer<T> &buf, DeviceId dev, std::size_t count) {
   }
 }
 
-std::uint16_t float_to_bf16_bits(float v) {
-  std::uint32_t u = 0;
-  std::memcpy(&u, &v, sizeof(u));
-  const std::uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return static_cast<std::uint16_t>(u >> 16);
-}
-
-float f16_bits_to_float(std::uint16_t h) {
-  const std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000U)) << 16;
-  const std::uint32_t exp = (h >> 10) & 0x1FU;
-  const std::uint32_t mant = h & 0x03FFU;
-  std::uint32_t f = 0;
-  if (exp == 0) {
-    if (mant == 0) {
-      f = sign;
-    } else {
-      float v = std::ldexp(static_cast<float>(mant), -24);
-      return sign ? -v : v;
-    }
-  } else if (exp == 31) {
-    f = sign | 0x7F800000U | (mant << 13);
-  } else {
-    f = sign | ((exp + 112U) << 23) | (mant << 13);
-  }
-  float out = 0.0F;
-  std::memcpy(&out, &f, sizeof(out));
-  return out;
-}
-
-float bf16_bits_to_float(std::uint16_t b) {
-  const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
-  float out = 0.0F;
-  std::memcpy(&out, &u, sizeof(out));
-  return out;
-}
+using gpu::bf16_bits_to_float;
+using gpu::f16_bits_to_float;
+using gpu::float_to_bf16_bits;
+using gpu::float_to_f16_bits;
 
 bool ends_with(const std::string &s, const std::string &suffix) {
   return s.size() >= suffix.size() &&
@@ -736,6 +704,75 @@ load_bf16_tensor(DeviceId dev, cudaStream_t stream, const SafeTensorsFile &st,
                   "Upload converted BF16 tensor " + key);
   gpu::check_cuda(cudaStreamSynchronize(stream),
                   "Sync host temp BF16 upload " + key);
+  return out;
+}
+
+std::vector<std::uint16_t> read_tensor_as_half_u16(const SafeTensorsFile &st,
+                                                   const std::string &key,
+                                                   gpu::HalfDType dtype) {
+  const TensorMeta &tm = st.meta(key);
+  const auto bytes = st.data(key);
+  std::size_t elems = 1;
+  for (std::int64_t d : tm.shape) {
+    elems *= static_cast<std::size_t>(d);
+  }
+  std::vector<std::uint16_t> out(elems);
+  const bool want_fp16 = (dtype == gpu::HalfDType::FP16);
+  if ((!want_fp16 && tm.dtype == TensorDType::BF16) ||
+      (want_fp16 && tm.dtype == TensorDType::F16)) {
+    std::memcpy(out.data(), bytes.data(), elems * sizeof(std::uint16_t));
+    return out;
+  }
+  auto encode = [want_fp16](float v) noexcept -> std::uint16_t {
+    return want_fp16 ? float_to_f16_bits(v) : float_to_bf16_bits(v);
+  };
+  if (tm.dtype == TensorDType::F32) {
+    const auto *src = reinterpret_cast<const float *>(bytes.data());
+    for (std::size_t i = 0; i < elems; ++i) {
+      out[i] = encode(src[i]);
+    }
+  } else if (tm.dtype == TensorDType::BF16) {
+    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
+    for (std::size_t i = 0; i < elems; ++i) {
+      out[i] = encode(bf16_bits_to_float(src[i]));
+    }
+  } else if (tm.dtype == TensorDType::F16) {
+    const auto *src = reinterpret_cast<const std::uint16_t *>(bytes.data());
+    for (std::size_t i = 0; i < elems; ++i) {
+      out[i] = encode(f16_bits_to_float(src[i]));
+    }
+  } else {
+    throw std::runtime_error("Unsupported dtype for half load: " + key);
+  }
+  return out;
+}
+
+gpu::DeviceBuffer<std::uint16_t>
+load_half_tensor_u16(DeviceId dev, cudaStream_t stream,
+                     const SafeTensorsFile &st, const std::string &key,
+                     gpu::HalfDType dtype) {
+  const TensorMeta &tm = st.meta(key);
+  const auto bytes = st.data(key);
+  std::size_t elems = 1;
+  for (std::int64_t d : tm.shape) {
+    elems *= static_cast<std::size_t>(d);
+  }
+  gpu::DeviceBuffer<std::uint16_t> out(dev, elems);
+  const bool want_fp16 = (dtype == gpu::HalfDType::FP16);
+  if ((!want_fp16 && tm.dtype == TensorDType::BF16) ||
+      (want_fp16 && tm.dtype == TensorDType::F16)) {
+    gpu::check_cuda(cudaMemcpyAsync(out.data(), bytes.data(), bytes.size(),
+                                    cudaMemcpyHostToDevice, stream),
+                    "Upload half tensor " + key);
+    return out;
+  }
+  const auto host_half = read_tensor_as_half_u16(st, key, dtype);
+  gpu::check_cuda(cudaMemcpyAsync(out.data(), host_half.data(),
+                                  host_half.size() * sizeof(std::uint16_t),
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload converted half tensor " + key);
+  gpu::check_cuda(cudaStreamSynchronize(stream),
+                  "Sync host temp half upload " + key);
   return out;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda/half_traits.hpp"
 #include "cuda/nvfp4.hpp"
 #include "cuda/nvfp4_linear.hpp"
 #include "types.hpp"
@@ -126,6 +127,18 @@ struct WeightLoadScratch {
 gpu::DeviceBuffer<__nv_bfloat16>
 load_bf16_tensor(DeviceId dev, cudaStream_t stream, const SafeTensorsFile &st,
                  const std::string &key);
+
+// Read a BF16/F16/F32 tensor from SafeTensors into host uint16 storage encoded
+// as `dtype` (BF16 or FP16).
+std::vector<std::uint16_t> read_tensor_as_half_u16(const SafeTensorsFile &st,
+                                                   const std::string &key,
+                                                   gpu::HalfDType dtype);
+
+// Load a BF16/F16/F32 tensor from SafeTensors onto GPU as `dtype` (BF16/FP16).
+gpu::DeviceBuffer<std::uint16_t>
+load_half_tensor_u16(DeviceId dev, cudaStream_t stream,
+                     const SafeTensorsFile &st, const std::string &key,
+                     gpu::HalfDType dtype);
 
 // Load a 2D BF16 linear weight [out, in] and merge any matching LoRAs on GPU.
 gpu::DeviceBuffer<__nv_bfloat16>

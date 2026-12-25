@@ -1,16 +1,17 @@
 #pragma once
 
 #include "cuda/buffer.hpp"
+#include "cuda/half_traits.hpp"
 #include "models/weights_io.hpp"
 #include "types.hpp"
 
 #include <cublas_v2.h>
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,8 @@ namespace mdit::models {
 class Wan21VAE {
 public:
   Wan21VAE(DeviceId dev, cudaStream_t stream,
-           const std::string &safetensors_path);
+           const std::string &safetensors_path,
+           std::optional<gpu::HalfDType> dtype_override = std::nullopt);
   ~Wan21VAE() = default;
 
   Wan21VAE(const Wan21VAE &) = delete;
@@ -32,43 +34,51 @@ public:
       int lat_h, int lat_w, int tile_size = 64, int overlap = 8,
       const std::function<bool()> &is_cancelled = nullptr) const;
 
+  gpu::HalfDType dtype() const noexcept { return dtype_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 
 private:
   struct Conv2dWeights {
-    gpu::DeviceBuffer<__nv_bfloat16> w_ohwi; // [out_c, 9, in_c] or [out_c, in_c]
-    gpu::DeviceBuffer<__nv_bfloat16> bias;   // [out_c]
+    gpu::DeviceBuffer<std::uint16_t> w_ohwi; // [out_c, 9, in_c] or [out_c, in_c]
+    gpu::DeviceBuffer<std::uint16_t> bias;   // [out_c]
     int in_c = 0;
     int out_c = 0;
   };
 
   struct ResBlockWeights {
-    gpu::DeviceBuffer<__nv_bfloat16> gamma0;
+    gpu::DeviceBuffer<std::uint16_t> gamma0;
     Conv2dWeights conv0;
-    gpu::DeviceBuffer<__nv_bfloat16> gamma1;
+    gpu::DeviceBuffer<std::uint16_t> gamma1;
     Conv2dWeights conv1;
     bool has_shortcut = false;
     Conv2dWeights shortcut; // 1x1 conv
   };
 
   struct MidAttnWeights {
-    gpu::DeviceBuffer<__nv_bfloat16> gamma;
+    gpu::DeviceBuffer<std::uint16_t> gamma;
     Conv2dWeights to_qkv; // 1x1: 384 -> 1152
     Conv2dWeights proj;   // 1x1: 384 -> 384
   };
 
+  template <typename HalfT>
   void decode_tile(cublasHandle_t blas, cudaStream_t stream,
-                   const __nv_bfloat16 *tile_in_nhwc, int th, int tw,
-                   __nv_bfloat16 *buf_a, __nv_bfloat16 *buf_b,
-                   __nv_bfloat16 *buf_c, __nv_bfloat16 *attn_scores,
-                   __nv_bfloat16 *tile_rgb_out) const;
+                   const HalfT *tile_in_nhwc, int th, int tw, HalfT *buf_a,
+                   HalfT *buf_b, HalfT *buf_c, HalfT *attn_scores,
+                   HalfT *tile_rgb_out) const;
 
+  template <typename HalfT>
   void run_resblock(cublasHandle_t blas, cudaStream_t stream,
-                    const ResBlockWeights &rb, const __nv_bfloat16 *in,
-                    __nv_bfloat16 *out, __nv_bfloat16 *tmp0,
-                    __nv_bfloat16 *tmp1, int h, int w) const;
+                    const ResBlockWeights &rb, const HalfT *in, HalfT *out,
+                    HalfT *tmp0, HalfT *tmp1, int h, int w) const;
+
+  template <typename HalfT>
+  std::vector<std::uint8_t> decode_tiled_impl(
+      cublasHandle_t blas, cudaStream_t stream, const float *latent_nchw_f32,
+      int lat_h, int lat_w, int tile_size, int overlap,
+      const std::function<bool()> &is_cancelled) const;
 
   DeviceId dev_;
+  gpu::HalfDType dtype_ = gpu::HalfDType::BF16;
   Conv2dWeights conv2_;         // 1x1: 16 -> 16
   Conv2dWeights decoder_conv1_; // 3x3: 16 -> 384
   ResBlockWeights mid0_;        // 384 -> 384
@@ -83,7 +93,7 @@ private:
   std::array<ResBlockWeights, 12> up_res_;
   std::array<Conv2dWeights, 3> up_conv_;
 
-  gpu::DeviceBuffer<__nv_bfloat16> head_gamma_; // 96
+  gpu::DeviceBuffer<std::uint16_t> head_gamma_; // 96
   Conv2dWeights head_conv_;                     // 3x3: 96 -> 3
 
   std::size_t total_weight_bytes_ = 0;
