@@ -433,7 +433,7 @@ impl RegisteredRecipe for Krea2T2IRegistered {
             id: self.id(),
             family: "krea2",
             label: "Krea 2 · Text-to-Image",
-            description: "SM120 静态 CUDA Graph 文生图管线：Qwen3-VL-4B (W8A8 FP8) + Hybrid W4A4/W4A8 Krea 2 DiT + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
+            description: "静态 CUDA Graph 文生图管线：Qwen3-VL-4B (W8A8 FP8) + Krea 2 DiT (SM120 W4A4/W4A8 · SM89 W4A8) + K-loop 融合 LoRA + Wan2.1 Tiled VAE。",
             residency_options: vec!["dit_resident", "all_resident", "stage_partitioned"],
             model_schema: vec![
                 ModelFieldSpec {
@@ -540,8 +540,10 @@ impl RegisteredRecipe for Krea2T2IRegistered {
         )
         .map_err(|e| anyhow!("load krea2/t2i failed: {e}"))?;
 
+        let device_arch = crate::ffi::core::ffi::query_device_arch(device_id).unwrap_or(120);
         let startup_load_ms = handle.startup_load_ms();
         Ok(Box::new(Krea2T2ILoaded {
+            device_arch,
             residency: req.residency,
             startup_load_ms,
             models,
@@ -556,6 +558,7 @@ impl RegisteredRecipe for Krea2T2IRegistered {
 }
 
 struct Krea2T2ILoaded {
+    device_arch: i32,
     residency: String,
     startup_load_ms: f64,
     models: Krea2T2IModels,
@@ -665,10 +668,14 @@ impl LoadedRecipe for Krea2T2ILoaded {
                     "title": "Krea 2 DiT",
                     "subtitle": dit_name,
                     "kind": "diffusion",
-                    "precision": "W4A4 / W4A8 + CUDA Graph",
+                    "precision": if self.device_arch >= 120 { "W4A4 / W4A8 + CUDA Graph" } else { "W4A8 + CUDA Graph" },
                     "details": {
                         "Weights": dit_name,
-                        "Non-Sensitive": "SM120 NVFP4 W4A4 Tensor Core",
+                        "Non-Sensitive": if self.device_arch >= 120 {
+                            "SM120 NVFP4 W4A4 Tensor Core"
+                        } else {
+                            "SM89 NVFP4 W4A8 FP8 Tensor Core"
+                        },
                         "Sensitive Layers": "attn.gate / attn.wo / mlp.down (W4A8)",
                         "Execution": "Static CUDA Graph (per-step cancellable)",
                         "Residency": dit_res
