@@ -17,12 +17,12 @@ enum class GateMode : int {
   PER_ELEMENT = 2,
 };
 
-// Reusable workspace for SM120 FP8-TC FlashAttention-2 prequantized KV.
+// Reusable workspace for FP8-TC FlashAttention-2 prequantized KV (SM89/SM120).
 struct AttentionWorkspace {
   std::uint8_t *k_fp8 = nullptr;   // [batch * num_kv_heads * padded_kv * 128]
-  float *k_sc = nullptr;           // [batch * num_kv_heads * padded_kv]
+  float *k_sc = nullptr;           // [batch * num_kv_heads * num_kv_tiles]
   std::uint8_t *v_fp8_t = nullptr; // [batch * num_kv_heads * num_kv_tiles * 128 * 64]
-  float *v_sc = nullptr;           // [batch * num_kv_heads * num_kv_tiles * 128]
+  float *v_sc = nullptr;           // [batch * num_kv_heads * 128]
 
   static std::size_t k_fp8_bytes(int batch, int kv_tokens, int num_kv_heads) {
     const std::size_t padded_kv =
@@ -79,7 +79,7 @@ void flash_attention_d128_nvfp4(
     GateMode gate_mode, bool causal, bool prequantized_kv,
     cudaStream_t stream);
 
-// Arch-specific hooks (defined in arch/sm120/flash_attention.cu).
+// Arch-specific hooks (defined in arch/sm{89,120}/flash_attention.cu).
 template <GpuArch Arch>
 void prequant_kv_fp8_arch(const __nv_bfloat16 *k_bf16,
                           const __nv_bfloat16 *v_bf16,

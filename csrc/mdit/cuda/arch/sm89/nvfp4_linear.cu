@@ -22,18 +22,12 @@ __device__ __forceinline__ int swizzle_64b_chunk_sm89(int row, int chunk) {
   return chunk ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn>
-void ensure_sm89_max_smem_carveout(cudaStream_t stream) {
+template <auto KernelFn> void ensure_sm89_max_smem_carveout() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM89 SMEM");
   const int bit = 1 << device;
   if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0) {
-    return;
-  }
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-      cap_status != cudaStreamCaptureStatusNone) {
     return;
   }
   check_cuda(cudaFuncSetAttribute(
@@ -741,8 +735,7 @@ __global__ __launch_bounds__(W4A8_THREADS, 3) void nvfp4_w4a8_sm89_kernel(
 // Fast-path W4A8 kernel for full K%64==0, N%64==0, K<=16384 with per-row
 // activation scale (|x_fp8|<=16, |w_fp8|<=10.5): accumulates directly in FP16
 // `acc_h` throughout the K-loop and promotes to FP32 once in the epilogue.
-// EPILOGUE_MODE: 0 = BF16 output, 1 = BF16 accumulate, 2 = fused V FP8_T.
-template <bool HAS_BIAS, int EPILOGUE_MODE = 0>
+template <bool HAS_BIAS, bool ACCUMULATE = false>
 __global__
 __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
     const std::uint8_t *__restrict__ x_fp8,
@@ -750,7 +743,6 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
     const std::uint8_t *__restrict__ w_packed,
     const std::uint8_t *__restrict__ w_scales, float scale_2_x256,
     const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ y,
-    std::uint8_t *__restrict__ y_aux_u8, float *__restrict__ y_aux_f32,
     int rows, int in_features, int out_features) {
   constexpr int FP16_STAGES = 2;
   __shared__ alignas(16) uint4 s_a[FP16_STAGES][W4A8_BM][4];
@@ -970,157 +962,50 @@ __launch_bounds__(W4A8_THREADS, 4) void nvfp4_w4a8_fp16acc_sm89_kernel(
     row_scale1[mt] = (row1 < rows) ? (x_row_scales[row1] * scale_2_x256) : 0.0F;
   }
 
-  if constexpr (EPILOGUE_MODE == 2) {
-    constexpr float V_FP8_RANGE = 32.0F;
-    const int num_kv_tiles = (rows + 63) / 64;
-    auto *v_dst_u32 = reinterpret_cast<std::uint32_t *>(y_aux_u8);
-
 #pragma unroll
-    for (int nt = 0; nt < W4A8_WARP_N_TILES; ++nt) {
-      const int col0 = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
-      const int head = col0 >> 7;
-      const int d0 = col0 & 127;
-      const int d1 = d0 + 1;
-      float bias0 = 0.0F;
-      float bias1 = 0.0F;
-      if constexpr (HAS_BIAS) {
-        const __nv_bfloat162 b_vec =
-            *reinterpret_cast<const __nv_bfloat162 *>(bias + col0);
-        bias0 = __bfloat162float(__low2bfloat16(b_vec));
-        bias1 = __bfloat162float(__high2bfloat16(b_vec));
-      }
-
-#pragma unroll
-      for (int half_m = 0; half_m < 2; ++half_m) {
-        const int kv_tile = tile_m * 2 + half_m;
-        if (kv_tile >= num_kv_tiles) {
-          continue;
-        }
-        const int m_base = half_m * 4;
-        float v0_lo[4], v0_hi[4], v1_lo[4], v1_hi[4];
-        float vmax0 = 0.0F;
-        float vmax1 = 0.0F;
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const int mt = m_base + w;
-          const int row0 = block_m + mt * 16 + group_in_warp;
-          const int row1 = row0 + 8;
-          const float2 f0 = __half22float2(
-              *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][0]));
-          const float2 f1 = __half22float2(
-              *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][1]));
-          if (row0 < rows) {
-            const float rs0 = row_scale0[mt];
-            v0_lo[w] = HAS_BIAS ? __fmaf_rn(f0.x, rs0, bias0) : (f0.x * rs0);
-            v1_lo[w] = HAS_BIAS ? __fmaf_rn(f0.y, rs0, bias1) : (f0.y * rs0);
-          } else {
-            v0_lo[w] = 0.0F;
-            v1_lo[w] = 0.0F;
-          }
-          if (row1 < rows) {
-            const float rs1 = row_scale1[mt];
-            v0_hi[w] = HAS_BIAS ? __fmaf_rn(f1.x, rs1, bias0) : (f1.x * rs1);
-            v1_hi[w] = HAS_BIAS ? __fmaf_rn(f1.y, rs1, bias1) : (f1.y * rs1);
-          } else {
-            v0_hi[w] = 0.0F;
-            v1_hi[w] = 0.0F;
-          }
-          vmax0 = fmaxf(vmax0, fmaxf(fabsf(v0_lo[w]), fabsf(v0_hi[w])));
-          vmax1 = fmaxf(vmax1, fmaxf(fabsf(v1_lo[w]), fabsf(v1_hi[w])));
-        }
-
-        vmax0 = fmaxf(vmax0, __shfl_xor_sync(0xFFFFFFFFU, vmax0, 4));
-        vmax0 = fmaxf(vmax0, __shfl_xor_sync(0xFFFFFFFFU, vmax0, 8));
-        vmax0 = fmaxf(vmax0, __shfl_xor_sync(0xFFFFFFFFU, vmax0, 16));
-        vmax1 = fmaxf(vmax1, __shfl_xor_sync(0xFFFFFFFFU, vmax1, 4));
-        vmax1 = fmaxf(vmax1, __shfl_xor_sync(0xFFFFFFFFU, vmax1, 8));
-        vmax1 = fmaxf(vmax1, __shfl_xor_sync(0xFFFFFFFFU, vmax1, 16));
-
-        const float vsc0 = fmaxf(vmax0, 1.0e-8F) * (1.0F / V_FP8_RANGE);
-        const float vsc1 = fmaxf(vmax1, 1.0e-8F) * (1.0F / V_FP8_RANGE);
-        const float inv0 = 1.0F / vsc0;
-        const float inv1 = 1.0F / vsc1;
-
-        const std::size_t tile_idx =
-            static_cast<std::size_t>(head) *
-                static_cast<std::size_t>(num_kv_tiles) +
-            static_cast<std::size_t>(kv_tile);
-        if (group_in_warp == 0) {
-          y_aux_f32[tile_idx * 128U + d0] = vsc0;
-          y_aux_f32[tile_idx * 128U + d1] = vsc1;
-        }
-
-        const int word_idx = group_in_warp >> 1;
-        const bool is_even_g = (group_in_warp & 1) == 0;
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const unsigned p0_me = static_cast<unsigned>(__nv_cvt_float2_to_fp8x2(
-              make_float2(v0_lo[w] * inv0, v0_hi[w] * inv0), __NV_SATFINITE,
-              __NV_E4M3));
-          const unsigned p0_nb = __shfl_xor_sync(0xFFFFFFFFU, p0_me, 4);
-          const unsigned p1_me = static_cast<unsigned>(__nv_cvt_float2_to_fp8x2(
-              make_float2(v1_lo[w] * inv1, v1_hi[w] * inv1), __NV_SATFINITE,
-              __NV_E4M3));
-          const unsigned p1_nb = __shfl_xor_sync(0xFFFFFFFFU, p1_me, 4);
-          if (is_even_g) {
-            const std::uint32_t word0 =
-                (p0_me & 0xFFU) | ((p0_nb & 0xFFU) << 8) |
-                ((p0_me >> 8) << 16) | ((p0_nb >> 8) << 24);
-            const std::uint32_t word1 =
-                (p1_me & 0xFFU) | ((p1_nb & 0xFFU) << 8) |
-                ((p1_me >> 8) << 16) | ((p1_nb >> 8) << 24);
-            v_dst_u32[(tile_idx * 128U + d0) * 16U + w * 4 + word_idx] = word0;
-            v_dst_u32[(tile_idx * 128U + d1) * 16U + w * 4 + word_idx] = word1;
-          }
-        }
-      }
+  for (int nt = 0; nt < W4A8_WARP_N_TILES; ++nt) {
+    const int col = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
+    float bias0 = 0.0F;
+    float bias1 = 0.0F;
+    if constexpr (HAS_BIAS) {
+      const __nv_bfloat162 b_vec =
+          *reinterpret_cast<const __nv_bfloat162 *>(bias + col);
+      bias0 = __bfloat162float(__low2bfloat16(b_vec));
+      bias1 = __bfloat162float(__high2bfloat16(b_vec));
     }
-  } else {
 #pragma unroll
-    for (int nt = 0; nt < W4A8_WARP_N_TILES; ++nt) {
-      const int col = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
-      float bias0 = 0.0F;
-      float bias1 = 0.0F;
-      if constexpr (HAS_BIAS) {
-        const __nv_bfloat162 b_vec =
-            *reinterpret_cast<const __nv_bfloat162 *>(bias + col);
-        bias0 = __bfloat162float(__low2bfloat16(b_vec));
-        bias1 = __bfloat162float(__high2bfloat16(b_vec));
+    for (int mt = 0; mt < W4A8_WARP_M_TILES; ++mt) {
+      const int row0 = block_m + mt * 16 + group_in_warp;
+      const int row1 = row0 + 8;
+      const float2 f0 = __half22float2(
+          *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][0]));
+      const float2 f1 = __half22float2(
+          *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][1]));
+      if (row0 < rows) {
+        const float rs0 = row_scale0[mt];
+        float y0 = HAS_BIAS ? __fmaf_rn(f0.x, rs0, bias0) : (f0.x * rs0);
+        float y1 = HAS_BIAS ? __fmaf_rn(f0.y, rs0, bias1) : (f0.y * rs0);
+        auto *dst0 = reinterpret_cast<__nv_bfloat162 *>(
+            y + static_cast<std::size_t>(row0) * out_features + col);
+        if constexpr (ACCUMULATE) {
+          const float2 prev = __bfloat1622float2(*dst0);
+          y0 += prev.x;
+          y1 += prev.y;
+        }
+        *dst0 = __floats2bfloat162_rn(y0, y1);
       }
-#pragma unroll
-      for (int mt = 0; mt < W4A8_WARP_M_TILES; ++mt) {
-        const int row0 = block_m + mt * 16 + group_in_warp;
-        const int row1 = row0 + 8;
-        const float2 f0 = __half22float2(
-            *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][0]));
-        const float2 f1 = __half22float2(
-            *reinterpret_cast<const __half2 *>(&acc_h[mt][nt][1]));
-        if (row0 < rows) {
-          const float rs0 = row_scale0[mt];
-          float y0 = HAS_BIAS ? __fmaf_rn(f0.x, rs0, bias0) : (f0.x * rs0);
-          float y1 = HAS_BIAS ? __fmaf_rn(f0.y, rs0, bias1) : (f0.y * rs0);
-          auto *dst0 = reinterpret_cast<__nv_bfloat162 *>(
-              y + static_cast<std::size_t>(row0) * out_features + col);
-          if constexpr (EPILOGUE_MODE == 1) {
-            const float2 prev = __bfloat1622float2(*dst0);
-            y0 += prev.x;
-            y1 += prev.y;
-          }
-          *dst0 = __floats2bfloat162_rn(y0, y1);
+      if (row1 < rows) {
+        const float rs1 = row_scale1[mt];
+        float y2 = HAS_BIAS ? __fmaf_rn(f1.x, rs1, bias0) : (f1.x * rs1);
+        float y3 = HAS_BIAS ? __fmaf_rn(f1.y, rs1, bias1) : (f1.y * rs1);
+        auto *dst1 = reinterpret_cast<__nv_bfloat162 *>(
+            y + static_cast<std::size_t>(row1) * out_features + col);
+        if constexpr (ACCUMULATE) {
+          const float2 prev = __bfloat1622float2(*dst1);
+          y2 += prev.x;
+          y3 += prev.y;
         }
-        if (row1 < rows) {
-          const float rs1 = row_scale1[mt];
-          float y2 = HAS_BIAS ? __fmaf_rn(f1.x, rs1, bias0) : (f1.x * rs1);
-          float y3 = HAS_BIAS ? __fmaf_rn(f1.y, rs1, bias1) : (f1.y * rs1);
-          auto *dst1 = reinterpret_cast<__nv_bfloat162 *>(
-              y + static_cast<std::size_t>(row1) * out_features + col);
-          if constexpr (EPILOGUE_MODE == 1) {
-            const float2 prev = __bfloat1622float2(*dst1);
-            y2 += prev.x;
-            y3 += prev.y;
-          }
-          *dst1 = __floats2bfloat162_rn(y2, y3);
-        }
+        *dst1 = __floats2bfloat162_rn(y2, y3);
       }
     }
   }
@@ -1706,36 +1591,33 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized(
                             ((out_features % W4A8_BN) == 0);
 
   if (has_bias && full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<true, 0>>(
-        stream);
-    nvfp4_w4a8_fp16acc_sm89_kernel<true, 0><<<grid, block, 0, stream>>>(
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<true, false>>();
+    nvfp4_w4a8_fp16acc_sm89_kernel<true, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
-        scale_2_x256, bias, output, nullptr, nullptr, rows, in_features,
-        out_features);
+        scale_2_x256, bias, output, rows, in_features, out_features);
   } else if (!has_bias && full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<false, 0>>(
-        stream);
-    nvfp4_w4a8_fp16acc_sm89_kernel<false, 0><<<grid, block, 0, stream>>>(
+    ensure_sm89_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_sm89_kernel<false, false>>();
+    nvfp4_w4a8_fp16acc_sm89_kernel<false, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
-        scale_2_x256, nullptr, output, nullptr, nullptr, rows, in_features,
-        out_features);
+        scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (has_bias && full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, true>>(stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, true>>();
     nvfp4_w4a8_sm89_kernel<true, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, bias, output, rows, in_features, out_features);
   } else if (!has_bias && full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true>>(stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true>>();
     nvfp4_w4a8_sm89_kernel<false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (has_bias) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, false>>(stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<true, false>>();
     nvfp4_w4a8_sm89_kernel<true, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, bias, output, rows, in_features, out_features);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false>>(stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false>>();
     nvfp4_w4a8_sm89_kernel<false, false><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
@@ -1760,21 +1642,18 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_add(
                             ((out_features % W4A8_BN) == 0);
 
   if (full_k64_n64 && in_features <= 16384) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<false, 1>>(
-        stream);
-    nvfp4_w4a8_fp16acc_sm89_kernel<false, 1><<<grid, block, 0, stream>>>(
+    ensure_sm89_max_smem_carveout<
+        nvfp4_w4a8_fp16acc_sm89_kernel<false, true>>();
+    nvfp4_w4a8_fp16acc_sm89_kernel<false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
-        scale_2_x256, nullptr, output, nullptr, nullptr, rows, in_features,
-        out_features);
+        scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else if (full_k64_n64) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true, true>>(
-        stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, true, true>>();
     nvfp4_w4a8_sm89_kernel<false, true, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
   } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false, true>>(
-        stream);
+    ensure_sm89_max_smem_carveout<nvfp4_w4a8_sm89_kernel<false, false, true>>();
     nvfp4_w4a8_sm89_kernel<false, false, true><<<grid, block, 0, stream>>>(
         x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
         scale_2_x256, nullptr, output, rows, in_features, out_features);
@@ -1805,7 +1684,7 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_with_lora(
   const int tiles_n = out_features / W4A8_BN;
   const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
   const dim3 block(W4A8_THREADS);
-  ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_sm89_kernel>(stream);
+  ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_lora_sm89_kernel>();
   nvfp4_w4a8_fp16acc_lora_sm89_kernel<<<grid, block, 0, stream>>>(
       static_cast<const std::uint8_t *>(x_act.data), x_act.row_scales,
       w.packed.data(), w.scales_e4m3.data(), w.scale_2 * 256.0F,
@@ -1849,52 +1728,6 @@ void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_gelu_quant(
     int /*out_features*/) {
   throw std::invalid_argument(
       "SM 89 does not support fused FFN GELU+NVFP4 epilogue.");
-}
-
-template <>
-bool Nvfp4ArchOps<GpuArch::SM89>::supports_fused_v_fp8(
-    Nvfp4ActMode mode) noexcept {
-  return mode == Nvfp4ActMode::W4A8;
-}
-
-template <>
-void Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_v_fp8_t(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
-    const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
-    std::uint8_t *v_fp8_t, float *v_sc, int rows, int in_features,
-    int out_features) {
-  if (mode != Nvfp4ActMode::W4A8 || (in_features % W4A8_BK) != 0 ||
-      (out_features % 128) != 0) {
-    throw std::invalid_argument(
-        "SM 89 fused V FP8_T requires W4A8 with K % 64 == 0, N % 128 == 0.");
-  }
-  const auto &w = *static_cast<const Sm89Nvfp4Weight *>(weights.payload());
-  if (!w.tiled_w4a8) {
-    throw std::logic_error("SM 89 fused V FP8_T requires tiled W4A8 weights.");
-  }
-  const auto *x_fp8 = static_cast<const std::uint8_t *>(x_act.data);
-  const int tiles_m = (rows + W4A8_BM - 1) / W4A8_BM;
-  const int tiles_n = out_features / W4A8_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(W4A8_THREADS);
-  const float scale_2_x256 = w.scale_2 * 256.0F;
-  if (bias != nullptr) {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<true, 2>>(
-        stream);
-    nvfp4_w4a8_fp16acc_sm89_kernel<true, 2><<<grid, block, 0, stream>>>(
-        x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
-        scale_2_x256, bias, nullptr, v_fp8_t, v_sc, rows, in_features,
-        out_features);
-  } else {
-    ensure_sm89_max_smem_carveout<nvfp4_w4a8_fp16acc_sm89_kernel<false, 2>>(
-        stream);
-    nvfp4_w4a8_fp16acc_sm89_kernel<false, 2><<<grid, block, 0, stream>>>(
-        x_fp8, x_act.row_scales, w.packed.data(), w.scales_e4m3.data(),
-        scale_2_x256, nullptr, nullptr, v_fp8_t, v_sc, rows, in_features,
-        out_features);
-  }
-  check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a8_sm89_kernel (fused V FP8_T)");
 }
 
 } // namespace mdit::gpu

@@ -96,8 +96,8 @@ private:
 };
 
 // Compile-time architecture-specialized NVFP4 Tensor Core GEMM & weight-prep
-// interface (`arch/smXX/`). Activation quantizers and fused Norm/GELU bridges
-// live in `ltx_ops.{hpp,cu}` parameterized by `ActFormat`.
+// interface (`arch/smXX/`). Activation quantizers and fused Norm/Act bridges
+// live in `dit_ops.{hpp,cu}` parameterized by `ActFormat`.
 template <GpuArch ARCH> struct Nvfp4ArchOps {
   // Validates `mode` on `ARCH` and returns the required `ActFormat`.
   static ActFormat act_format(Nvfp4ActMode mode);
@@ -158,16 +158,6 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
       cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
       const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
       QuantizedActView y_act, int rows, int in_features, int out_features);
-
-  // Whether `ARCH` supports fusing self-attention V transpose + per-channel
-  // FP8 quantization (`V_fp8_t` + `V_sc`) directly into the `to_v` GEMM.
-  static bool supports_fused_v_fp8(Nvfp4ActMode mode) noexcept;
-
-  static void linear_prequantized_v_fp8_t(
-      cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
-      const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
-      std::uint8_t *v_fp8_t, float *v_sc, int rows, int in_features,
-      int out_features);
 };
 
 // Runtime-dispatched wrappers (used outside hot block loops).

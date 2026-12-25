@@ -41,18 +41,12 @@ __device__ __forceinline__ int swiz64_sm89(int row, int chunk16) {
   return chunk16 ^ ((row >> 1) & 3);
 }
 
-template <auto KernelFn>
-void ensure_max_shared_carveout_sm89(cudaStream_t stream) {
+template <auto KernelFn> void ensure_max_shared_carveout_sm89() {
   static std::atomic<int> configured_mask{0};
   int device = 0;
   check_cuda(cudaGetDevice(&device), "Query CUDA device for SM89 FA2 SMEM");
   const int bit = 1 << device;
   if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0) {
-    return;
-  }
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-      cap_status != cudaStreamCaptureStatusNone) {
     return;
   }
   check_cuda(cudaFuncSetAttribute(
@@ -748,8 +742,8 @@ void launch_fa2_sm89(const __nv_bfloat16 *q_bf16,
       flash_attention_fp8_d128_sm89_kernel<GATE, CAUSAL, true>;
   constexpr auto fn_unaligned =
       flash_attention_fp8_d128_sm89_kernel<GATE, CAUSAL, false>;
-  ensure_max_shared_carveout_sm89<fn_aligned>(stream);
-  ensure_max_shared_carveout_sm89<fn_unaligned>(stream);
+  ensure_max_shared_carveout_sm89<fn_aligned>();
+  ensure_max_shared_carveout_sm89<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
     fn_aligned<<<grid, 256, 0, stream>>>(
         q_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, gate_logits, out_bf16,
@@ -759,7 +753,7 @@ void launch_fa2_sm89(const __nv_bfloat16 *q_bf16,
         q_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, gate_logits, out_bf16,
         q_tokens, kv_tokens, num_heads, num_kv_heads, gqa_ratio);
   }
-  check_cuda(cudaGetLastError(), "Launch SM89 FP8 FlashAttention-2");
+  check_cuda(cudaPeekAtLastError(), "Launch SM89 FP8 FlashAttention-2");
 }
 
 void compute_v_head_scales_sm89(const __nv_bfloat16 *v_bf16, float *v_sc,
@@ -775,7 +769,7 @@ void compute_v_head_scales_sm89(const __nv_bfloat16 *v_bf16, float *v_sc,
                   static_cast<unsigned>(batch));
   reduce_v_head_scale_sm89_kernel<<<grid, 128, 0, stream>>>(
       v_bf16, v_sc, kv_tokens, num_kv_heads);
-  check_cuda(cudaGetLastError(), "Launch reduce_v_head_scale_sm89_kernel");
+  check_cuda(cudaPeekAtLastError(), "Launch reduce_v_head_scale_sm89_kernel");
 }
 
 } // namespace
@@ -794,7 +788,7 @@ void prequant_kv_fp8_arch<GpuArch::SM89>(
   prequant_kv_fp8_sm89_kernel<true><<<grid, 128, 0, stream>>>(
       k_bf16, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
-  check_cuda(cudaGetLastError(), "Launch SM89 prequant_kv_fp8");
+  check_cuda(cudaPeekAtLastError(), "Launch SM89 prequant_kv_fp8");
 }
 
 template <>
@@ -811,7 +805,7 @@ void prequant_v_fp8_arch<GpuArch::SM89>(const __nv_bfloat16 *v_bf16,
   prequant_kv_fp8_sm89_kernel<false><<<grid, 128, 0, stream>>>(
       nullptr, v_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, kv_tokens,
       num_kv_heads);
-  check_cuda(cudaGetLastError(), "Launch SM89 prequant_v_fp8");
+  check_cuda(cudaPeekAtLastError(), "Launch SM89 prequant_v_fp8");
 }
 
 template <>
@@ -825,6 +819,10 @@ void flash_attention_d128_arch<GpuArch::SM89>(
   if (fused_nvfp4_out) {
     throw std::invalid_argument(
         "SM 89 does not support fused NVFP4 FlashAttention-2 output.");
+  }
+  if (causal && gate_mode != GateMode::NONE) {
+    throw std::invalid_argument(
+        "SM 89 FlashAttention-2 does not support causal + gated attention.");
   }
   if (causal) {
     launch_fa2_sm89<GateMode::NONE, true>(
