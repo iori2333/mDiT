@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gpu_arch: [sm120]
+        gpu_arch: [sm89, sm120]
         target:
           - platform: windows-amd64
             os: windows-2022
