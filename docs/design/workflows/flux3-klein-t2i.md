@@ -51,25 +51,41 @@ flowchart LR
 
 ### 最终决策
 - **SM120 默认**：与 `Krea2DiT` 保持完全一致的 **Hybrid W4A4/W4A8**（`q/k/v/mlp_in` 走 W4A4，`attn_out`/`mlp_out` 走 8-bit 激活 W4A8）+ **严格保持官方 5 个关键 BF16 块为原生 BF16**（cuBLASLt Tensor Core，零量化误差）。
-- **SM89 自动降级**：28 个 NVFP4 块走全 **W4A8** + 官方 BF16 块保持原生 BF16。
-- 所有未通过 `>30 dB` 精度门槛的实验性纯 W4A4 / FP8-on-BF16 路径均已彻底移除，不保留冗余开关。
+- **SM89 自动降级**：28 个 NVFP4 块走全 **`W4A8-FP8`** + 官方 10 个 BF16 块保持原生 BF16。
+- **SM86 自动降级**：28 个 NVFP4 块走全 **`W4A8-INT8`** + 官方 10 个 BF16 块保持原生 BF16；`Qwen3-VL` FP8 权重走 bit-exact **`W8A16`**（BF16 TC）；DiT 注意力走 Full-INT8 SageAttention（`kv≥256`），短文本编码自动走精确 BF16→FP32 FA2（`kv<256`）。
+- 所有未通过精度门槛的实验性纯 W4A4 / FP8-on-BF16 路径均已彻底移除，不保留冗余开关。
 
 ---
 
 ## 3. 静态参数化 CUDA Graph 与内存复用
 
 - **单图复用全 16 步**：相比按每步捕获一张图，`Flux3DiT::forward_step_ptr` 与 `flow_euler_step_ptr_f32` 直接从设备数组 `d_step_params[4] = {sigma*1000, target*1000, 0.0, target-sigma}` 读取步参，**整个 16 步去噪仅需捕获 1 份 `cudaGraphExec_t`**（捕获耗时仅 `2–6 ms`），每步开始前仅异步 H2D 拷贝 16 字节标量并 `cudaGraphLaunch`。
-- **Windows WDDM TDR 保护**：当 `img_tokens > 12288`（超过 ~2K 分辨率，单次 graph replay 接近 WDDM 2s TDR 超时阈值）时自动平滑回退至非图异步流发射，保证 4K 推理不触发驱动重置。
+- **Windows WDDM TDR 保护**：仅在 Windows 平台（`#ifdef _WIN32`）对超高分辨率（SM89/SM120 `img_tokens > 12288`，SM86 `img_tokens > 6144`）自动平滑回退至非图异步流发射，避免单次 graph replay 触发 WDDM 2s TDR 超时；Linux 无 TDR 限制，全分辨率启用静态图。
 - **跨块残差融合与 Scratch 复用**：`layernorm_adaln_spans_bf16` / `fused_layernorm_adaln_quant_spans` 将上一块门控残差加融合进下一块归一化；Attention 临时区（`Q/K/V/FP8 KV`）与 MLP 临时区（`mlp_in_bf16 / mlp_act_bf16`）共享 `shared_scratch`。
 
 ---
 
-## 4. 实测性能（RTX 5060 Ti 16 GB, SM120）
+## 4. 实测性能
 
-测试环境：默认精度（Hybrid W4A4/W4A8 + 原生 BF16），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
+### 4.1 RTX 5060 Ti 16 GB (SM120)
+
+测试环境：默认精度（Hybrid W4A4/W4A8-FP8 + 原生 BF16），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
 
 | 场景 | 分辨率 | 驻留模式 | Text Encode | Cond + Graph | DiT 16 步去噪 | VAE Decode | 常驻计算合计 | 含冷加载总计 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 书店密集文字压测 | `1024×1024` | `all_resident` | `30.1 ms` | `94.4 + 6.3 ms` | **`5.48 s`** (`0.34 s/it`) | **`0.38 s`** | **`5.99 s`** | `5.99 s` |
 | 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` | `29.1 ms` | `93.6 + 2.1 ms` | **`5.32 s`** (`0.33 s/it`) | **`0.38 s`** | **`~5.83 s`** | `9.51 s` |
 | 二次元车站 2K 宽屏 | `2048×1152` | `stage_partitioned` | `38.2 ms` | `99.6 + 5.8 ms` | **`14.06 s`** (`0.88 s/it`) | **`2.02 s`** | **`~16.22 s`** | `19.88 s` |
+
+### 4.2 RTX 3080 20 GB (SM86)
+
+测试环境：SM86 默认精度（`W4A8-INT8` + 原生 BF16 + Full-INT8 SageAttention + Qwen3-VL `W8A16`），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
+
+| 场景 | 分辨率 | 驻留模式 / TE | Text Encode | Cond + Graph | DiT 16 步去噪 | VAE Decode | 引擎总计 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 官方示例（人像+足球） | `1024×1024` | `dit_resident` / FP8 (`W8A16`) | `23.3 ms` | `76.9 + 6.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.22 s`** | **`5.92 s`** |
+| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` / FP8 (`W8A16`) | `26.1 ms` | `79.7 + 6.1 ms` | **`5.04 s`** (`0.315 s/it`) | **`0.21 s`** | **`6.72 s`** |
+| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` / NVFP4 (`W4A8-INT8`) | `17.4 ms` | `78.6 + 5.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.61 s`** |
+| 密集霓虹文字咖啡馆压测 | `1024×1024` | `stage_partitioned` / FP8 (`W8A16`) | `30.8 ms` | `77.0 + 5.7 ms` | **`5.17 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.85 s`** |
+
+> 对照精确 BF16-FA2 参考图（`5.93 s` 去噪）：`BK=128` W4A8-INT8 GEMM + `BR=128` 直累 INT32 SageAttention 合计带来 **+17.7%** 去噪提速（相对首版 SM86 基线 `5.43–5.50 s` 提速 **+7.7%–8.9%**，`dit_resident` 总计 **`5.92 s`**），端到端 PSNR **`28.16 dB`**（MAE `4.58/255`），霓虹招牌与黑板菜单文字 100% 拼写准确且视觉无损。`nsys` 剖析显示去噪热路径 96%+ 集中在 Tensor Core GEMM 与 SageAttention。
