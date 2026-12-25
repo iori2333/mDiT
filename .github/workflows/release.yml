@@ -48,7 +48,7 @@ jobs:
           retention-days: 1
 
   build:
-    name: Build ${{ matrix.target.platform }} (${{ env.CUDA_TAG }})
+    name: Build ${{ matrix.target.platform }} (cu130)
     needs: build-web
     runs-on: ${{ matrix.target.os }}
     strategy:
