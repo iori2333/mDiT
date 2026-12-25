@@ -4,7 +4,6 @@ mod image_meta;
 mod recipes;
 mod request;
 mod server;
-#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 mod tokenizer;
 
 use anyhow::{bail, Result};

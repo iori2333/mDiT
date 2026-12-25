@@ -4,18 +4,18 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 
 ## Highlights
 
-- **Single Executable**: Compiles into a standalone `mdit` binary bundling static C++/CUDA kernels, selected recipes, the Axum HTTP/SSE server, the embedded Web UI, and gzip-compressed Qwen tokenizer assets.
+- **Single Executable**: Compiles into a standalone `mdit` binary bundling static C++/CUDA kernels, all built-in recipes, the Axum HTTP/SSE server, the embedded Web UI, and gzip-compressed Qwen tokenizer assets.
 - **Multi-Arch CUDA Backend**: Custom SM120 Blackwell (`W4A4` / `W4A8` hybrid NVFP4 GEMM) and SM89 Ada Lovelace (`W4A8` NVFP4 GEMM) Tensor Core kernels, `W8A8` FP8 GEMM, FP8→FP16 native GQA Gated FlashAttention-2, K-loop fused multi-LoRA execution, static CUDA Graphs, and 2D NHWC Implicit-GEMM tiled VAE decoders (`Wan2.1 VAE` and `FLUX.2 Full VAE`).
-- **Compile-Time Recipe & Arch Selection**: Cargo features gate which GPU architectures (`sm86`, `sm89`, `sm120`) and static recipes (`recipe-krea2-t2i`, `recipe-flux3-klein-t2i`) are compiled and linked via `cxx` (zero hand-written C ABI).
+- **Compile-Time GPU Arch Selection**: Default builds bundle all supported GPU architectures (`sm89` + `sm120`) and all static recipes into one multi-arch binary via `cxx` (zero hand-written C ABI); single-arch builds remain selectable via Cargo features (`sm89`, `sm120`).
 - **Dynamic Recipe Registry & Schema-Driven UI**: `mdit serve` starts immediately without preloading weights; each recipe declares its own `model_schema`, `request_schema`, and `pipeline_spec`, and the Web UI renders controls dynamically, scans local `models/`, embeds PNG/JPEG metadata, and validates drag-and-drop Request JSON files.
 - **Cooperative GPU Cancellation**: Cancelling an active request, disconnecting SSE, switching/unloading a recipe, or sending `SIGINT` (`Ctrl+C`) cleanly interrupts running CUDA loops at the next step/tile boundary and releases VRAM.
 
 ## Supported Recipes
 
-| Recipe ID | Cargo Feature | Pipeline & Precision | Default | Example Request |
-| --- | --- | --- | --- | --- |
-| **`krea2/t2i`** | `recipe-krea2-t2i` | Qwen3-VL-4B (12-tap, W8A8 FP8) + Krea 2 DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8 + K-loop multi-LoRA) + Wan2.1 2D VAE | `3840×2160`, 8 steps | [krea2_request.example.json](examples/krea2_request.example.json) |
-| **`flux3_klein/t2i`** | `recipe-flux3-klein-t2i` | Qwen3-VL-4B (8-tap right-pad, W8A8 FP8) + FLUX.3 Klein Flow-Map DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8 + official BF16 blocks) + FLUX.2 512ch VAE | `1024×1024`, 16 steps (no CFG) | [flux3_klein_request.example.json](examples/flux3_klein_request.example.json) |
+| Recipe ID | Pipeline & Precision | Default | Example Request |
+| --- | --- | --- | --- |
+| **`krea2/t2i`** | Qwen3-VL-4B (12-tap, W8A8 FP8) + Krea 2 DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8 + K-loop multi-LoRA) + Wan2.1 2D VAE | `3840×2160`, 8 steps | [krea2_request.example.json](examples/krea2_request.example.json) |
+| **`flux3_klein/t2i`** | Qwen3-VL-4B (8-tap right-pad, W8A8 FP8) + FLUX.3 Klein Flow-Map DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8 + official BF16 blocks) + FLUX.2 512ch VAE | `1024×1024`, 16 steps (no CFG) | [flux3_klein_request.example.json](examples/flux3_klein_request.example.json) |
 
 ## Prerequisites
 
@@ -26,13 +26,12 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 ## Build
 
 ```bash
-# Default build (all recipes + SM120, auto-fetches tokenizer into target/hf_cache)
+# Default multi-arch build (all recipes + SM89 Ada + SM120 Blackwell)
 cargo build --release
 
-# Custom GPU arch / recipe selection (SM89 Ada, SM120 Blackwell, or fat multi-arch binary)
-cargo build --release --no-default-features --features all-recipes,sm89
-cargo build --release --no-default-features --features all-recipes,sm89,sm120
-cargo build --release --no-default-features --features recipe-flux3-klein-t2i,sm120
+# Optional single-arch builds for faster local compilation
+cargo build --release --no-default-features --features sm120
+cargo build --release --no-default-features --features sm89
 ```
 
 Optional build-time environment variables:

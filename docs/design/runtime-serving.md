@@ -12,8 +12,8 @@
   - `query_device_arch(device_id)`：返回 GPU Compute Capability（如 `120`、`89`），用于自动选择 GEMM benchmark 模式与管线精度标签。
   - `quantize_bf16_to_nvfp4(...)`：供 `mdit export` 调用的 GPU 量化原语。
   - `bench_nvfp4_gemm(...)`：供 `mdit bench-gemm` 使用。
-- **`src/ffi/krea2_t2i.rs` ↔ `csrc/mdit-recipes/krea2/t2i_bridge.{hpp,cpp}`**（受 `recipe-krea2-t2i` feature 门控）。
-- **`src/ffi/flux3_klein_t2i.rs` ↔ `csrc/mdit-recipes/flux3_klein/t2i_bridge.{hpp,cpp}`**（受 `recipe-flux3-klein-t2i` feature 门控）。
+- **`src/ffi/krea2_t2i.rs` ↔ `csrc/mdit-recipes/krea2/t2i_bridge.{hpp,cpp}`**。
+- **`src/ffi/flux3_klein_t2i.rs` ↔ `csrc/mdit-recipes/flux3_klein/t2i_bridge.{hpp,cpp}`**。
 
 C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步流并立即释放 GPU 显存），通过 `ProgressSink` / `CancelFlag` 回调与 Rust 异步运行时通信。
 
@@ -23,7 +23,7 @@ C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步�
 
 `src/recipes/mod.rs` 定义统一抽象 `RegisteredRecipe` 与 `LoadedRecipe`，将服务端调度与具体模型家族彻底解耦：
 
-- **编译期注册**：`RecipeRegistry::builtin()` 根据 Cargo features 注册所有编入二进制的 Recipe（当前为 `krea2/t2i` 与 `flux3_klein/t2i`）。
+- **内置注册**：`RecipeRegistry::builtin()` 静态注册全部内置 Recipe（当前为 `krea2/t2i` 与 `flux3_klein/t2i`）。
 - **声明式 Schema**：每个 Recipe 自声明：
   - `model_schema`：所需模型槽位及扫描目录分类（`text_encoders` / `diffusion_models` / `vae` / 可选 `loras`）。
   - `request_schema`：按 `primary` / `sampling` / `advanced` 分组的 UI 控件定义（`textarea`、`resolution` + 预设、`integer`、`number`、`seed`、`select`、`boolean`）、默认值与范围约束。

@@ -48,13 +48,12 @@ jobs:
           retention-days: 1
 
   build:
-    name: Build ${{ matrix.target.platform }} (cu130-${{ matrix.gpu_arch }})
+    name: Build ${{ matrix.target.platform }} (${{ env.CUDA_TAG }})
     needs: build-web
     runs-on: ${{ matrix.target.os }}
     strategy:
       fail-fast: false
       matrix:
-        gpu_arch: [sm89, sm120]
         target:
           - platform: windows-amd64
             os: windows-2022
@@ -143,33 +142,33 @@ jobs:
           echo "CUDA_PATH=${CUDA_DIR}" >> "$GITHUB_ENV"
           echo "${CUDA_DIR}/bin" >> "$GITHUB_PATH"
 
-      - name: Build release binary (all recipes, ${{ matrix.gpu_arch }})
-        run: cargo build --release --no-default-features --features "all-recipes,${{ matrix.gpu_arch }}"
+      - name: Build release binary (all recipes, all supported GPU archs)
+        run: cargo build --release
 
       - name: Run Rust unit tests (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           export LD_LIBRARY_PATH="${CUDA_PATH}/lib64:${CUDA_PATH}/lib64/stubs:${LD_LIBRARY_PATH:-}"
-          cargo test --release --no-default-features --features "all-recipes,${{ matrix.gpu_arch }}"
+          cargo test --release
 
       - name: Run Rust unit tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
-          cargo test --release --no-default-features --features "all-recipes,${{ matrix.gpu_arch }}"
+          cargo test --release
 
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $pkg = "mdit-${{ steps.ver.outputs.tag }}-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}-${{ matrix.gpu_arch }}"
+          $pkg = "mdit-${{ steps.ver.outputs.tag }}-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}"
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "examples") | Out-Null
           Copy-Item "target\release\${{ matrix.target.bin_name }}" $stage
           Copy-Item "README.md", "LICENSE" $stage
-          Copy-Item "examples\krea2_request.example.json" (Join-Path $stage "examples")
+          Copy-Item "examples\*.example.json" (Join-Path $stage "examples")
           Compress-Archive -Path $stage -DestinationPath "dist\$pkg.zip" -Force
 
       - name: Package release archive (Linux)
@@ -177,19 +176,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PKG="mdit-${{ steps.ver.outputs.tag }}-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}-${{ matrix.gpu_arch }}"
+          PKG="mdit-${{ steps.ver.outputs.tag }}-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/examples"
           cp "target/release/${{ matrix.target.bin_name }}" "${STAGE}/"
           chmod +x "${STAGE}/${{ matrix.target.bin_name }}"
           cp README.md LICENSE "${STAGE}/"
-          cp examples/krea2_request.example.json "${STAGE}/examples/"
+          cp examples/*.example.json "${STAGE}/examples/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}-${{ matrix.gpu_arch }}
+          name: release-${{ matrix.target.platform }}-${{ env.CUDA_TAG }}
           path: dist/mdit-*.${{ matrix.target.archive_ext }}
           retention-days: 7
 

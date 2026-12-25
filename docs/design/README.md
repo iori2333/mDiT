@@ -66,7 +66,7 @@ flowchart TD
 
 ```text
 mdit/
-├── Cargo.toml / build.rs              # Cargo feature 门控、CMake+Ninja 静态编译、cxx 桥接、前端与 Tokenizer 内嵌
+├── Cargo.toml / build.rs              # 按 GPU 架构门控、CMake+Ninja 静态编译、cxx 桥接、前端与 Tokenizer 内嵌
 ├── README.md                          # 用户快速上手与构建指南
 ├── AGENTS.md                          # 工程规范与剖析验证准则
 ├── docs/design/                       # 模块化设计文档（本目录）
@@ -74,7 +74,7 @@ mdit/
 │   ├── krea2_request.example.json     # krea2/t2i 请求示例
 │   └── flux3_klein_request.example.json # flux3_klein/t2i 请求示例
 ├── csrc/
-│   ├── CMakeLists.txt                 # 静态库 mdit_core 与按 feature 门控的 mdit_recipe_*
+│   ├── CMakeLists.txt                 # 静态库 mdit_core 与全部 mdit_recipe_*（按架构门控 CUDA 内核）
 │   ├── mdit/
 │   │   ├── types.hpp                  # DeviceId / WeightDType / CancelledError 等基础类型
 │   │   ├── bridge_core.hpp / .cpp     # cxx 公共桥接（GPU 架构查询、NVFP4 量化导出、GEMM benchmark）
@@ -118,10 +118,9 @@ mdit/
 
 `build.rs` 在 `cargo build --release` 期间串联完整构建流程，最终产出单一可执行文件（无外部 Python / 共享库依赖，仅动态链接系统 `cublas` / CUDA 驱动）：
 
-1. **Cargo Features 门控**：
-   - **GPU 架构**：`sm120`（默认）、`sm89`、`sm86`；支持单架构裁剪或同时启用 `sm89,sm120` 构建多架构胖二进制；亦可通过 `MDIT_CUDA_ARCHS` 显式覆盖。
-   - **静态 Recipe**：`all-recipes`（默认包含 `recipe-krea2-t2i` 与 `recipe-flux3-klein-t2i`），可按需单独编译单个 Recipe 以缩短编译时间与二进制体积。
-2. **静态 C++/CUDA 编译**：`build.rs` 调用 CMake + Ninja 生成 `libmdit_core` 及启用的 `libmdit_recipe_*` 静态库，并通过 `cxx_build::bridges(...)` 生成类型安全的 FFI 桥接代码。
+1. **Cargo Features（默认全架构胖二进制，可选单架构裁剪）**：
+   - 默认构建包含全部内置 Recipe 及全部已实现 GPU 架构（`default = ["sm89", "sm120"]`），产出跨 Ada/Blackwell 通用单二进制；本地开发也可按需裁剪单架构（`--no-default-features --features sm120` 或 `sm89`），或通过 `MDIT_CUDA_ARCHS` 显式覆盖。
+2. **静态 C++/CUDA 编译**：`build.rs` 调用 CMake + Ninja 生成 `libmdit_core` 及全部 `libmdit_recipe_*` 静态库，并通过 `cxx_build::bridges(...)` 生成类型安全的 FFI 桥接代码。
 3. **离线资产内嵌**：
    - Qwen Tokenizer（`vocab.json` / `merges.txt` / `tokenizer_config.json`）在构建期缓存到 `target/hf_cache`（或由 `MDIT_QWEN_TOKENIZER_DIR` 指定离线目录），gzip 压缩后通过 `include_bytes!` 编入二进制。
    - `web/dist` 若不存在则自动执行 `npm ci && npm run build`，随后通过 `rust-embed` 内嵌进二进制。
@@ -134,5 +133,5 @@ mdit/
 
 1. 在 `csrc/mdit/models/` 复用或新增单模型组件；通用算子沉淀到 `csrc/mdit/cuda/`。
 2. 在 `csrc/mdit-recipes/<family>/` 实现静态 Recipe（支持 `ResidencyMode`、`ProgressCallback`、`CancelCheck`）与 `cxx` 桥接 `*_bridge.{hpp,cpp}`。
-3. 在 `src/ffi/` 添加 `cxx::bridge` 模块，在 `src/recipes/<family>/` 实现 `RegisteredRecipe` / `LoadedRecipe`（声明 `model_schema`、`request_schema`、`pipeline_spec`），并在 `src/recipes/mod.rs`、`Cargo.toml`、`build.rs`、`csrc/CMakeLists.txt` 注册 feature。
+3. 在 `src/ffi/` 添加 `cxx::bridge` 模块，在 `src/recipes/<family>/` 实现 `RegisteredRecipe` / `LoadedRecipe`（声明 `model_schema`、`request_schema`、`pipeline_spec`），并在 `src/recipes/mod.rs`、`build.rs`、`csrc/CMakeLists.txt` 中接入静态库与桥接。
 4. 在 `examples/` 提供标准 Request JSON 示例，并补充 Rust schema/validation 单测与端到端 CLI/SSE 验证——**无需修改 `src/server.rs` 或 `web/` 前端代码**。

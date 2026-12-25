@@ -6,11 +6,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
 
-#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const VOCAB_JSON_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/vocab.json.gz"));
-#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const MERGES_TXT_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/merges.txt.gz"));
-#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const TOKENIZER_CONFIG_JSON_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/tokenizer_config.json.gz"));
 
@@ -95,7 +92,6 @@ pub struct Krea2Tokenizer {
 }
 
 impl Krea2Tokenizer {
-    #[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
     pub fn from_embedded() -> Result<Self> {
         let vocab_json = gunzip_to_string(VOCAB_JSON_GZ).context("decompress vocab.json.gz")?;
         let merges_txt = gunzip_to_string(MERGES_TXT_GZ).context("decompress merges.txt.gz")?;
@@ -268,7 +264,6 @@ impl Krea2Tokenizer {
     ///   `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`
     /// right-padded with `<|endoftext|>` (151643) to a multiple of 80 tokens.
     /// Returns `(padded_ids, valid_len)`.
-    #[cfg(feature = "recipe-flux3-klein-t2i")]
     pub fn encode_flux3(&self, prompt: &str) -> (Vec<i32>, i32) {
         let mut formatted = String::with_capacity(prompt.len() + 64);
         if prompt.starts_with("<|im_start|>") {
@@ -292,7 +287,6 @@ impl Krea2Tokenizer {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "recipe-krea2-t2i")]
     #[test]
     fn embedded_qwen_tokenizer_encodes_english_chinese_and_template() {
         let tok = Krea2Tokenizer::from_embedded().expect("load embedded gzipped tokenizer");
@@ -313,7 +307,6 @@ mod tests {
         assert_eq!(strip, strip2);
     }
 
-    #[cfg(feature = "recipe-flux3-klein-t2i")]
     #[test]
     fn embedded_qwen_tokenizer_encodes_flux3_template_and_padding() {
         let tok = Krea2Tokenizer::from_embedded().expect("load embedded gzipped tokenizer");
