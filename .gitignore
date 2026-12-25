@@ -1,7 +1,8 @@
 /.venv/
+/.vscode/
 /build/
 /target/
-/models/
+/models
 /output/
 /profiles/
 /web/node_modules/

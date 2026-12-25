@@ -75,7 +75,7 @@ Qwen3VLEncoder::Qwen3VLEncoder(DeviceId dev, cublasHandle_t blas,
 gpu::DeviceBuffer<__nv_bfloat16>
 Qwen3VLEncoder::encode(cudaStream_t stream,
                        std::span<const std::int32_t> token_ids,
-                       int strip_prefix) {
+                       int strip_prefix, int valid_len) {
   gpu::DeviceGuard guard(dev_);
   const int seq_len = static_cast<int>(token_ids.size());
   if (seq_len <= 0) {
@@ -84,6 +84,8 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   if (strip_prefix < 0 || strip_prefix >= seq_len) {
     throw std::invalid_argument("Qwen3VLEncoder::encode: invalid strip_prefix");
   }
+  const int kv_len =
+      (valid_len > 0 && valid_len < seq_len) ? valid_len : seq_len;
   const int out_len = seq_len - strip_prefix;
   const int hidden = cfg_.hidden_size;
   const int inter = cfg_.intermediate_size;
@@ -117,8 +119,14 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
       dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
   gpu::DeviceBuffer<float> rope_sin(
       dev_, static_cast<std::size_t>(seq_len) * (cfg_.head_dim / 2));
-  gpu::build_1d_rope_tables(stream, rope_cos.data(), rope_sin.data(), seq_len,
-                            cfg_.head_dim, cfg_.rope_theta);
+  if (kv_len < seq_len) {
+    gpu::build_1d_rope_tables_padded(stream, rope_cos.data(), rope_sin.data(),
+                                     seq_len, kv_len, cfg_.head_dim,
+                                     cfg_.rope_theta);
+  } else {
+    gpu::build_1d_rope_tables(stream, rope_cos.data(), rope_sin.data(), seq_len,
+                              cfg_.head_dim, cfg_.rope_theta);
+  }
 
   // 3. Allocate temporary activation buffers (~20 MB total).
   gpu::DeviceBuffer<__nv_bfloat16> q_buf(dev_, static_cast<std::size_t>(seq_len) * q_dim);
@@ -134,21 +142,21 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
   auto act_inter = gpu::allocate_act_scratch(dev_, act_fmt, seq_len, inter);
 
   gpu::DeviceBuffer<std::uint8_t> k_fp8(
-      dev_, gpu::AttentionWorkspace::k_fp8_bytes(1, seq_len, cfg_.num_kv_heads));
+      dev_, gpu::AttentionWorkspace::k_fp8_bytes(1, kv_len, cfg_.num_kv_heads));
   gpu::DeviceBuffer<float> k_sc(
-      dev_, gpu::AttentionWorkspace::k_sc_bytes(1, seq_len, cfg_.num_kv_heads) /
+      dev_, gpu::AttentionWorkspace::k_sc_bytes(1, kv_len, cfg_.num_kv_heads) /
                 sizeof(float));
   gpu::DeviceBuffer<std::uint8_t> v_fp8_t(
-      dev_, gpu::AttentionWorkspace::v_fp8_t_bytes(1, seq_len, cfg_.num_kv_heads));
+      dev_, gpu::AttentionWorkspace::v_fp8_t_bytes(1, kv_len, cfg_.num_kv_heads));
   gpu::DeviceBuffer<float> v_sc(
-      dev_, gpu::AttentionWorkspace::v_sc_bytes(1, seq_len, cfg_.num_kv_heads) /
+      dev_, gpu::AttentionWorkspace::v_sc_bytes(1, kv_len, cfg_.num_kv_heads) /
                 sizeof(float));
   gpu::AttentionWorkspace attn_ws{k_fp8.data(), k_sc.data(), v_fp8_t.data(),
                                   v_sc.data()};
 
-  constexpr int NUM_TAPS = 12;
+  const int num_taps = static_cast<int>(cfg_.tap_layers.size());
   gpu::DeviceBuffer<__nv_bfloat16> taps_out(
-      dev_, static_cast<std::size_t>(out_len) * NUM_TAPS * hidden);
+      dev_, static_cast<std::size_t>(out_len) * num_taps * hidden);
 
   auto record_tap = [&](int tap_idx) {
     const __nv_bfloat16 *src_ptr =
@@ -157,7 +165,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
         taps_out.data() + static_cast<std::size_t>(tap_idx) * hidden;
     gpu::check_cuda(
         cudaMemcpy2DAsync(dst_ptr,
-                          static_cast<std::size_t>(NUM_TAPS) * hidden *
+                          static_cast<std::size_t>(num_taps) * hidden *
                               sizeof(__nv_bfloat16),
                           src_ptr,
                           static_cast<std::size_t>(hidden) *
@@ -194,7 +202,7 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
 
   int next_tap = 0;
   for (int i = 0; i < cfg_.num_layers_to_run; ++i) {
-    if (next_tap < NUM_TAPS && cfg_.tap_layers[next_tap] == i) {
+    if (next_tap < num_taps && cfg_.tap_layers[next_tap] == i) {
       record_tap(next_tap++);
     }
     const LayerWeights &lw = layers_[static_cast<std::size_t>(i)];
@@ -222,15 +230,15 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
         gpu::RopeLayout::SPLIT_HALF);
     gpu::per_head_rmsnorm_rope_to_fp8_k(
         stream, k_buf.data(), lw.k_norm.data(), rope_cos.data(), rope_sin.data(),
-        attn_ws.k_fp8, attn_ws.k_sc, seq_len, cfg_.num_kv_heads, cfg_.head_dim,
+        attn_ws.k_fp8, attn_ws.k_sc, kv_len, cfg_.num_kv_heads, cfg_.head_dim,
         cfg_.rms_norm_eps, gpu::RopeLayout::SPLIT_HALF);
-    gpu::prequant_v_fp8(v_buf.data(), attn_ws, 1, seq_len, cfg_.num_kv_heads,
+    gpu::prequant_v_fp8(v_buf.data(), attn_ws, 1, kv_len, cfg_.num_kv_heads,
                         stream);
 
     // Causal 4:1 GQA FlashAttention-2 -> BF16 -> FP8 quant for W_o
     gpu::flash_attention_d128_bf16(
         q_buf.data(), nullptr, nullptr, nullptr, attn_out_buf.data(), attn_ws,
-        1, seq_len, seq_len, cfg_.num_heads, cfg_.num_kv_heads,
+        1, seq_len, kv_len, cfg_.num_heads, cfg_.num_kv_heads,
         gpu::GateMode::NONE, /*causal=*/true, /*prequantized_kv=*/true, stream);
     gpu::quantize_rows_bf16(stream, act_fmt, attn_out_buf.data(), act_q.view(),
                             seq_len, q_dim);
@@ -265,11 +273,12 @@ Qwen3VLEncoder::encode(cudaStream_t stream,
                            static_cast<std::size_t>(seq_len) * hidden);
   }
 
-  if (next_tap < NUM_TAPS && cfg_.tap_layers[next_tap] == cfg_.num_layers_to_run) {
+  if (next_tap < num_taps && cfg_.tap_layers[next_tap] == cfg_.num_layers_to_run) {
     record_tap(next_tap++);
   }
-  if (next_tap != NUM_TAPS) {
-    throw std::runtime_error("Qwen3VLEncoder did not collect all 12 layer taps");
+  if (next_tap != num_taps) {
+    throw std::runtime_error(
+        "Qwen3VLEncoder did not collect all configured layer taps");
   }
 
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Qwen3-VL encode");

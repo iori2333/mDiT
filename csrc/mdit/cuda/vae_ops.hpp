@@ -13,6 +13,21 @@ void wan_unscale_nchw_to_nhwc_bf16(cudaStream_t stream,
                                    const float *latent_nchw,
                                    __nv_bfloat16 *out_nhwc, int h, int w);
 
+// FLUX.2 VAE BatchNorm denormalization + 2x2 unpatchify:
+//   [128, H, W] FP32 -> [2H, 2W, 32] NHWC BF16.
+void flux2_bn_unpatchify_nchw_to_nhwc_bf16(
+    cudaStream_t stream, const float *latent_nchw, const float *bn_mean,
+    const float *bn_var, float bn_eps, __nv_bfloat16 *out_nhwc, int lat_h,
+    int lat_w);
+
+// GroupNorm (32 groups, vectorized FP32 moment reduction) on NHWC BF16 with
+// optional SiLU. `stats_buf` must have at least 64 floats (32 sum + 32 sum_sq).
+void groupnorm32_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+                           const __nv_bfloat16 *weight,
+                           const __nv_bfloat16 *bias, __nv_bfloat16 *out,
+                           float *stats_buf, int pixels, int channels,
+                           float eps, bool apply_silu);
+
 // Wan2.1 RMS_norm along channel axis C (NHWC) with optional fused SiLU:
 //   y[c] = (x[c] / max(||x||_2, 1e-12)) * sqrt(C) * gamma[c]
 void wan_rmsnorm_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,

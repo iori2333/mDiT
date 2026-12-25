@@ -17,6 +17,7 @@ if(MSVC)
 endif()
 
 option(MDIT_RECIPE_KREA2_T2I "Build static library for krea2/t2i recipe" ON)
+option(MDIT_RECIPE_FLUX3_KLEIN_T2I "Build static library for flux3_klein/t2i recipe" ON)
 
 set(MDIT_HAS_SM86 0)
 set(MDIT_HAS_SM89 0)
@@ -92,4 +93,12 @@ if(MDIT_RECIPE_KREA2_T2I)
     )
     mdit_configure_target(mdit_recipe_krea2_t2i)
     target_link_libraries(mdit_recipe_krea2_t2i PUBLIC mdit_core)
+endif()
+
+if(MDIT_RECIPE_FLUX3_KLEIN_T2I)
+    add_library(mdit_recipe_flux3_klein_t2i STATIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/flux3_klein/t2i.cpp"
+    )
+    mdit_configure_target(mdit_recipe_flux3_klein_t2i)
+    target_link_libraries(mdit_recipe_flux3_klein_t2i PUBLIC mdit_core)
 endif()

@@ -1,3 +1,4 @@
+pub mod flux3_klein;
 pub mod krea2;
 
 use crate::request::LoadRecipeRequest;
@@ -137,6 +138,7 @@ impl RecipeRegistry {
             recipes: Vec::new(),
         };
         krea2::register(&mut reg);
+        flux3_klein::register(&mut reg);
         reg
     }
 

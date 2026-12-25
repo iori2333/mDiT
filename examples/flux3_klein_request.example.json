@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "recipe": "flux3_klein/t2i",
+  "residency": "dit_resident",
+  "models": {
+    "text_encoder": "qwen3vl_4b_fp8_scaled.safetensors",
+    "dit": "flux3_image_klein_nvfp4.safetensors",
+    "vae": "flux2_vae_full.safetensors"
+  },
+  "params": {
+    "prompt": "close up profile of a young male athlete with closed eyes pressing his sweaty forehead against a soccer ball, right hand gripping the ball, stark white background, athletic jacket, white ball with jagged red graphic patterns, high contrast studio lighting, highly detailed skin texture, sharp focus",
+    "width": 1024,
+    "height": 1024,
+    "steps": 16,
+    "alpha": 16.0,
+    "seed": 42,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 8,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

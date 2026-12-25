@@ -6,8 +6,11 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
 
+#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const VOCAB_JSON_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/vocab.json.gz"));
+#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const MERGES_TXT_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/merges.txt.gz"));
+#[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
 const TOKENIZER_CONFIG_JSON_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/tokenizer_config.json.gz"));
 
@@ -27,6 +30,7 @@ const KREA2_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
 const IM_START_ID: i32 = 151644;
 const USER_TOKEN_ID: i32 = 872;
 const NEWLINE_TOKEN_ID: i32 = 198;
+const QWEN_PAD_ID: i32 = 151643;
 
 #[derive(Deserialize)]
 struct TokenizerConfig {
@@ -91,6 +95,7 @@ pub struct Krea2Tokenizer {
 }
 
 impl Krea2Tokenizer {
+    #[cfg(any(feature = "recipe-krea2-t2i", feature = "recipe-flux3-klein-t2i"))]
     pub fn from_embedded() -> Result<Self> {
         let vocab_json = gunzip_to_string(VOCAB_JSON_GZ).context("decompress vocab.json.gz")?;
         let merges_txt = gunzip_to_string(MERGES_TXT_GZ).context("decompress merges.txt.gz")?;
@@ -258,12 +263,36 @@ impl Krea2Tokenizer {
         }
         (ids, template_end as i32)
     }
+
+    /// Exact FLUX.3 Qwen3-VL chat template:
+    ///   `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`
+    /// right-padded with `<|endoftext|>` (151643) to a multiple of 80 tokens.
+    /// Returns `(padded_ids, valid_len)`.
+    #[cfg(feature = "recipe-flux3-klein-t2i")]
+    pub fn encode_flux3(&self, prompt: &str) -> (Vec<i32>, i32) {
+        let mut formatted = String::with_capacity(prompt.len() + 64);
+        if prompt.starts_with("<|im_start|>") {
+            formatted.push_str(prompt);
+        } else {
+            formatted.push_str("<|im_start|>user\n");
+            formatted.push_str(prompt);
+            formatted.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        }
+        let mut ids = self.encode(&formatted);
+        let valid_len = ids.len() as i32;
+        let rem = ids.len() % 80;
+        if rem != 0 {
+            ids.resize(ids.len() + (80 - rem), QWEN_PAD_ID);
+        }
+        (ids, valid_len)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "recipe-krea2-t2i")]
     #[test]
     fn embedded_qwen_tokenizer_encodes_english_chinese_and_template() {
         let tok = Krea2Tokenizer::from_embedded().expect("load embedded gzipped tokenizer");
@@ -282,5 +311,20 @@ mod tests {
         let (ids2, strip2) = tok.encode_krea2("A serene alpine observatory 夕阳下的天文台");
         assert_eq!(ids, ids2);
         assert_eq!(strip, strip2);
+    }
+
+    #[cfg(feature = "recipe-flux3-klein-t2i")]
+    #[test]
+    fn embedded_qwen_tokenizer_encodes_flux3_template_and_padding() {
+        let tok = Krea2Tokenizer::from_embedded().expect("load embedded gzipped tokenizer");
+
+        let (ids, valid_len) = tok.encode_flux3("A red fox in a sunlit pine forest");
+        assert_eq!(ids.len() % 80, 0);
+        assert_eq!(ids.len(), 80);
+        assert!(valid_len > 10 && (valid_len as usize) < ids.len());
+        assert_eq!(ids[0], IM_START_ID);
+        assert_eq!(ids[1], USER_TOKEN_ID);
+        assert_eq!(ids[2], NEWLINE_TOKEN_ID);
+        assert!(ids[valid_len as usize..].iter().all(|&t| t == QWEN_PAD_ID));
     }
 }

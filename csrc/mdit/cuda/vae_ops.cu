@@ -4,6 +4,7 @@
 #include <cub/block/block_reduce.cuh>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -83,6 +84,134 @@ __global__ void wan_unscale_nchw_to_nhwc_kernel(
                         WAN21_STD[c] +
                     WAN21_MEAN[c];
   out_nhwc[idx] = __float2bfloat16(val);
+}
+
+// FLUX.2 VAE BatchNorm denorm + 2x2 unpatchify:
+//   [128, lat_h, lat_w] FP32 -> [2*lat_h, 2*lat_w, 32] NHWC BF16
+__global__ void flux2_bn_unpatchify_nchw_to_nhwc_kernel(
+    const float *__restrict__ latent_nchw, const float *__restrict__ bn_mean,
+    const float *__restrict__ bn_var, float bn_eps,
+    __nv_bfloat16 *__restrict__ out_nhwc, int lat_h, int lat_w) {
+  const int out_h = lat_h * 2;
+  const int out_w = lat_w * 2;
+  const int total = out_h * out_w * 32;
+  const int idx =
+      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+  if (idx >= total) {
+    return;
+  }
+  const int c_out = idx & 31;
+  const int pix = idx >> 5;
+  const int oy = pix / out_w;
+  const int ox = pix - oy * out_w;
+  const int ly = oy >> 1;
+  const int lx = ox >> 1;
+  const int ph = oy & 1;
+  const int pw = ox & 1;
+  // PyTorch: z.reshape(b, 32, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, 32, 2h, 2w)
+  const int c_in = (c_out * 2 + ph) * 2 + pw;
+  const std::size_t in_off =
+      (static_cast<std::size_t>(c_in) * lat_h + ly) * lat_w + lx;
+  const float std_v = sqrtf(bn_var[c_in] + bn_eps);
+  const float val = latent_nchw[in_off] * std_v + bn_mean[c_in];
+  out_nhwc[idx] = __float2bfloat16(val);
+}
+
+// Pass 1 of GroupNorm32 on NHWC BF16: fast FP32 sum & sum_sq per group.
+// Grid: (num_pix_tiles, 32), Block: 256.
+// Channels in FLUX.2 VAE are {96, 192, 384} -> group_c in {3, 6, 12}.
+__global__ void groupnorm32_stats_nhwc_kernel(
+    const __nv_bfloat16 *__restrict__ x, float *__restrict__ stats_buf,
+    int pixels, int channels) {
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage red_sum;
+  __shared__ BlockReduce::TempStorage red_sq;
+
+  const int g = static_cast<int>(blockIdx.y);
+  const int group_c = channels >> 5; // 3, 6, or 12
+  const int c0 = g * group_c;
+  const int stride = static_cast<int>(gridDim.x) * THREADS;
+  const int start = static_cast<int>(blockIdx.x) * THREADS + threadIdx.x;
+
+  float local_sum = 0.0F;
+  float local_sq = 0.0F;
+  if ((group_c & 1) == 0) {
+    const int pairs = group_c >> 1;
+    for (int p = start; p < pixels; p += stride) {
+      const __nv_bfloat162 *row2 = reinterpret_cast<const __nv_bfloat162 *>(
+          x + static_cast<std::size_t>(p) * channels + c0);
+#pragma unroll 4
+      for (int i = 0; i < pairs; ++i) {
+        const float2 f = __bfloat1622float2(row2[i]);
+        local_sum += f.x + f.y;
+        local_sq = __fmaf_rn(f.x, f.x, __fmaf_rn(f.y, f.y, local_sq));
+      }
+    }
+  } else {
+    for (int p = start; p < pixels; p += stride) {
+      const __nv_bfloat16 *row =
+          x + static_cast<std::size_t>(p) * channels + c0;
+      for (int i = 0; i < group_c; ++i) {
+        const float v = __bfloat162float(row[i]);
+        local_sum += v;
+        local_sq = __fmaf_rn(v, v, local_sq);
+      }
+    }
+  }
+  const float blk_sum = BlockReduce(red_sum).Sum(local_sum);
+  const float blk_sq = BlockReduce(red_sq).Sum(local_sq);
+  if (threadIdx.x == 0) {
+    atomicAdd(&stats_buf[g], blk_sum);
+    atomicAdd(&stats_buf[32 + g], blk_sq);
+  }
+}
+
+// Pass 2 of GroupNorm32 on NHWC BF16: vectorized per-pixel apply + optional SiLU.
+// Zero integer modulo/div per element; caches per-channel scale & bias in SMEM!
+// Grid: ((pixels * (channels / 2) + 255) / 256), Block: 256.
+template <bool APPLY_SILU>
+__global__ void groupnorm32_apply_nhwc_kernel(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ weight,
+    const __nv_bfloat16 *__restrict__ bias, const float *__restrict__ stats_buf,
+    __nv_bfloat16 *__restrict__ out, int pixels, int channels, float eps) {
+  __shared__ float s_scale[512];
+  __shared__ float s_shift[512];
+
+  const int group_c = channels >> 5;
+  for (int c = static_cast<int>(threadIdx.x); c < channels; c += THREADS) {
+    const int g = c / group_c;
+    const float inv_n =
+        1.0F / (static_cast<float>(pixels) * static_cast<float>(group_c));
+    const float mean = stats_buf[g] * inv_n;
+    const float var = fmaxf(stats_buf[32 + g] * inv_n - mean * mean, 0.0F);
+    const float inv_std = rsqrtf(var + eps);
+    const float w = __bfloat162float(weight[c]);
+    const float b = __bfloat162float(bias[c]);
+    s_scale[c] = inv_std * w;
+    s_shift[c] = b - mean * inv_std * w;
+  }
+  __syncthreads();
+
+  // Each thread processes one pixel's channel pair [2*i, 2*i+1] via 32-bit bf16x2 IO.
+  const int c_pairs = channels >> 1;
+  const std::size_t total_pairs = static_cast<std::size_t>(pixels) * c_pairs;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total_pairs) {
+    return;
+  }
+  const int cp = static_cast<int>(idx % c_pairs);
+  const int c0 = cp << 1;
+  const float2 f = __bfloat1622float2(
+      reinterpret_cast<const __nv_bfloat162 *>(x)[idx]);
+  float v0 = __fmaf_rn(f.x, s_scale[c0], s_shift[c0]);
+  float v1 = __fmaf_rn(f.y, s_scale[c0 + 1], s_shift[c0 + 1]);
+  if constexpr (APPLY_SILU) {
+    v0 = v0 * __frcp_rn(1.0F + __expf(-v0));
+    v1 = v1 * __frcp_rn(1.0F + __expf(-v1));
+  }
+  reinterpret_cast<__nv_bfloat162 *>(out)[idx] = __floats2bfloat162_rn(v0, v1);
 }
 
 // 1 warp (32 threads) per pixel for C <= 384 (Wan2.1 C in {96, 192, 384}).
@@ -528,6 +657,45 @@ void wan_unscale_nchw_to_nhwc_bf16(cudaStream_t stream,
   wan_unscale_nchw_to_nhwc_kernel<<<grid, THREADS, 0, stream>>>(
       latent_nchw, out_nhwc, h, w);
   check_cuda(cudaPeekAtLastError(), "Launch wan_unscale_nchw_to_nhwc_kernel");
+}
+
+void flux2_bn_unpatchify_nchw_to_nhwc_bf16(
+    cudaStream_t stream, const float *latent_nchw, const float *bn_mean,
+    const float *bn_var, float bn_eps, __nv_bfloat16 *out_nhwc, int lat_h,
+    int lat_w) {
+  const int total = (lat_h * 2) * (lat_w * 2) * 32;
+  const int grid = (total + THREADS - 1) / THREADS;
+  flux2_bn_unpatchify_nchw_to_nhwc_kernel<<<grid, THREADS, 0, stream>>>(
+      latent_nchw, bn_mean, bn_var, bn_eps, out_nhwc, lat_h, lat_w);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch flux2_bn_unpatchify_nchw_to_nhwc_kernel");
+}
+
+void groupnorm32_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
+                           const __nv_bfloat16 *weight,
+                           const __nv_bfloat16 *bias, __nv_bfloat16 *out,
+                           float *stats_buf, int pixels, int channels,
+                           float eps, bool apply_silu) {
+  check_cuda(cudaMemsetAsync(stats_buf, 0, 64U * sizeof(float), stream),
+             "Zero GroupNorm32 stats");
+  const int pix_tiles =
+      std::max(1, std::min(32, (pixels + THREADS - 1) / THREADS));
+  const dim3 grid_stats(static_cast<unsigned>(pix_tiles), 32U);
+  groupnorm32_stats_nhwc_kernel<<<grid_stats, THREADS, 0, stream>>>(
+      x, stats_buf, pixels, channels);
+  check_cuda(cudaPeekAtLastError(), "Launch groupnorm32_stats_nhwc_kernel");
+
+  const std::size_t total_pairs =
+      static_cast<std::size_t>(pixels) * static_cast<std::size_t>(channels >> 1);
+  const int grid_apply = static_cast<int>((total_pairs + THREADS - 1) / THREADS);
+  if (apply_silu) {
+    groupnorm32_apply_nhwc_kernel<true><<<grid_apply, THREADS, 0, stream>>>(
+        x, weight, bias, stats_buf, out, pixels, channels, eps);
+  } else {
+    groupnorm32_apply_nhwc_kernel<false><<<grid_apply, THREADS, 0, stream>>>(
+        x, weight, bias, stats_buf, out, pixels, channels, eps);
+  }
+  check_cuda(cudaPeekAtLastError(), "Launch groupnorm32_apply_nhwc_kernel");
 }
 
 void wan_rmsnorm_nhwc_bf16(cudaStream_t stream, const __nv_bfloat16 *x,

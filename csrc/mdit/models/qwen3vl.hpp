@@ -28,8 +28,8 @@ struct Qwen3VLConfig {
   int head_dim = 128;
   float rms_norm_eps = 1.0e-6F;
   float rope_theta = 5000000.0F;
-  std::array<int, 12> tap_layers = {2,  5,  8,  11, 14, 17,
-                                    20, 23, 26, 29, 32, 35};
+  std::vector<int> tap_layers = {2,  5,  8,  11, 14, 17,
+                                 20, 23, 26, 29, 32, 35};
 };
 
 class Qwen3VLEncoder {
@@ -43,10 +43,12 @@ public:
   Qwen3VLEncoder &operator=(const Qwen3VLEncoder &) = delete;
 
   // Encode token_ids [seq_len], strip first `strip_prefix` tokens, and return
-  // [out_len, 12, 2560] BF16 stacked hidden states on GPU ready for Krea2 txtfusion.
+  // [out_len, tap_layers.size(), 2560] BF16 stacked hidden states on GPU.
+  // When `valid_len >= 0 && valid_len < seq_len`, tokens `[valid_len..seq_len)`
+  // use RoPE position 1 and are masked out as attention keys (Flux3 convention).
   gpu::DeviceBuffer<__nv_bfloat16>
   encode(cudaStream_t stream, std::span<const std::int32_t> token_ids,
-         int strip_prefix);
+         int strip_prefix, int valid_len = -1);
 
   const Qwen3VLConfig &config() const { return cfg_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }

@@ -7,8 +7,9 @@ description = "High-performance static C++/CUDA + Rust single-binary text-to-ima
 
 [features]
 default = ["all-recipes", "sm120"]
-all-recipes = ["recipe-krea2-t2i"]
+all-recipes = ["recipe-krea2-t2i", "recipe-flux3-klein-t2i"]
 recipe-krea2-t2i = []
+recipe-flux3-klein-t2i = []
 sm86 = []
 sm89 = []
 sm120 = []

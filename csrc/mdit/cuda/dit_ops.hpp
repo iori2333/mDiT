@@ -225,6 +225,64 @@ void add_bias_bf16(cudaStream_t stream, __nv_bfloat16 *x,
 void gelu_tanh_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,
                             std::size_t count);
 
+// Elementwise SiLU in-place on BF16.
+void silu_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,
+                       std::size_t count);
+
+// Elementwise SiLU(gate) * up from concatenated [rows, 2*mlp_dim] -> [rows, mlp_dim] BF16.
+void swiglu_concat_bf16(cudaStream_t stream, const __nv_bfloat16 *mlp_in,
+                        __nv_bfloat16 *out, int rows, int mlp_dim);
+
+// Transpose [channels, h, w] FP32 -> [h * w, channels] BF16 and inverse.
+void nchw_f32_to_nhwc_bf16(cudaStream_t stream, const float *in_nchw,
+                           __nv_bfloat16 *out_nhwc, int channels, int h, int w);
+
+void nhwc_bf16_to_nchw_f32(cudaStream_t stream, const __nv_bfloat16 *in_nhwc,
+                           float *out_nchw, int channels, int h, int w);
+
+// Unweighted LayerNorm + AdaLN ((1 + scale) * LN(x) + shift) -> BF16 with
+// optional 2-span modulation (`row < split_row` uses scale_a/shift_a, else scale_b/shift_b)
+// and optional fused previous-block gated residual add (`x += residual * prev_gate`).
+void layernorm_adaln_spans_bf16(
+    cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
+    const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
+    const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
+    const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
+    __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps);
+
+// Same as `layernorm_adaln_spans_bf16`, fused directly into dynamic activation
+// quantization (`ActFormat::NVFP4` or `ActFormat::FP8`).
+void fused_layernorm_adaln_quant_spans(
+    cudaStream_t stream, ActFormat format, __nv_bfloat16 *x,
+    const __nv_bfloat16 *residual, const __nv_bfloat16 *prev_gate_a,
+    const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *scale_a,
+    const __nv_bfloat16 *shift_a, int split_row, const __nv_bfloat16 *scale_b,
+    const __nv_bfloat16 *shift_b, QuantizedActView out_act, int rows,
+    int hidden_dim, float eps);
+
+// Precompute FLUX.3 4D RoPE (cos, sin) [lat_h * lat_w + text_len, 64] FP32
+// on GPU (axes [32,32,32,32], image first with row/col*image_rope_scale, then text on axis 3).
+void build_flux3_rope_tables(cudaStream_t stream, float *cos_out,
+                             float *sin_out, int lat_h, int lat_w, int text_len,
+                             float theta, float image_rope_scale);
+
+// Precompute 1D RoPE (cos, sin) [seq_len, head_dim/2] FP32 with right-padding
+// mapped to position 1 for `tok >= valid_len` (Flux3 Qwen3-VL convention).
+void build_1d_rope_tables_padded(cudaStream_t stream, float *cos_out,
+                                 float *sin_out, int seq_len, int valid_len,
+                                 int head_dim, float theta);
+
+// Sinusoidal timestep embedding reading scalar `timestep` (already scaled by 1000)
+// from device memory (`d_timestep_f32[0]`) for static parameterized CUDA Graph reuse.
+void flux_timestep_embed_ptr_bf16(cudaStream_t stream,
+                                  const float *d_timestep_f32,
+                                  __nv_bfloat16 *out_bf16, int dim);
+
+// Device-parameterized flow-matching Euler step reading `dt` from `d_dt_f32[0]`.
+void flow_euler_step_ptr_f32(cudaStream_t stream, float *x,
+                             const float *model_out, std::size_t count,
+                             const float *d_dt_f32);
+
 // Broadcast vector add: out[c] = a[c] + b[c] (for `tvec + block.mod.lin`).
 void vec_add_bf16(cudaStream_t stream, const __nv_bfloat16 *a,
                   const __nv_bfloat16 *b, __nv_bfloat16 *out,

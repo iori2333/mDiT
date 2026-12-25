@@ -217,7 +217,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MDIT_QWEN_TOKENIZER_DIR");
 
     let has_krea2_t2i = env::var_os("CARGO_FEATURE_RECIPE_KREA2_T2I").is_some();
-    if has_krea2_t2i {
+    let has_flux3_klein_t2i = env::var_os("CARGO_FEATURE_RECIPE_FLUX3_KLEIN_T2I").is_some();
+    if has_krea2_t2i || has_flux3_klein_t2i {
         fetch_and_compress_qwen_tokenizer(&manifest_dir, &out_dir);
     }
     let cuda_archs = collect_cuda_archs();
@@ -243,6 +244,10 @@ fn main() {
         .arg(format!(
             "-DMDIT_RECIPE_KREA2_T2I={}",
             if has_krea2_t2i { "ON" } else { "OFF" }
+        ))
+        .arg(format!(
+            "-DMDIT_RECIPE_FLUX3_KLEIN_T2I={}",
+            if has_flux3_klein_t2i { "ON" } else { "OFF" }
         ))
         .arg("-DCMAKE_BUILD_TYPE=Release");
     if use_ninja {
@@ -273,6 +278,15 @@ fn main() {
             csrc_dir
                 .join("mdit-recipes")
                 .join("krea2")
+                .join("t2i_bridge.cpp"),
+        );
+    }
+    if has_flux3_klein_t2i {
+        bridge_rs_files.push("src/ffi/flux3_klein_t2i.rs");
+        bridge_cpp_files.push(
+            csrc_dir
+                .join("mdit-recipes")
+                .join("flux3_klein")
                 .join("t2i_bridge.cpp"),
         );
     }
@@ -317,6 +331,9 @@ fn main() {
 
     if has_krea2_t2i {
         println!("cargo:rustc-link-lib=static=mdit_recipe_krea2_t2i");
+    }
+    if has_flux3_klein_t2i {
+        println!("cargo:rustc-link-lib=static=mdit_recipe_flux3_klein_t2i");
     }
     println!("cargo:rustc-link-lib=static=mdit_core");
     println!("cargo:rustc-link-lib=static=cudart_static");
