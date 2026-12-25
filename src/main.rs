@@ -81,6 +81,9 @@ enum Commands {
         /// Optional: pre-load recipe & models from a mdit Request JSON at startup
         #[arg(long)]
         preload_request: Option<PathBuf>,
+        /// Override residency policy for --preload-request (stage_partitioned / dit_resident / all_resident)
+        #[arg(long)]
+        residency: Option<String>,
         /// Open the embedded Web UI in the default browser once listening
         #[arg(long)]
         open: bool,
@@ -311,6 +314,7 @@ async fn cmd_serve(
     output_dir: PathBuf,
     device: i32,
     preload_request: Option<PathBuf>,
+    residency_opt: Option<String>,
     open_browser: bool,
 ) -> Result<()> {
     let models_dir = models_dir_opt.unwrap_or_else(default_models_dir);
@@ -323,7 +327,10 @@ async fn cmd_serve(
     )?);
 
     if let Some(req_path) = preload_request {
-        let req_file = MditRequestFile::from_file(&req_path)?;
+        let mut req_file = MditRequestFile::from_file(&req_path)?;
+        if let Some(r) = residency_opt {
+            req_file.residency = r;
+        }
         state.load_recipe(req_file.to_load_request(), true).await?;
     }
 
@@ -367,6 +374,7 @@ async fn main() -> Result<()> {
             output_dir,
             device,
             preload_request,
+            residency,
             open,
         } => {
             cmd_serve(
@@ -376,6 +384,7 @@ async fn main() -> Result<()> {
                 output_dir,
                 device,
                 preload_request,
+                residency,
                 open,
             )
             .await

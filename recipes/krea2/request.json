@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "recipe": "krea2/t2i",
+  "residency": "dit_resident",
+  "models": {
+    "text_encoder": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+    "dit": "diffusion_models/krea2_turbo_nvfp4.safetensors",
+    "vae": "vae/qwen_image_vae.safetensors",
+    "loras": []
+  },
+  "params": {
+    "prompt": "A serene alpine observatory under a starry twilight sky, hand-painted anime key visual, fine brushwork, dramatic lighting",
+    "negative_prompt": "",
+    "width": 3840,
+    "height": 2160,
+    "steps": 8,
+    "seed": 42,
+    "cfg_scale": 1.0,
+    "shift": 1.15,
+    "vae_tile_size": 64,
+    "vae_tile_overlap": 8,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

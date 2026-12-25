@@ -11,7 +11,7 @@
 | **总览** | [README.md](./README.md)（本文） | 三层静态架构、真实目录布局、单二进制构建链路与扩展指南 |
 | **核心模块** | [cuda-backend.md](./cuda-backend.md) | SM120 / SM89 / SM86 编译期分派与统一精度策略、NVFP4 (`W4A4`/`W4A8-FP8`/`W4A8-INT8`) 与 FP8 (`W8A8`/`W8A16`) GEMM、FP8 FA2 / INT8 SageAttention、融合 DiT/VAE 算子与 ComfyUI 权重 I/O |
 | **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、显存驻留策略、协作式 GPU 取消、Axum HTTP/SSE 服务、内嵌元数据与 Schema 驱动前端 |
-| **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + K-loop 融合多 LoRA + Wan2.1 2D VAE（SM120 / SM86 原生 4K 与 FHD 实测） |
+| **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + Wan2.1 2D VAE（SM120 / SM86 原生 4K 与 FHD 实测） |
 | **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + 原生 BF16) + FLUX.2 512ch VAE（SM120 / SM86 实测与精度消融） |
 
 ---
@@ -83,6 +83,9 @@ mdit/
 ├── README.md                          # 用户快速上手与构建指南
 ├── AGENTS.md                          # 工程规范与剖析验证准则
 ├── docs/design/                       # 模块化设计文档（本目录）
+├── recipes/                           # 各 Recipe 下载脚本、服务/CLI 启动脚本与默认 Request JSON
+│   ├── krea2/                         # download.sh / serve.sh / generate.sh / request.json
+│   └── flux3_klein/                   # download.sh / serve.sh / generate.sh / request.json
 ├── examples/
 │   ├── krea2_request.example.json     # krea2/t2i 请求示例
 │   └── flux3_klein_request.example.json # flux3_klein/t2i 请求示例

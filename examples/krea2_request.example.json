@@ -1,20 +1,12 @@
 {
+  "schema_version": 1,
   "recipe": "krea2/t2i",
   "residency": "dit_resident",
   "models": {
-    "text_encoder": "text_encoders/text_encoder_fp8.safetensors",
-    "dit": "diffusion_models/dit_model_nvfp4.safetensors",
-    "vae": "vae/vae_model.safetensors",
-    "loras": [
-      {
-        "path": "loras/style_a.safetensors",
-        "strength": 0.45
-      },
-      {
-        "path": "loras/lighting_b.safetensors",
-        "strength": 0.35
-      }
-    ]
+    "text_encoder": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+    "dit": "diffusion_models/krea2_turbo_nvfp4.safetensors",
+    "vae": "vae/qwen_image_vae.safetensors",
+    "loras": []
   },
   "params": {
     "prompt": "A serene alpine observatory under a starry twilight sky, hand-painted anime key visual, fine brushwork, dramatic lighting",
