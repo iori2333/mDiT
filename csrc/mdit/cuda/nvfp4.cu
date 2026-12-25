@@ -224,30 +224,6 @@ __global__ void dequantize_nvfp4_to_f32_kernel(
   }
 }
 
-__global__ void dequantize_nvfp4_to_bf16_kernel(
-    const std::uint8_t *__restrict__ src_packed,
-    const std::uint8_t *__restrict__ src_scales, float scale_2,
-    __nv_bfloat16 *__restrict__ dst_bf16, std::size_t num_blocks) {
-  const std::size_t block_idx =
-      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
-  if (block_idx >= num_blocks) {
-    return;
-  }
-
-  const float eff_scale = decode_e4m3_scale(src_scales[block_idx]) * scale_2;
-  const std::uint8_t *in = src_packed + block_idx * (NVFP4_BLOCK_SIZE / 2);
-  __nv_bfloat16 *out = dst_bf16 + block_idx * NVFP4_BLOCK_SIZE;
-
-#pragma unroll
-  for (int p = 0; p < NVFP4_BLOCK_SIZE / 2; ++p) {
-    const std::uint8_t byte = in[p];
-    const float v0 = dequantize_fp4_e2m1(byte & 0xFU) * eff_scale;
-    const float v1 = dequantize_fp4_e2m1((byte >> 4) & 0xFU) * eff_scale;
-    out[2 * p + 0] = __float2bfloat16(v0);
-    out[2 * p + 1] = __float2bfloat16(v1);
-  }
-}
-
 __global__ void dequantize_fp8_to_f32_kernel(
     const std::uint8_t *__restrict__ src_fp8, float scale,
     float *__restrict__ dst_f32, std::size_t total) {
@@ -265,16 +241,6 @@ __global__ void cast_bf16_to_f32_kernel(const __nv_bfloat16 *__restrict__ src,
       static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
   if (idx < total) {
     dst[idx] = __bfloat162float(src[idx]);
-  }
-}
-
-__global__ void cast_f16_to_f32_kernel(const __half *__restrict__ src,
-                                       float *__restrict__ dst,
-                                       std::size_t total) {
-  const std::size_t idx =
-      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
-  if (idx < total) {
-    dst[idx] = __half2float(src[idx]);
   }
 }
 
@@ -614,20 +580,6 @@ void dequantize_nvfp4_to_f32(cudaStream_t stream,
   check_cuda(cudaGetLastError(), "Launch dequantize_nvfp4_to_f32_kernel");
 }
 
-void dequantize_nvfp4_to_bf16(cudaStream_t stream,
-                              const std::uint8_t *src_packed,
-                              const std::uint8_t *src_scales_e4m3,
-                              float scale_2, __nv_bfloat16 *dst_bf16, int rows,
-                              int cols) {
-  validate_nvfp4_shape(rows, cols);
-  const std::size_t num_blocks =
-      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / NVFP4_BLOCK_SIZE);
-  const int grid = static_cast<int>((num_blocks + THREADS - 1) / THREADS);
-  dequantize_nvfp4_to_bf16_kernel<<<grid, THREADS, 0, stream>>>(
-      src_packed, src_scales_e4m3, scale_2, dst_bf16, num_blocks);
-  check_cuda(cudaGetLastError(), "Launch dequantize_nvfp4_to_bf16_kernel");
-}
-
 void dequantize_fp8_to_f32(cudaStream_t stream, const std::uint8_t *src_fp8,
                            float scale, float *dst_f32, std::size_t total) {
   const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
@@ -641,14 +593,6 @@ void cast_bf16_to_f32(cudaStream_t stream, const __nv_bfloat16 *src,
   const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
   cast_bf16_to_f32_kernel<<<grid, THREADS, 0, stream>>>(src, dst, total);
   check_cuda(cudaGetLastError(), "Launch cast_bf16_to_f32_kernel");
-}
-
-void cast_f16_to_f32(cudaStream_t stream, const void *src_f16, float *dst,
-                     std::size_t total) {
-  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-  cast_f16_to_f32_kernel<<<grid, THREADS, 0, stream>>>(
-      static_cast<const __half *>(src_f16), dst, total);
-  check_cuda(cudaGetLastError(), "Launch cast_f16_to_f32_kernel");
 }
 
 void cast_f32_to_bf16(cudaStream_t stream, const float *src,

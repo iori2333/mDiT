@@ -3,7 +3,6 @@
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include <atomic>
@@ -20,12 +19,6 @@ constexpr float LOG2_P_SCALE = 4.0F; // P_FP8_SCALE = 16.0F (2^4) folded into -m
 // Per-head V_FP8_RANGE = 16.0F guarantees |delta o_h| <= 16 * tile_l <= 16384,
 // so with l <= 2048 self-normalizing guard, |o_h| <= 49152 < 65504 (zero FP16 overflow).
 constexpr float V_FP8_RANGE = 16.0F;
-
-__device__ __forceinline__ float
-decode_e4m3_nonneg_scale_attn(std::uint8_t bits) {
-  const std::uint16_t h_bits = static_cast<std::uint16_t>(bits) << 7;
-  return __half2float(__ushort_as_half(h_bits)) * 256.0F;
-}
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
   return 1.0F / (1.0F + __expf(-x));
@@ -329,16 +322,14 @@ __global__ void prequant_kv_fp8_sm120_kernel(
 //    - Per-KV-tile scalar K scale + FP16 __hmax2 max reduction.
 //    - Single __syncthreads() per KV tile; 32.0 KiB SMEM -> 3 CTAs/SM = 6 warps/subcore!
 // ============================================================================
-template <GateMode GATE, bool CAUSAL, bool FUSED_NVFP4_OUT, bool KV_ALIGNED>
+template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED>
 __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::uint8_t *__restrict__ K_fp8,
     const float *__restrict__ K_sc, const std::uint8_t *__restrict__ V_fp8_t,
     const float *__restrict__ V_sc,
     const __nv_bfloat16 *__restrict__ gate_logits,
-    __nv_bfloat16 *__restrict__ O, std::uint8_t *__restrict__ out_packed,
-    std::uint8_t *__restrict__ out_scales, float *__restrict__ out_row_scales,
-    int batch, int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
-    int gqa_ratio) {
+    __nv_bfloat16 *__restrict__ O, int q_tokens, int kv_tokens, int num_heads,
+    int num_kv_heads, int gqa_ratio) {
   constexpr int BR = 128;
   constexpr int BC = 64;
   constexpr int D = 128;
@@ -696,239 +687,67 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm120_kernel(
 
   // Epilogue: multiply ONCE by per-head per-channel V_sc[batch_kv_head, d]!
   const float *v_head_sc = V_sc + batch_kv_head * D;
-  float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
-  float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
-  if constexpr (GATE == GateMode::PER_HEAD) {
-    const std::size_t gate_batch_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * num_heads;
-    if (g_row0 < q_tokens) {
-      const float logit0 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row0) * num_heads + head]);
-      factor0 *= 2.0F * fast_sigmoid(logit0);
-    }
-    if (g_row1 < q_tokens) {
-      const float logit1 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row1) * num_heads + head]);
-      factor1 *= 2.0F * fast_sigmoid(logit1);
-    }
-  }
+  const float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
+  const float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
 
-  if constexpr (FUSED_NVFP4_OUT) {
-    // Stage o_h[16][2] into dead sK/sV SMEM so all 32 accumulator registers
-    // die before NVFP4 quantization (0 local memory spills).
-    __syncthreads();
-    auto *sO0 = reinterpret_cast<__half2(*)[64]>(sK);
-    auto *sO1 = reinterpret_cast<__half2(*)[64]>(sV);
-    const int warp_s_row = warp * 8 + grp;
+  auto emit_bf16_row = [&](int local_row, float factor, int row_slot) {
+    if (local_row >= q_tokens) {
+      return;
+    }
+    __nv_bfloat16 *dst = O + q_batch_off +
+                         static_cast<std::size_t>(local_row) * hidden_stride +
+                         head_off;
+    const __nv_bfloat16 *gate_row = nullptr;
+    if constexpr (GATE == GateMode::PER_ELEMENT) {
+      gate_row = gate_logits + q_batch_off +
+                 static_cast<std::size_t>(local_row) * hidden_stride + head_off;
+    }
 #pragma unroll
     for (int n = 0; n < 16; ++n) {
-      sO0[warp_s_row][n * 4 + t] =
-          *reinterpret_cast<const __half2 *>(&o_h[n][0]);
-      sO1[warp_s_row][n * 4 + t] =
-          *reinterpret_cast<const __half2 *>(&o_h[n][1]);
-    }
-    __syncwarp();
-
-    constexpr float FIXED_S2 = 0.125F; // covers block amax up to 336.0
-    constexpr float INV_6_S2 = 1.0F / (6.0F * FIXED_S2);
-    const int lane_grp_base = lane & ~3;
-    const std::size_t total_rows =
-        static_cast<std::size_t>(batch) * static_cast<std::size_t>(q_tokens);
-    const std::size_t rows_even =
-        (total_rows + 1U) & ~static_cast<std::size_t>(1U);
-    const std::size_t packed_stride =
-        static_cast<std::size_t>(num_heads) * (D / 2);
-    const std::size_t head_packed_off =
-        static_cast<std::size_t>(head) * (D / 2);
-    const int d_thread_base = t * 32;
-
-#pragma unroll 1
-    for (int r_pass = 0; r_pass < 2; ++r_pass) {
-      const __half2 *row_h2 =
-          (r_pass == 0) ? sO0[warp_s_row] : sO1[warp_s_row];
-      const int local_row = (r_pass == 0) ? g_row0 : g_row1;
-      const float factor = (r_pass == 0) ? factor0 : factor1;
-      const std::size_t flat_row =
-          static_cast<std::size_t>(batch_idx) * q_tokens +
-          static_cast<std::size_t>(local_row);
-      const __nv_bfloat16 *gate_row = nullptr;
+      const int d = n * 8 + t * 2;
+      const float2 p = __half22float2(
+          *reinterpret_cast<const __half2 *>(&o_h[n][row_slot]));
+      const float2 vs = *reinterpret_cast<const float2 *>(&v_head_sc[d]);
+      float v0 = p.x * (factor * vs.x);
+      float v1 = p.y * (factor * vs.y);
       if constexpr (GATE == GateMode::PER_ELEMENT) {
-        if (local_row < q_tokens) {
-          gate_row = gate_logits + q_batch_off +
-                     static_cast<std::size_t>(local_row) * hidden_stride +
-                     head_off;
-        }
+        const float2 g01 = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
+        v0 *= fast_sigmoid(g01.x);
+        v1 *= fast_sigmoid(g01.y);
       }
-
-      std::uint32_t sc_pair_u32 = 0U;
-#pragma unroll 1
-      for (int k = 0; k < 2; ++k) {
-        const int d0 = d_thread_base + k * 16;
-        auto load_scaled4 = [&](int dq, float &x0, float &x1, float &x2,
-                                float &x3) {
-          const uint2 hu = *reinterpret_cast<const uint2 *>(row_h2 + dq / 2);
-          const float4 vs = *reinterpret_cast<const float4 *>(v_head_sc + dq);
-          const float2 p0 =
-              __half22float2(*reinterpret_cast<const __half2 *>(&hu.x));
-          const float2 p1 =
-              __half22float2(*reinterpret_cast<const __half2 *>(&hu.y));
-          x0 = p0.x * (factor * vs.x);
-          x1 = p0.y * (factor * vs.y);
-          x2 = p1.x * (factor * vs.z);
-          x3 = p1.y * (factor * vs.w);
-          if constexpr (GATE == GateMode::PER_ELEMENT) {
-            if (local_row < q_tokens) {
-              const uint2 g = *reinterpret_cast<const uint2 *>(gate_row + dq);
-              const float2 gf0 = __bfloat1622float2(
-                  *reinterpret_cast<const __nv_bfloat162 *>(&g.x));
-              const float2 gf1 = __bfloat1622float2(
-                  *reinterpret_cast<const __nv_bfloat162 *>(&g.y));
-              x0 *= fast_sigmoid(gf0.x);
-              x1 *= fast_sigmoid(gf0.y);
-              x2 *= fast_sigmoid(gf1.x);
-              x3 *= fast_sigmoid(gf1.y);
-            }
-          }
-        };
-
-        float bmax = 0.0F;
-#pragma unroll 1
-        for (int q = 0; q < 4; ++q) {
-          float x0, x1, x2, x3;
-          load_scaled4(d0 + q * 4, x0, x1, x2, x3);
-          bmax = fmaxf(bmax, fmaxf(fmaxf(fabsf(x0), fabsf(x1)),
-                                   fmaxf(fabsf(x2), fabsf(x3))));
-        }
-
-        std::uint8_t e4m3_bits = 0U;
-        float inv_eff = 0.0F;
-        if (bmax > 0.0F) {
-          e4m3_bits = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(
-              bmax * INV_6_S2, __NV_SATFINITE, __NV_E4M3));
-          const float eff =
-              decode_e4m3_nonneg_scale_attn(e4m3_bits) * FIXED_S2;
-          if (eff > 0.0F) {
-            inv_eff = 1.0F / eff;
-          }
-        }
-        std::uint32_t w0 = 0U;
-        std::uint32_t w1 = 0U;
-#pragma unroll 1
-        for (int q = 0; q < 4; ++q) {
-          float x0, x1, x2, x3;
-          load_scaled4(d0 + q * 4, x0, x1, x2, x3);
-          const std::uint32_t b_lo = static_cast<std::uint8_t>(
-              __nv_cvt_float2_to_fp4x2(make_float2(x0 * inv_eff, x1 * inv_eff),
-                                       __NV_E2M1, cudaRoundNearest));
-          const std::uint32_t b_hi = static_cast<std::uint8_t>(
-              __nv_cvt_float2_to_fp4x2(make_float2(x2 * inv_eff, x3 * inv_eff),
-                                       __NV_E2M1, cudaRoundNearest));
-          const std::uint32_t pair16 = b_lo | (b_hi << 8);
-          if (q < 2) {
-            w0 |= pair16 << (q * 16);
-          } else {
-            w1 |= pair16 << ((q - 2) * 16);
-          }
-        }
-        if (local_row < q_tokens) {
-          *reinterpret_cast<uint2 *>(out_packed + flat_row * packed_stride +
-                                     head_packed_off + (d0 >> 1)) =
-              make_uint2(w0, w1);
-        }
-        sc_pair_u32 |= static_cast<std::uint32_t>(e4m3_bits) << (k * 8);
-      }
-
-      const std::uint32_t s0 =
-          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 0);
-      const std::uint32_t s1 =
-          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 1);
-      const std::uint32_t s2 =
-          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 2);
-      const std::uint32_t s3 =
-          __shfl_sync(0xFFFFFFFFU, sc_pair_u32, lane_grp_base + 3);
-      if (t == 0 && local_row < q_tokens) {
-        const std::uint32_t s_lo = s0 | (s1 << 16);
-        const std::uint32_t s_hi = s2 | (s3 << 16);
-        auto *sc_u2 = reinterpret_cast<uint2 *>(out_scales);
-        sc_u2[static_cast<std::size_t>(head) * rows_even + flat_row] =
-            make_uint2(s_lo, s_hi);
-        if ((total_rows & 1U) != 0U && flat_row + 1U == total_rows) {
-          sc_u2[static_cast<std::size_t>(head) * rows_even + total_rows] =
-              make_uint2(0U, 0U);
-        }
-        if (head == 0) {
-          out_row_scales[flat_row] = FIXED_S2;
-        }
-      }
+      *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
+          __floats2bfloat162_rn(v0, v1);
     }
-  } else {
-    auto emit_bf16_row = [&](int local_row, float factor, int row_slot) {
-      if (local_row >= q_tokens) {
-        return;
-      }
-      __nv_bfloat16 *dst = O + q_batch_off +
-                           static_cast<std::size_t>(local_row) * hidden_stride +
-                           head_off;
-      const __nv_bfloat16 *gate_row = nullptr;
-      if constexpr (GATE == GateMode::PER_ELEMENT) {
-        gate_row = gate_logits + q_batch_off +
-                   static_cast<std::size_t>(local_row) * hidden_stride +
-                   head_off;
-      }
-#pragma unroll
-      for (int n = 0; n < 16; ++n) {
-        const int d = n * 8 + t * 2;
-        const float2 p = __half22float2(
-            *reinterpret_cast<const __half2 *>(&o_h[n][row_slot]));
-        const float2 vs = *reinterpret_cast<const float2 *>(&v_head_sc[d]);
-        float v0 = p.x * (factor * vs.x);
-        float v1 = p.y * (factor * vs.y);
-        if constexpr (GATE == GateMode::PER_ELEMENT) {
-          const float2 g01 = __bfloat1622float2(
-              *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
-          v0 *= fast_sigmoid(g01.x);
-          v1 *= fast_sigmoid(g01.y);
-        }
-        *reinterpret_cast<__nv_bfloat162 *>(dst + d) =
-            __floats2bfloat162_rn(v0, v1);
-      }
-    };
-    emit_bf16_row(g_row0, factor0, 0);
-    emit_bf16_row(g_row1, factor1, 1);
-  }
+  };
+  emit_bf16_row(g_row0, factor0, 0);
+  emit_bf16_row(g_row1, factor1, 1);
 }
 
-template <GateMode GATE, bool CAUSAL, bool FUSED_NVFP4_OUT>
-void launch_fa2_sm120(
-    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *gate_logits,
-    __nv_bfloat16 *out_bf16, std::uint8_t *out_packed,
-    std::uint8_t *out_block_scales, float *out_row_scales,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, cudaStream_t stream) {
+template <GateMode GATE, bool CAUSAL>
+void launch_fa2_sm120(const __nv_bfloat16 *q_bf16,
+                      const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
+                      const AttentionWorkspace &ws, int batch, int q_tokens,
+                      int kv_tokens, int num_heads, int num_kv_heads,
+                      cudaStream_t stream) {
   const int gqa_ratio = num_heads / num_kv_heads;
   const dim3 grid(static_cast<unsigned>((q_tokens + 127) / 128),
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
   constexpr auto fn_aligned =
-      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, FUSED_NVFP4_OUT,
-                                            true>;
+      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, true>;
   constexpr auto fn_unaligned =
-      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, FUSED_NVFP4_OUT,
-                                            false>;
+      flash_attention_fp8_d128_sm120_kernel<GATE, CAUSAL, false>;
   ensure_max_shared_carveout<fn_aligned>();
   ensure_max_shared_carveout<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
     fn_aligned<<<grid, 256, 0, stream>>>(
         q_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, gate_logits, out_bf16,
-        out_packed, out_block_scales, out_row_scales, batch, q_tokens,
-        kv_tokens, num_heads, num_kv_heads, gqa_ratio);
+        q_tokens, kv_tokens, num_heads, num_kv_heads, gqa_ratio);
   } else {
     fn_unaligned<<<grid, 256, 0, stream>>>(
         q_bf16, ws.k_fp8, ws.k_sc, ws.v_fp8_t, ws.v_sc, gate_logits, out_bf16,
-        out_packed, out_block_scales, out_row_scales, batch, q_tokens,
-        kv_tokens, num_heads, num_kv_heads, gqa_ratio);
+        q_tokens, kv_tokens, num_heads, num_kv_heads, gqa_ratio);
   }
   check_cuda(cudaPeekAtLastError(), "Launch SM120 FP8 FlashAttention-2");
 }
@@ -990,11 +809,10 @@ template <>
 void flash_attention_d128_arch<GpuArch::SM120>(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
-    __nv_bfloat16 *out_bf16, std::uint8_t *out_packed,
-    std::uint8_t *out_block_scales, float *out_row_scales,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,
-    bool prequantized_kv, bool fused_nvfp4_out, cudaStream_t stream) {
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, bool prequantized_kv,
+    cudaStream_t stream) {
   if (causal && gate_mode != GateMode::NONE) {
     throw std::invalid_argument(
         "SM 120 FlashAttention-2 does not support causal + gated attention.");
@@ -1003,50 +821,18 @@ void flash_attention_d128_arch<GpuArch::SM120>(
     prequant_kv_fp8_arch<GpuArch::SM120>(k_bf16, v_bf16, ws, batch, kv_tokens,
                                          num_kv_heads, stream);
   }
-  if (fused_nvfp4_out) {
-    if (causal) {
-      launch_fa2_sm120<GateMode::NONE, true, true>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else if (gate_mode == GateMode::PER_ELEMENT) {
-      launch_fa2_sm120<GateMode::PER_ELEMENT, false, true>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else if (gate_mode == GateMode::PER_HEAD) {
-      launch_fa2_sm120<GateMode::PER_HEAD, false, true>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else {
-      launch_fa2_sm120<GateMode::NONE, false, true>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    }
+  if (causal) {
+    launch_fa2_sm120<GateMode::NONE, true>(
+        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+        num_heads, num_kv_heads, stream);
+  } else if (gate_mode == GateMode::PER_ELEMENT) {
+    launch_fa2_sm120<GateMode::PER_ELEMENT, false>(
+        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+        num_heads, num_kv_heads, stream);
   } else {
-    if (causal) {
-      launch_fa2_sm120<GateMode::NONE, true, false>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else if (gate_mode == GateMode::PER_ELEMENT) {
-      launch_fa2_sm120<GateMode::PER_ELEMENT, false, false>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else if (gate_mode == GateMode::PER_HEAD) {
-      launch_fa2_sm120<GateMode::PER_HEAD, false, false>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    } else {
-      launch_fa2_sm120<GateMode::NONE, false, false>(
-          q_bf16, gate_logits, out_bf16, out_packed, out_block_scales,
-          out_row_scales, ws, batch, q_tokens, kv_tokens, num_heads,
-          num_kv_heads, stream);
-    }
+    launch_fa2_sm120<GateMode::NONE, false>(
+        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
+        num_heads, num_kv_heads, stream);
   }
 }
 

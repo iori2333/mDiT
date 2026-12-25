@@ -2056,7 +2056,12 @@ void bf16_linear(cublasHandle_t blas, cudaStream_t stream,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "BF16 linear GEMM");
   if (bias != nullptr) {
-    add_bias_bf16(stream, output, bias, rows, out_features);
+    const std::size_t total =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(out_features);
+    const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+    add_bias_bf16_kernel<<<grid, THREADS, 0, stream>>>(output, bias, rows,
+                                                       out_features);
+    check_cuda(cudaPeekAtLastError(), "Launch add_bias_bf16_kernel");
   }
 }
 
@@ -2367,15 +2372,6 @@ void rmsnorm_modulate_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
   rmsnorm_modulate_bf16_kernel<<<rows, THREADS, 0, stream>>>(
       x, norm_weight, scale, shift, out, hidden_dim, eps);
   check_cuda(cudaPeekAtLastError(), "Launch rmsnorm_modulate_bf16_kernel");
-}
-
-void add_bias_bf16(cudaStream_t stream, __nv_bfloat16 *x,
-                   const __nv_bfloat16 *bias, int rows, int cols) {
-  const std::size_t total =
-      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-  add_bias_bf16_kernel<<<grid, THREADS, 0, stream>>>(x, bias, rows, cols);
-  check_cuda(cudaPeekAtLastError(), "Launch add_bias_bf16_kernel");
 }
 
 void gelu_tanh_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,

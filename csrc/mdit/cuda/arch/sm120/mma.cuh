@@ -8,65 +8,6 @@
 
 namespace mdit::gpu {
 
-// SM 120a (Blackwell GeForce) hardware E2M1x2 -> FP16x2 conversion (1 inst).
-__device__ __forceinline__ __half2 cvt_e2m1x2_to_f16x2(std::uint8_t packed2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint16_t raw16 = static_cast<std::uint16_t>(packed2);
-  std::uint32_t out_u32;
-  asm("{\n"
-      "  .reg .b8 tmp;\n"
-      "  cvt.u8.u16 tmp, %1;\n"
-      "  cvt.rn.f16x2.e2m1x2 %0, tmp;\n"
-      "}\n"
-      : "=r"(out_u32)
-      : "h"(raw16));
-  return *reinterpret_cast<const __half2 *>(&out_u32);
-#else
-  (void)packed2;
-  __trap();
-  return __half2{};
-#endif
-}
-
-// SM 120a hardware FP16x2 -> FP8 E4M3x2 (satfinite) conversion (1 inst).
-__device__ __forceinline__ std::uint16_t cvt_f16x2_to_e4m3x2(__half2 val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-  const std::uint32_t in_u32 = *reinterpret_cast<const std::uint32_t *>(&val);
-  std::uint16_t out_u16;
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out_u16) : "r"(in_u32));
-  return out_u16;
-#else
-  (void)val;
-  __trap();
-  return 0U;
-#endif
-}
-
-// Decode non-negative FP8 E4M3 scale byte (0..126) divided by 8.0 into half2:
-// shifting into FP16 bits [13:7] yields `e4m3 * 2^(-8)` exactly for normal and
-// subnormal E4M3; multiplying by 32.0 (2^5) produces `e4m3 * 2^(-3) = e4m3 / 8`
-// (range [0, 56.0], so `6.0 * scale_div8 <= 336.0 <= 448.0`, never overflowing
-// FP8 E4M3).
-__device__ __forceinline__ __half2
-decode_e4m3_scale_div8_h2(std::uint32_t e4m3_byte) {
-  const __half raw =
-      __ushort_as_half(static_cast<std::uint16_t>(e4m3_byte << 7));
-  const __half scaled = __hmul(raw, __ushort_as_half(0x5000U)); // 32.0 in FP16
-  return __half2half2(scaled);
-}
-
-// Decode non-negative FP8 E4M3 scale byte (0..126) divided by 256.0 into half2:
-// shifting into FP16 bits [13:7] yields `e4m3 * 2^(-8) = e4m3 / 256` directly
-// with zero arithmetic (range [0, 1.75], so `6.0 * scale <= 10.5` and with
-// `|A_fp8| <= 16.0`, every K=256 FP16 partial sum stays <= 43,008 < 65,504,
-// guaranteeing overflow-free FP8->FP16 Tensor Core accumulation).
-__device__ __forceinline__ __half2
-decode_e4m3_scale_div256_h2(std::uint32_t e4m3_byte) {
-  const __half raw =
-      __ushort_as_half(static_cast<std::uint16_t>(e4m3_byte << 7));
-  return __half2half2(raw);
-}
-
 // Single-word lane-interleaved SM 120a unpack:
 // `w01` packs 4 bytes = {b0_lo, b0_hi, b1_lo, b1_hi} for one lane's
 // k=0..15 (4 E2M1 nibbles -> b0) and k=16..31 (4 E2M1 nibbles -> b1).
@@ -118,22 +59,6 @@ __device__ __forceinline__ void decode_e2m1x8_lane_interleaved_to_fp8x4x2(
   b1 = 0U;
   __trap();
 #endif
-}
-
-// Unpack 4 E2M1 nibbles (low 16 bits of `packed4`) scaled by `scale_div8_h2`
-// into 4 packed FP8 E4M3 bytes (`uint32_t`) using SM 120a hardware converters.
-__device__ __forceinline__ std::uint32_t
-decode_e2m1x4_scaled_to_fp8x4(std::uint32_t packed4, __half2 scale_div8_h2) {
-  const __half2 h0 =
-      __hmul2(cvt_e2m1x2_to_f16x2(static_cast<std::uint8_t>(packed4 & 0xFFU)),
-              scale_div8_h2);
-  const __half2 h1 = __hmul2(
-      cvt_e2m1x2_to_f16x2(static_cast<std::uint8_t>((packed4 >> 8) & 0xFFU)),
-      scale_div8_h2);
-  const std::uint16_t lo = cvt_f16x2_to_e4m3x2(h0);
-  const std::uint16_t hi = cvt_f16x2_to_e4m3x2(h1);
-  return static_cast<std::uint32_t>(lo) |
-         (static_cast<std::uint32_t>(hi) << 16);
 }
 
 // SM 89+/120 FP8 E4M3 Tensor Core MMA (FP32 accumulate):

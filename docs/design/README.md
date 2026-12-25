@@ -101,9 +101,9 @@ mdit/
 │   │   │   ├── dit_ops.hpp / .cu      # RMSNorm/LayerNorm+AdaLN+Quant、RoPE、SwiGLU+Quant、Euler/CFG、Philox
 │   │   │   ├── vae_ops.hpp / .cu      # 2D NHWC Implicit-GEMM Conv、GroupNorm32、Wan RMSNorm、Unpatchify、Tile 羽化
 │   │   │   └── arch/
-│   │   │       ├── sm120/             # Blackwell SM120a (W4A4/W4A8-FP8/W4A16/W8A8 GEMM + FP8 FA2)
-│   │   │       ├── sm89/              # Ada Lovelace SM89 (W4A8-FP8/W4A16/W8A8 GEMM + FP8 FA2)
-│   │   │       └── sm86/              # Ampere SM86 (W4A8-INT8/W4A16/W8A16 GEMM + INT8 SageAttn / BF16 FA2)
+│   │   │       ├── sm120/             # Blackwell SM120a (W4A4/W4A8-FP8/W8A8 GEMM + FP8 FA2)
+│   │   │       ├── sm89/              # Ada Lovelace SM89 (W4A8-FP8/W8A8 GEMM + FP8 FA2)
+│   │   │       └── sm86/              # Ampere SM86 (W4A8-INT8/W8A16 GEMM + INT8 SageAttn / BF16 FA2)
 │   │   └── models/
 │   │       ├── weights_io.hpp / .cpp  # SafeTensors mmap、Pinned DMA 上传、LoRA 倒排索引
 │   │       ├── qwen3vl.hpp / .cpp     # Qwen3-VL-4B 文本编码器（可配置 tap 层与右填充掩码）

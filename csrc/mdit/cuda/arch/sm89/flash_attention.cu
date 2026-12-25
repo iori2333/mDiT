@@ -677,24 +677,8 @@ __global__ __launch_bounds__(256, 2) void flash_attention_fp8_d128_sm89_kernel(
       static_cast<std::size_t>(batch_idx) * q_tokens * hidden_stride;
   const float *v_head_sc =
       V_sc + static_cast<std::size_t>(batch_kv_head) * D;
-  float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
-  float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
-  if constexpr (GATE == GateMode::PER_HEAD) {
-    const std::size_t gate_batch_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * num_heads;
-    if (g_row0 < q_tokens) {
-      const float logit0 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row0) * num_heads + head]);
-      factor0 *= 2.0F * fast_sigmoid_sm89(logit0);
-    }
-    if (g_row1 < q_tokens) {
-      const float logit1 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row1) * num_heads + head]);
-      factor1 *= 2.0F * fast_sigmoid_sm89(logit1);
-    }
-  }
+  const float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
+  const float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
 
   auto emit_bf16_row = [&](int local_row, float factor, int row_slot) {
     if (local_row >= q_tokens) {
@@ -812,15 +796,10 @@ template <>
 void flash_attention_d128_arch<GpuArch::SM89>(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
-    __nv_bfloat16 *out_bf16, std::uint8_t * /*out_packed*/,
-    std::uint8_t * /*out_block_scales*/, float * /*out_row_scales*/,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,
-    bool prequantized_kv, bool fused_nvfp4_out, cudaStream_t stream) {
-  if (fused_nvfp4_out) {
-    throw std::invalid_argument(
-        "SM 89 does not support fused NVFP4 FlashAttention-2 output.");
-  }
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, bool prequantized_kv,
+    cudaStream_t stream) {
   if (causal && gate_mode != GateMode::NONE) {
     throw std::invalid_argument(
         "SM 89 FlashAttention-2 does not support causal + gated attention.");
@@ -835,10 +814,6 @@ void flash_attention_d128_arch<GpuArch::SM89>(
         num_heads, num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
     launch_fa2_sm89<GateMode::PER_ELEMENT, false>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream);
-  } else if (gate_mode == GateMode::PER_HEAD) {
-    launch_fa2_sm89<GateMode::PER_HEAD, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {

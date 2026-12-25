@@ -22,46 +22,6 @@ repack_e2m1x8_for_sm89(std::uint32_t w) {
          ((w & 0x00F00000U) << 4) | (w & 0xF0000000U);
 }
 
-// SM 89 (Ada) bit-exact software E2M1x2 -> FP16x2 conversion:
-// Placing each 4-bit E2M1 nibble `[s][e1][e0][m0]` into FP16 bit 15 (`s`) and
-// bits 11:9 (`e1 e0 m0`) yields exact IEEE FP16 `e2m1_val * 2^-14` for all 16
-// encodings (including subnormal 0.5 and +/-0.0). Multiplying by 2^14
-// (`0x74007400`) without FTZ recovers exact FP16 values in [-6.0, 6.0].
-__device__ __forceinline__ __half2
-cvt_e2m1x2_to_f16x2_sm89(std::uint8_t packed2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  const std::uint32_t p = static_cast<std::uint32_t>(packed2);
-  const std::uint32_t x = (p & 0x0FU) | ((p & 0xF0U) << 12);
-  const std::uint32_t h_sub =
-      ((x << 9) & 0x0E000E00U) | ((x << 12) & 0x80008000U);
-  const std::uint32_t scale_2p14 = 0x74007400U;
-  std::uint32_t out_u32;
-  asm("mul.rn.f16x2 %0, %1, %2;\n"
-      : "=r"(out_u32)
-      : "r"(h_sub), "r"(scale_2p14));
-  return *reinterpret_cast<const __half2 *>(&out_u32);
-#else
-  (void)packed2;
-  __trap();
-  return __half2{};
-#endif
-}
-
-// SM 89 hardware FP16x2 -> FP8 E4M3x2 (satfinite) conversion (1 inst).
-__device__ __forceinline__ std::uint16_t
-cvt_f16x2_to_e4m3x2_sm89(__half2 val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  const std::uint32_t in_u32 = *reinterpret_cast<const std::uint32_t *>(&val);
-  std::uint16_t out_u16;
-  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(out_u16) : "r"(in_u32));
-  return out_u16;
-#else
-  (void)val;
-  __trap();
-  return 0U;
-#endif
-}
-
 // Single-word lane-interleaved SM 89 unpack:
 // `w01` holds 8 E2M1 nibbles pre-permuted by `repack_e2m1x8_for_sm89` for one
 // lane's k=0..15 (4 nibbles -> b0) and k=16..31 (4 nibbles -> b1).

@@ -133,10 +133,6 @@ public:
   std::size_t bytes() const noexcept { return count_ * sizeof(T); }
   bool empty() const noexcept { return count_ == 0; }
 
-  BufferView view(cudaEvent_t ready = nullptr) noexcept {
-    return BufferView{device_, data_, bytes(), ready};
-  }
-
 private:
   DeviceId device_;
   T *data_;
@@ -304,10 +300,6 @@ public:
     }
   }
 
-  void wait_event(cudaEvent_t event) const {
-    check_cuda(cudaStreamWaitEvent(stream_, event, 0), "Wait on CUDA event");
-  }
-
   void synchronize() const {
     check_cuda(cudaStreamSynchronize(stream_), "Synchronize CUDA stream");
   }
@@ -357,11 +349,6 @@ public:
       (void)cublasDestroy(handle_);
       handle_ = nullptr;
     }
-  }
-
-  void set_stream(cudaStream_t stream) const {
-    check_cublas(cublasSetStream(handle_, stream),
-                 "Bind cuBLAS handle to stream");
   }
 
   DeviceId device() const noexcept { return device_; }

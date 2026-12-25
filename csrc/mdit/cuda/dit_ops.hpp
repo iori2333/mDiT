@@ -45,54 +45,6 @@ struct QuantizedActScratch {
   }
 };
 
-struct Fp8KvWorkspaceViews {
-  std::uint8_t *k_fp8 = nullptr;
-  float *k_sc = nullptr;
-  std::uint8_t *v_fp8_t = nullptr;
-  float *v_sc = nullptr;
-  int num_kv_tiles = 0;
-};
-
-inline Fp8KvWorkspaceViews slice_fp8_kv_workspace(std::byte *workspace,
-                                                  int kv_tokens,
-                                                  int num_kv_heads) noexcept {
-  constexpr std::size_t BC = 64;
-  constexpr std::size_t D = 128;
-  const int num_kv_tiles = (kv_tokens + 63) / 64;
-  const std::size_t tiles_x_heads = static_cast<std::size_t>(num_kv_tiles) *
-                                    static_cast<std::size_t>(num_kv_heads);
-  const std::size_t k_fp8_bytes = align_up_256(tiles_x_heads * BC * D);
-  const std::size_t k_sc_bytes =
-      align_up_256(tiles_x_heads * BC * sizeof(float));
-  const std::size_t v_fp8_bytes = align_up_256(tiles_x_heads * D * BC);
-
-  std::byte *ptr = workspace;
-  Fp8KvWorkspaceViews views;
-  views.k_fp8 = reinterpret_cast<std::uint8_t *>(ptr);
-  ptr += k_fp8_bytes;
-  views.k_sc = reinterpret_cast<float *>(ptr);
-  ptr += k_sc_bytes;
-  views.v_fp8_t = reinterpret_cast<std::uint8_t *>(ptr);
-  ptr += v_fp8_bytes;
-  views.v_sc = reinterpret_cast<float *>(ptr);
-  views.num_kv_tiles = num_kv_tiles;
-  return views;
-}
-
-inline std::size_t fp8_kv_workspace_bytes(int max_kv_tokens,
-                                          int num_kv_heads) noexcept {
-  constexpr std::size_t BC = 64;
-  constexpr std::size_t D = 128;
-  const std::size_t num_kv_tiles =
-      static_cast<std::size_t>((max_kv_tokens + 63) / 64);
-  const std::size_t tiles_x_heads =
-      num_kv_tiles * static_cast<std::size_t>(num_kv_heads);
-  return align_up_256(tiles_x_heads * BC * D) +
-         align_up_256(tiles_x_heads * BC * sizeof(float)) +
-         align_up_256(tiles_x_heads * D * BC) +
-         align_up_256(tiles_x_heads * D * sizeof(float));
-}
-
 QuantizedActScratch allocate_act_scratch(DeviceId device, ActFormat format,
                                          int max_rows, int max_cols);
 
@@ -218,10 +170,6 @@ void rmsnorm_modulate_bf16(cudaStream_t stream, const __nv_bfloat16 *x,
                            const __nv_bfloat16 *scale,
                            const __nv_bfloat16 *shift, __nv_bfloat16 *out,
                            int rows, int hidden_dim, float eps);
-
-// Add bias vector [cols] to [rows, cols] in-place.
-void add_bias_bf16(cudaStream_t stream, __nv_bfloat16 *x,
-                   const __nv_bfloat16 *bias, int rows, int cols);
 
 // Elementwise GELU(approximate="tanh") in-place on BF16.
 void gelu_tanh_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *x,

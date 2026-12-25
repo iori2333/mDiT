@@ -19,13 +19,6 @@ namespace mdit::gpu {
 
 // NVFP4 execution mode (`Nvfp4ActMode`) is declared in `cuda/arch_dispatch.hpp`.
 
-struct Nvfp4LinearWeightsView {
-  const std::uint8_t *packed;      // [output_features, input_features / 2]
-  const std::uint8_t *scales_e4m3; // [output_features, input_features / 16]
-  float scale_2;                   // per-tensor FP32 global scale
-  const __nv_bfloat16 *bias;       // [output_features], optional
-};
-
 // Opaque architecture-owned prepared NVFP4 weight handle.
 // Concrete storage layouts stay private to each `arch/smXX/` translation unit
 // (e.g. SM86 privately owns its W4A8 repacked buffers; SM120 can zero-copy move
@@ -106,13 +99,6 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
                  DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
                  int in_features, int out_features);
 
-  // W4A16 BF16 Tensor Core GEMM directly from standard NVFP4 weights (used for
-  // one-shot prompt K/V precomputation at initialization).
-  static void linear_w4a16(cudaStream_t stream, const __nv_bfloat16 *input,
-                           Nvfp4LinearWeightsView weights,
-                           __nv_bfloat16 *output, int rows, int in_features,
-                           int out_features);
-
   // Prequantized NVFP4 GEMM consuming `x_act` and arch-prepared weights.
   static void linear_prequantized(cudaStream_t stream, Nvfp4ActMode mode,
                                   QuantizedActView x_act,
@@ -149,40 +135,15 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
                                const std::uint8_t *w_fp8, float w_scale,
                                __nv_bfloat16 *output, int rows, int in_features,
                                int out_features);
-
-  // Whether `ARCH` supports fusing `bias + GELU_tanh + activation quantization`
-  // into the FFN up-projection GEMM epilogue for `mode`.
-  static bool supports_fused_ffn_gelu(Nvfp4ActMode mode) noexcept;
-
-  // Fused FFN up-projection: Y_act = quantize(gelu_tanh(X_act * W^T + bias)).
-  // Eliminates materializing the [rows, 16384] BF16 intermediate in DRAM.
-  static void linear_prequantized_gelu_quant(
-      cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
-      const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
-      QuantizedActView y_act, int rows, int in_features, int out_features);
 };
 
 // Runtime-dispatched wrappers (used outside hot block loops).
 ActFormat nvfp4_act_format(GpuArch arch, Nvfp4ActMode mode);
-bool nvfp4_supports_fused_ffn_gelu(GpuArch arch, Nvfp4ActMode mode) noexcept;
 
 Nvfp4PreparedWeight
 prepare_nvfp4_weight(DeviceId device, cudaStream_t stream, Nvfp4ActMode mode,
                      DeviceBuffer<std::uint8_t> &packed,
                      DeviceBuffer<std::uint8_t> &scales_e4m3, float scale_2,
-                     int in_features, int out_features);
-
-// Computes Y[rows, out_features] = X[rows, in_features] @ W^T + bias
-// directly from packed NVFP4 weights via W4A16 Tensor Cores.
-// Requires out_features % 16 == 0 and in_features % 16 == 0.
-void nvfp4_linear(cudaStream_t stream, const __nv_bfloat16 *input,
-                  Nvfp4LinearWeightsView weights, __nv_bfloat16 *output,
-                  int rows, int in_features, int out_features);
-
-// W8A8 FP8 E4M3 linear: Y[rows, out] = (X_fp8 * x_row_scales) @ (W_fp8 * w_scale)^T.
-void fp8_w8a8_linear(cudaStream_t stream, const std::uint8_t *x_fp8,
-                     const float *x_row_scales, const std::uint8_t *w_fp8,
-                     float w_scale, __nv_bfloat16 *output, int rows,
                      int in_features, int out_features);
 
 } // namespace mdit::gpu

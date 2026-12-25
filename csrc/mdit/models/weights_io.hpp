@@ -97,8 +97,6 @@ public:
   explicit LoraIndex(const std::vector<LoraSpec> &specs);
 
   bool empty() const { return entries_.empty(); }
-  std::size_t num_loras() const { return files_.size(); }
-  std::size_t matched_weight_count() const { return entries_.size(); }
 
   const std::vector<LoraEntry> *find(const std::string &canonical_key) const;
 

@@ -56,27 +56,19 @@ void quantize_f32_to_nvfp4(cudaStream_t stream, const float *src_f32,
                            std::uint8_t *dst_scales_e4m3, float *d_scale_2,
                            int rows, int cols);
 
-// Dequantize row-major NVFP4 -> FP32 or BF16 [rows, cols].
+// Dequantize row-major NVFP4 -> FP32 [rows, cols].
 void dequantize_nvfp4_to_f32(cudaStream_t stream,
                              const std::uint8_t *src_packed,
                              const std::uint8_t *src_scales_e4m3,
                              float scale_2, float *dst_f32, int rows, int cols);
 
-void dequantize_nvfp4_to_bf16(cudaStream_t stream,
-                              const std::uint8_t *src_packed,
-                              const std::uint8_t *src_scales_e4m3,
-                              float scale_2, __nv_bfloat16 *dst_bf16, int rows,
-                              int cols);
-
 // Dequantize FP8 E4M3 (per-tensor scale) -> FP32 [rows, cols].
 void dequantize_fp8_to_f32(cudaStream_t stream, const std::uint8_t *src_fp8,
                            float scale, float *dst_f32, std::size_t total);
 
-// Cast BF16 / F16 -> F32 and F32 -> BF16.
+// Cast BF16 -> F32 and F32 -> BF16.
 void cast_bf16_to_f32(cudaStream_t stream, const __nv_bfloat16 *src,
                       float *dst, std::size_t total);
-void cast_f16_to_f32(cudaStream_t stream, const void *src_f16, float *dst,
-                     std::size_t total);
 void cast_f32_to_bf16(cudaStream_t stream, const float *src,
                       __nv_bfloat16 *dst, std::size_t total);
 

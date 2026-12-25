@@ -74,7 +74,7 @@ template <auto KernelFn> void ensure_max_shared_carveout_sm86() {
 
 // ============================================================================
 // 1. SM86 Full-INT8 SageAttention (m16n8k32.s8.s8 + m16n8k32.u8.s8)
-//    Supports native GQA, batch >= 1, GateMode::{NONE, PER_HEAD, PER_ELEMENT},
+//    Supports native GQA, batch >= 1, GateMode::{NONE, PER_ELEMENT},
 //    CAUSAL masking, and kv_tokens <= q_tokens.
 //    `ws.v_sc` packs [v_sc | k_mean | v_mean], each [batch * num_kv_heads, 128].
 // ============================================================================
@@ -816,27 +816,8 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
   const int g_row1 = g_row0 + 8;
   const float inv_l0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
   const float inv_l1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
-  float gate0 = 1.0F;
-  float gate1 = 1.0F;
-  if constexpr (GATE == GateMode::PER_HEAD) {
-    const std::size_t gate_batch_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * num_heads;
-    if (g_row0 < q_tokens) {
-      const float logit0 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row0) * num_heads + head]);
-      gate0 = 2.0F * fast_sigmoid_sm86(logit0);
-    }
-    if (g_row1 < q_tokens) {
-      const float logit1 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row1) * num_heads + head]);
-      gate1 = 2.0F * fast_sigmoid_sm86(logit1);
-    }
-  }
 
-  auto emit_row = [&](int local_row, float inv_l, float head_gate,
-                      int row_slot) {
+  auto emit_row = [&](int local_row, float inv_l, int row_slot) {
     if (local_row >= q_tokens) {
       return;
     }
@@ -854,10 +835,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
                  s_epilogue_v[0][d + 0];
       float y1 = o_acc[n][row_slot * 2 + 1] * inv_l * s_epilogue_v[1][d + 1] +
                  s_epilogue_v[0][d + 1];
-      if constexpr (GATE == GateMode::PER_HEAD) {
-        y0 *= head_gate;
-        y1 *= head_gate;
-      } else if constexpr (GATE == GateMode::PER_ELEMENT) {
+      if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
         y0 *= fast_sigmoid_sm86(g01.x);
@@ -867,8 +845,8 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_sm86_kernel(
           __floats2bfloat162_rn(y0, y1);
     }
   };
-  emit_row(g_row0, inv_l0, gate0, 0);
-  emit_row(g_row1, inv_l1, gate1, 1);
+  emit_row(g_row0, inv_l0, 0);
+  emit_row(g_row1, inv_l1, 1);
 }
 
 // ============================================================================
@@ -1346,27 +1324,8 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
   const int g_row1 = g_row0 + 8;
   const float inv_l0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
   const float inv_l1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
-  float gate0 = 1.0F;
-  float gate1 = 1.0F;
-  if constexpr (GATE == GateMode::PER_HEAD) {
-    const std::size_t gate_batch_off =
-        static_cast<std::size_t>(ep_bz) * q_tokens * num_heads;
-    if (g_row0 < q_tokens) {
-      const float logit0 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row0) * num_heads + ep_by]);
-      gate0 = 2.0F * fast_sigmoid_sm86(logit0);
-    }
-    if (g_row1 < q_tokens) {
-      const float logit1 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row1) * num_heads + ep_by]);
-      gate1 = 2.0F * fast_sigmoid_sm86(logit1);
-    }
-  }
 
-  auto emit_row = [&](int local_row, float inv_l, float head_gate,
-                      int row_slot) {
+  auto emit_row = [&](int local_row, float inv_l, int row_slot) {
     if (local_row >= q_tokens) {
       return;
     }
@@ -1386,10 +1345,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
       float y1 = __int2float_rn(o_i32[n][row_slot * 2 + 1]) * inv_l *
                      s_epilogue_v[1][d + 1] +
                  s_epilogue_v[0][d + 1];
-      if constexpr (GATE == GateMode::PER_HEAD) {
-        y0 *= head_gate;
-        y1 *= head_gate;
-      } else if constexpr (GATE == GateMode::PER_ELEMENT) {
+      if constexpr (GATE == GateMode::PER_ELEMENT) {
         const float2 g01 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(gate_row + d));
         y0 *= fast_sigmoid_sm86(g01.x);
@@ -1399,14 +1355,14 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_sm86_kernel
           __floats2bfloat162_rn(y0, y1);
     }
   };
-  emit_row(g_row0, inv_l0, gate0, 0);
-  emit_row(g_row1, inv_l1, gate1, 1);
+  emit_row(g_row0, inv_l0, 0);
+  emit_row(g_row1, inv_l1, 1);
 }
 
 // ============================================================================
 // 2. SM86 Exact BF16->FP32 Tensor Core FlashAttention-2 (used for kv_tokens <
 //    256: Qwen3-VL prompts and Krea2 TxtFusion). Supports GQA, batch >= 1,
-//    GateMode::{NONE, PER_HEAD, PER_ELEMENT}, CAUSAL, and kv_tokens <= q_tokens.
+//    GateMode::{NONE, PER_ELEMENT}, CAUSAL, and kv_tokens <= q_tokens.
 // ============================================================================
 template <GateMode GATE, bool CAUSAL>
 __global__
@@ -1684,24 +1640,8 @@ __launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_sm86_kernel(
     __syncthreads();
   }
 
-  float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
-  float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
-  if constexpr (GATE == GateMode::PER_HEAD) {
-    const std::size_t gate_batch_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * num_heads;
-    if (g_row0 < q_tokens) {
-      const float logit0 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row0) * num_heads + head]);
-      factor0 *= 2.0F * fast_sigmoid_sm86(logit0);
-    }
-    if (g_row1 < q_tokens) {
-      const float logit1 = __bfloat162float(
-          gate_logits[gate_batch_off +
-                      static_cast<std::size_t>(g_row1) * num_heads + head]);
-      factor1 *= 2.0F * fast_sigmoid_sm86(logit1);
-    }
-  }
+  const float factor0 = (l0 > 0.0F) ? (1.0F / l0) : 0.0F;
+  const float factor1 = (l1 > 0.0F) ? (1.0F / l1) : 0.0F;
 
   auto emit_row = [&](int local_row, float factor, int row_slot) {
     if (local_row >= q_tokens) {
@@ -1863,15 +1803,10 @@ template <>
 void flash_attention_d128_arch<GpuArch::SM86>(
     const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *gate_logits,
-    __nv_bfloat16 *out_bf16, std::uint8_t * /*out_packed*/,
-    std::uint8_t * /*out_block_scales*/, float * /*out_row_scales*/,
-    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
-    int num_heads, int num_kv_heads, GateMode gate_mode, bool causal,
-    bool prequantized_kv, bool fused_nvfp4_out, cudaStream_t stream) {
-  if (fused_nvfp4_out) {
-    throw std::invalid_argument(
-        "SM 86 does not support fused NVFP4 FlashAttention-2 output.");
-  }
+    __nv_bfloat16 *out_bf16, const AttentionWorkspace &ws, int batch,
+    int q_tokens, int kv_tokens, int num_heads, int num_kv_heads,
+    GateMode gate_mode, bool causal, bool prequantized_kv,
+    cudaStream_t stream) {
   if (causal && gate_mode != GateMode::NONE) {
     throw std::invalid_argument(
         "SM 86 FlashAttention-2 does not support causal + gated attention.");
@@ -1886,10 +1821,6 @@ void flash_attention_d128_arch<GpuArch::SM86>(
           kv_tokens, num_heads, num_kv_heads, stream);
     } else if (gate_mode == GateMode::PER_ELEMENT) {
       launch_bf16_fa2_sm86<GateMode::PER_ELEMENT, false>(
-          q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, batch, q_tokens,
-          kv_tokens, num_heads, num_kv_heads, stream);
-    } else if (gate_mode == GateMode::PER_HEAD) {
-      launch_bf16_fa2_sm86<GateMode::PER_HEAD, false>(
           q_bf16, k_bf16, v_bf16, gate_logits, out_bf16, batch, q_tokens,
           kv_tokens, num_heads, num_kv_heads, stream);
     } else {
@@ -1911,10 +1842,6 @@ void flash_attention_d128_arch<GpuArch::SM86>(
                                            num_heads, num_kv_heads, stream);
   } else if (gate_mode == GateMode::PER_ELEMENT) {
     launch_sage_sm86<GateMode::PER_ELEMENT, false>(
-        q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
-        num_heads, num_kv_heads, stream);
-  } else if (gate_mode == GateMode::PER_HEAD) {
-    launch_sage_sm86<GateMode::PER_HEAD, false>(
         q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
         num_heads, num_kv_heads, stream);
   } else {

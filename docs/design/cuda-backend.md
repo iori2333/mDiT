@@ -30,10 +30,9 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 | --- | --- | --- | --- | --- | --- |
 | **`W4A4`** | NVFP4 (E2M1 + UE4M3 block16 + FP32 `scale_2`) | 动态 NVFP4 (`FIXED_S2=0.125`) | FP32 acc → BF16 | SM120 (RTX 5060 Ti): **289–325 TFLOPS** | SM120 DiT 平滑归一化后的输入投影（`q/k/v`、`mlp_in`/`gate`/`up`） |
 | **`W4A8-FP8`** | NVFP4（寄存器解包至 FP8） | 动态 per-row FP8 E4M3 | FP16 / FP32 acc → BF16 | SM120: **171–174 TFLOPS**（Compute SOL `85–86%`） | SM120 敏感输出投影（`attn_out`、`mlp_out`、`attn.gate`、`txtfusion`、`LoRA A`）；SM89 全 NVFP4 层 |
-| **`W4A8-INT8`** | NVFP4（加载期重排为 `Sm86RepackedW4A8`：`packed_w` + `mult_u8` + `smax_f32`） | 动态 per-row signed INT8（行宽按 128 填充以无分支 `cp.async.cg`） | `k=128` / `k=256` INT32 → FP32 提升 → BF16 | SM86 (RTX 3080): **163–173 TFLOPS**（融合 LoRA **168–170 TFLOPS**，Tensor Pipe `71–73%`，L2 `52–54%`，`0/0` spill） | SM86 全 NVFP4 层与 K-loop 融合 LoRA（相对 W4A16 SNR `28.9–33.1 dB`） |
+| **`W4A8-INT8`** | NVFP4（加载期重排为 `Sm86RepackedW4A8`：`packed_w` + `mult_u8` + `smax_f32`） | 动态 per-row signed INT8（行宽按 128 填充以无分支 `cp.async.cg`） | `k=128` / `k=256` INT32 → FP32 提升 → BF16 | SM86 (RTX 3080): **163–173 TFLOPS**（融合 LoRA **168–170 TFLOPS**，Tensor Pipe `71–73%`，L2 `52–54%`，`0/0` spill） | SM86 全 NVFP4 层与 K-loop 融合 LoRA（相对 BF16 反量化基准 SNR `28.9–33.1 dB`） |
 | **`W8A8`** | Row-major FP8 E4M3 + tensor scale | 动态 per-row FP8 E4M3 | FP32 acc → BF16 | SM89 / SM120 零重排、零权重精度损 | SM89/SM120 `Qwen3-VL-4B` 官方 `fp8_scaled` 权重 |
 | **`W8A16`** | Row-major FP8 E4M3 + tensor scale（零重排、零额外显存） | 原生 BF16 | FP32 acc → BF16 | SM86 (RTX 3080): `160×2560→9728` **0.18 ms**，相对 FP32 SNR **55.59 dB**，`0/0` spill | SM86 `Qwen3-VL-4B` 官方 `fp8_scaled` 权重 |
-| **`W4A16`** | 标准 NVFP4 | BF16 | FP32 acc → BF16 | — | 一次性 prompt 预处理 / 精度基准 |
 
 ### 2.2 SM120 vs SM89 vs SM86 底层指令实现
 - **SM120 (`arch/sm120/mma.cuh`)**：通过 inline PTX 直接调用 Blackwell 原生指令：

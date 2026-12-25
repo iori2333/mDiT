@@ -4,7 +4,6 @@
 #include "cuda/runtime.hpp"
 
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include <atomic>
@@ -39,290 +38,7 @@ template <auto KernelFn> void ensure_sm120_max_smem_carveout() {
 }
 
 // ============================================================================
-// 1. W4A16 BF16 Tensor Core GEMM (used for one-shot prompt K/V precomputation)
-// ============================================================================
-
-constexpr int W4A16_BM = 128;
-constexpr int W4A16_BN = 128;
-constexpr int W4A16_BK = 64;
-constexpr int W4A16_THREADS = 256;
-constexpr int W4A16_WARPS_M = 2;
-constexpr int W4A16_WARPS_N = 4;
-constexpr int W4A16_WARP_M_TILES = (W4A16_BM / W4A16_WARPS_M) / 16; // 4
-constexpr int W4A16_WARP_N_TILES = (W4A16_BN / W4A16_WARPS_N) / 8;  // 4
-constexpr int W4A16_K_TILES = W4A16_BK / 16;                        // 4
-constexpr int W4A16_CTA_GROUP_M = 8;
-
-__device__ __forceinline__ float
-decode_e4m3_to_eff_scale(std::uint32_t e4m3_byte, float scale_2_x_2p8) {
-  const std::uint16_t raw = static_cast<std::uint16_t>(e4m3_byte << 7);
-  return __half2float(__ushort_as_half(raw)) * scale_2_x_2p8;
-}
-
-__device__ __forceinline__ std::uint32_t
-decode_e2m1_pair_to_bf16x2_sm120(std::uint8_t pair, float eff_scale) {
-  const __half2 h2 = cvt_e2m1x2_to_f16x2(pair);
-  const float2 f2 = __half22float2(h2);
-  const __nv_bfloat162 bf2 =
-      __floats2bfloat162_rn(f2.x * eff_scale, f2.y * eff_scale);
-  return *reinterpret_cast<const std::uint32_t *>(&bf2);
-}
-
-template <bool HAS_BIAS, bool FULL_K64>
-__global__ __launch_bounds__(W4A16_THREADS, 2) void nvfp4_w4a16_sm120_kernel(
-    const __nv_bfloat16 *__restrict__ x,
-    const std::uint8_t *__restrict__ w_packed,
-    const std::uint8_t *__restrict__ w_scales, float scale_2_x_2p8,
-    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ y,
-    int rows, int in_features, int out_features) {
-  __shared__ alignas(16) uint4 s_a[2][W4A16_BM][8];
-  __shared__ alignas(16) uint4 s_b[2][W4A16_BN][2];
-  __shared__ std::uint32_t s_scales[2][W4A16_BN];
-
-  const int tiles_m = (rows + W4A16_BM - 1) / W4A16_BM;
-  const int tiles_n = (out_features + W4A16_BN - 1) / W4A16_BN;
-  const int linear_cta = static_cast<int>(blockIdx.x);
-  const int group_size = W4A16_CTA_GROUP_M * tiles_n;
-  const int group_id = linear_cta / group_size;
-  const int first_tile_m = group_id * W4A16_CTA_GROUP_M;
-  const int group_m = min(tiles_m - first_tile_m, W4A16_CTA_GROUP_M);
-  const int in_group = linear_cta % group_size;
-  const int tile_m = first_tile_m + (in_group % group_m);
-  const int tile_n = in_group / group_m;
-
-  const int block_m = tile_m * W4A16_BM;
-  const int block_n = tile_n * W4A16_BN;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp_id = tid >> 5;
-  const int lane_id = tid & 31;
-  const int warp_m = warp_id / W4A16_WARPS_N;
-  const int warp_n = warp_id % W4A16_WARPS_N;
-  const int warp_m_base = warp_m * (W4A16_WARP_M_TILES * 16);
-  const int warp_n_base = warp_n * (W4A16_WARP_N_TILES * 8);
-
-  const int group_in_warp = lane_id >> 2;
-  const int thread_in_group = lane_id & 3;
-  const std::uint32_t byte_shift = static_cast<std::uint32_t>(thread_in_group)
-                                   << 3;
-  const int ld_r_in_tile = lane_id & 15;
-  const int ld_c_in_tile = lane_id >> 4;
-
-  const std::size_t k_packed_stride = static_cast<std::size_t>(in_features) / 2;
-  const std::size_t k_scale_stride =
-      static_cast<std::size_t>(in_features) / NVFP4_BLOCK_SIZE;
-
-  const int a_col_chunk = tid & 7;
-  const int a_row_base = tid >> 3;
-  const int b_row = tid >> 1;
-  const int b_chunk = tid & 1;
-  const int b_swizzled = b_chunk ^ ((b_row >> 2) & 1);
-  const int g_b_row = block_n + b_row;
-
-  auto issue_stage_load = [&](int stage, int k_tile) {
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const int r = a_row_base + p * 32;
-      const int g_row = block_m + r;
-      const int g_col = k_tile + a_col_chunk * 8;
-      uint4 *dst = &s_a[stage][r][swizzle_chunk_16b(r, a_col_chunk)];
-      if constexpr (FULL_K64) {
-        if (g_row < rows) {
-          cp_async_cg_16(
-              dst, x + static_cast<std::size_t>(g_row) * in_features + g_col);
-        } else {
-          *dst = make_uint4(0U, 0U, 0U, 0U);
-        }
-      } else {
-        if (g_row < rows && g_col + 8 <= in_features) {
-          cp_async_cg_16(
-              dst, x + static_cast<std::size_t>(g_row) * in_features + g_col);
-        } else {
-          *dst = make_uint4(0U, 0U, 0U, 0U);
-        }
-      }
-    }
-
-    uint4 *b_dst = &s_b[stage][b_row][b_swizzled];
-    const int b_k_col = k_tile + b_chunk * 32;
-    if constexpr (FULL_K64) {
-      if (g_b_row < out_features) {
-        cp_async_cg_16(b_dst,
-                       w_packed +
-                           static_cast<std::size_t>(g_b_row) * k_packed_stride +
-                           (b_k_col >> 1));
-      } else {
-        *b_dst = make_uint4(0U, 0U, 0U, 0U);
-      }
-    } else {
-      uint4 val = make_uint4(0U, 0U, 0U, 0U);
-      if (g_b_row < out_features) {
-        const std::uint8_t *row_ptr =
-            w_packed + static_cast<std::size_t>(g_b_row) * k_packed_stride;
-        if (b_k_col + 16 <= in_features) {
-          const uint2 lo =
-              *reinterpret_cast<const uint2 *>(row_ptr + (b_k_col >> 1));
-          val.x = lo.x;
-          val.y = lo.y;
-        }
-        if (b_k_col + 32 <= in_features) {
-          const uint2 hi =
-              *reinterpret_cast<const uint2 *>(row_ptr + (b_k_col >> 1) + 8);
-          val.z = hi.x;
-          val.w = hi.y;
-        }
-      }
-      *b_dst = val;
-    }
-
-    if (tid < W4A16_BN) {
-      const int g_s_row = block_n + tid;
-      const int s_k_idx = k_tile / NVFP4_BLOCK_SIZE;
-      if constexpr (FULL_K64) {
-        if (g_s_row < out_features) {
-          s_scales[stage][tid] = *reinterpret_cast<const std::uint32_t *>(
-              w_scales + static_cast<std::size_t>(g_s_row) * k_scale_stride +
-              s_k_idx);
-        } else {
-          s_scales[stage][tid] = 0U;
-        }
-      } else {
-        std::uint32_t packed_s = 0U;
-        if (g_s_row < out_features) {
-          const std::uint8_t *s_ptr =
-              w_scales + static_cast<std::size_t>(g_s_row) * k_scale_stride;
-#pragma unroll
-          for (int ks = 0; ks < 4; ++ks) {
-            if (s_k_idx + ks < static_cast<int>(k_scale_stride)) {
-              packed_s |= static_cast<std::uint32_t>(s_ptr[s_k_idx + ks])
-                          << (ks * 8);
-            }
-          }
-        }
-        s_scales[stage][tid] = packed_s;
-      }
-    }
-    cp_async_commit();
-  };
-
-  const int num_k_tiles = (in_features + W4A16_BK - 1) / W4A16_BK;
-  float acc[W4A16_WARP_M_TILES][W4A16_WARP_N_TILES][4];
-#pragma unroll
-  for (int m = 0; m < W4A16_WARP_M_TILES; ++m) {
-#pragma unroll
-    for (int n = 0; n < W4A16_WARP_N_TILES; ++n) {
-      acc[m][n][0] = 0.0F;
-      acc[m][n][1] = 0.0F;
-      acc[m][n][2] = 0.0F;
-      acc[m][n][3] = 0.0F;
-    }
-  }
-
-  issue_stage_load(0, 0);
-
-  for (int kt = 0; kt < num_k_tiles; ++kt) {
-    const int cur = kt & 1;
-    const int nxt = cur ^ 1;
-    if (kt + 1 < num_k_tiles) {
-      issue_stage_load(nxt, (kt + 1) * W4A16_BK);
-      cp_async_wait<1>();
-    } else {
-      cp_async_wait<0>();
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int ks = 0; ks < W4A16_K_TILES; ++ks) {
-      std::uint32_t a_frag[W4A16_WARP_M_TILES][4];
-#pragma unroll
-      for (int mt = 0; mt < W4A16_WARP_M_TILES; ++mt) {
-        const int r = warp_m_base + mt * 16 + ld_r_in_tile;
-        const int c = swizzle_chunk_16b(r, ks * 2 + ld_c_in_tile);
-        ldmatrix_x4(a_frag[mt][0], a_frag[mt][1], a_frag[mt][2], a_frag[mt][3],
-                    &s_a[cur][r][c]);
-      }
-
-      const int b_chunk_idx = ks >> 1;
-      const int b_half = ks & 1;
-
-#pragma unroll
-      for (int nt = 0; nt < W4A16_WARP_N_TILES; ++nt) {
-        const int b_r = warp_n_base + nt * 8 + group_in_warp;
-        const int swizzled_c = b_chunk_idx ^ ((b_r >> 2) & 1);
-        const uint4 raw_b = s_b[cur][b_r][swizzled_c];
-        const std::uint32_t w0 = (b_half == 0) ? raw_b.x : raw_b.z;
-        const std::uint32_t w1 = (b_half == 0) ? raw_b.y : raw_b.w;
-
-        const std::uint32_t e4m3 = (s_scales[cur][b_r] >> (ks * 8)) & 0xFFU;
-        const float eff = decode_e4m3_to_eff_scale(e4m3, scale_2_x_2p8);
-
-        const std::uint32_t b0 = decode_e2m1_pair_to_bf16x2_sm120(
-            static_cast<std::uint8_t>((w0 >> byte_shift) & 0xFFU), eff);
-        const std::uint32_t b1 = decode_e2m1_pair_to_bf16x2_sm120(
-            static_cast<std::uint8_t>((w1 >> byte_shift) & 0xFFU), eff);
-
-#pragma unroll
-        for (int mt = 0; mt < W4A16_WARP_M_TILES; ++mt) {
-          mma_m16n8k16_bf16_f32(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2],
-                                acc[mt][nt][3], a_frag[mt][0], a_frag[mt][1],
-                                a_frag[mt][2], a_frag[mt][3], b0, b1);
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int nt = 0; nt < W4A16_WARP_N_TILES; ++nt) {
-    const int col = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
-    if (col >= out_features) {
-      continue;
-    }
-    __nv_bfloat162 b_vec{};
-    if constexpr (HAS_BIAS) {
-      b_vec = *reinterpret_cast<const __nv_bfloat162 *>(bias + col);
-    }
-#pragma unroll
-    for (int mt = 0; mt < W4A16_WARP_M_TILES; ++mt) {
-      const int row0 = block_m + warp_m_base + mt * 16 + group_in_warp;
-      const int row1 = row0 + 8;
-      if (row0 < rows) {
-        __nv_bfloat162 out0 =
-            __floats2bfloat162_rn(acc[mt][nt][0], acc[mt][nt][1]);
-        if constexpr (HAS_BIAS) {
-          out0 = __hadd2(out0, b_vec);
-        }
-        *reinterpret_cast<__nv_bfloat162 *>(
-            y + static_cast<std::size_t>(row0) * out_features + col) = out0;
-      }
-      if (row1 < rows) {
-        __nv_bfloat162 out1 =
-            __floats2bfloat162_rn(acc[mt][nt][2], acc[mt][nt][3]);
-        if constexpr (HAS_BIAS) {
-          out1 = __hadd2(out1, b_vec);
-        }
-        *reinterpret_cast<__nv_bfloat162 *>(
-            y + static_cast<std::size_t>(row1) * out_features + col) = out1;
-      }
-    }
-  }
-}
-
-__device__ __forceinline__ float gelu_tanh_f32_sm120(float x_raw) {
-  constexpr float SQRT_2_OVER_PI = 0.7978845608028654F;
-  constexpr float GELU_COEFF = 0.044715F;
-  constexpr float NEG_TWO_LOG2_E = -2.8853900817779268F;
-  const float x = __bfloat162float(__float2bfloat16(x_raw));
-  const float inner = SQRT_2_OVER_PI * (x + GELU_COEFF * x * x * x);
-  const float u = fmaxf(-10.0F, fminf(10.0F, inner));
-  float exp_term;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exp_term) : "f"(NEG_TWO_LOG2_E * u));
-  const float tanh_val = (1.0F - exp_term) / (1.0F + exp_term);
-  return 0.5F * x * (1.0F + tanh_val);
-}
-
-// ============================================================================
-// 2. W4A8 FP8 Tensor Core GEMM (ActFormat::FP8 x tiled lane-interleaved NVFP4)
+// 1. W4A8 FP8 Tensor Core GEMM (ActFormat::FP8 x tiled lane-interleaved NVFP4)
 //    4 warps (1 M x 4 N), BM=128, BN=64, BK=64, 3-stage cp.async.cg (~32 KiB
 //    SMEM -> 3 CTAs/SM, 167 regs/thread, zero spills). Load-time tiling into
 //    [N/64, K/64, 128] uint4 (lane-interleaved for single LDS.32 + zero-shift
@@ -1373,45 +1089,7 @@ __global__ void repack_nvfp4_w4a4_sm120_kernel(
   }
 }
 
-__device__ __forceinline__ float
-decode_e4m3_nonneg_scale_sm120(std::uint8_t bits) {
-  const std::uint16_t h_bits = static_cast<std::uint16_t>(bits) << 7;
-  return __half2float(__ushort_as_half(h_bits)) * 256.0F;
-}
-
-// Quantize one 16-element NVFP4 block held across 4 consecutive lanes (t=0..3),
-// with 4 values per lane: (v0, v1) from nt_lo and (v2, v3) from nt_hi.
-// Returns two packed E2M1x2 bytes: low byte = (v0,v1), high byte = (v2,v3),
-// plus `out_scale_e4m3`. Uses fixed global row_scale_2 = 1/8 (covering block
-// amax up to 6 * 448 / 8 = 336.0 with sub-milliscale resolution).
-__device__ __forceinline__ void
-quantize_block16_fixed_s2_sm120(float v0, float v1, float v2, float v3,
-                                std::uint8_t &out_b0, std::uint8_t &out_b1,
-                                std::uint8_t &out_scale_e4m3) {
-  constexpr float FIXED_S2 = 0.125F; // 1 / 8
-  constexpr float INV_6_S2 = 1.0F / (6.0F * FIXED_S2);
-  float bmax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-  bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFU, bmax, 1));
-  bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFU, bmax, 2));
-
-  std::uint8_t e4m3_bits = 0U;
-  float inv_eff = 0.0F;
-  if (bmax > 0.0F) {
-    e4m3_bits = static_cast<std::uint8_t>(
-        __nv_cvt_float_to_fp8(bmax * INV_6_S2, __NV_SATFINITE, __NV_E4M3));
-    const float eff = decode_e4m3_nonneg_scale_sm120(e4m3_bits) * FIXED_S2;
-    if (eff > 0.0F) {
-      inv_eff = 1.0F / eff;
-    }
-  }
-  out_scale_e4m3 = e4m3_bits;
-  out_b0 = static_cast<std::uint8_t>(__nv_cvt_float2_to_fp4x2(
-      make_float2(v0 * inv_eff, v1 * inv_eff), __NV_E2M1, cudaRoundNearest));
-  out_b1 = static_cast<std::uint8_t>(__nv_cvt_float2_to_fp4x2(
-      make_float2(v2 * inv_eff, v3 * inv_eff), __NV_E2M1, cudaRoundNearest));
-}
-
-template <bool HAS_BIAS, bool FULL_K128_N128, bool FUSED_GELU_NVFP4 = false>
+template <bool HAS_BIAS, bool FULL_K128_N128>
 __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_sm120_kernel(
     const std::uint8_t *__restrict__ x_packed,
     const std::uint8_t *__restrict__ x_scales,
@@ -1419,9 +1097,7 @@ __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_sm120_kernel(
     const std::uint8_t *__restrict__ w_packed,
     const std::uint8_t *__restrict__ w_scales, float w_scale_2,
     const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ y,
-    std::uint8_t *__restrict__ y_packed, std::uint8_t *__restrict__ y_scales,
-    float *__restrict__ y_row_scales, int rows, int in_features,
-    int out_features) {
+    int rows, int in_features, int out_features) {
   // 2 stages x (8 KiB A + 8 KiB B + 1.25 KiB sfa + 1.25 KiB sfb) = 37 KiB /
   // CTA. Padding each 16-row scale group from 16 to 20 uint2s (+32B = +8 banks)
   // eliminates all 2-way LDS.64 bank conflicts when reading sfa/sfb.
@@ -1766,170 +1442,52 @@ __global__ __launch_bounds__(W4A4_THREADS, 2) void nvfp4_w4a4_sm120_kernel(
   }
 
   // Epilogue: multiply by x_row_scale_2 * w_scale_2 and add optional bias.
-  if constexpr (FUSED_GELU_NVFP4) {
-    // Fused bias + GELU_tanh + NVFP4 block-16 quantization directly into
-    // k128-major output scales and row-major packed E2M1 output (no BF16
-    // intermediate in DRAM). Stage bias in dead SMEM (`s_sa`) and load row
-    // scales lazily per mt so epilogue stays within 128 registers (0 spills).
-    constexpr float FIXED_S2 = 0.125F;
-    auto *s_bias = reinterpret_cast<float *>(&s_sa[0][0][0]);
+  float row_scale0[W4A4_WARP_M_TILES];
+  float row_scale1[W4A4_WARP_M_TILES];
+#pragma unroll
+  for (int mt = 0; mt < W4A4_WARP_M_TILES; ++mt) {
+    const int row0 = block_m + warp_m_base + mt * 16 + group_in_warp;
+    const int row1 = row0 + 8;
+    row_scale0[mt] = (row0 < rows) ? (x_row_scales[row0] * w_scale_2) : 0.0F;
+    row_scale1[mt] = (row1 < rows) ? (x_row_scales[row1] * w_scale_2) : 0.0F;
+  }
+#pragma unroll
+  for (int nt = 0; nt < W4A4_WARP_N_TILES; ++nt) {
+    const int col = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
+    if (!FULL_K128_N128 && col >= out_features) {
+      continue;
+    }
+    float bias0 = 0.0F;
+    float bias1 = 0.0F;
     if constexpr (HAS_BIAS) {
-      __syncthreads();
-      if (tid < W4A4_BN) {
-        s_bias[tid] = __bfloat162float(bias[block_n + tid]);
-      }
-      __syncthreads();
+      const __nv_bfloat162 b_vec =
+          *reinterpret_cast<const __nv_bfloat162 *>(bias + col);
+      bias0 = __bfloat162float(__low2bfloat16(b_vec));
+      bias1 = __bfloat162float(__high2bfloat16(b_vec));
     }
-
-    const int lane_grp_base = lane_id & ~3;
-    const int col_base_in_cta = warp_n_base + thread_in_group * 2;
-    const std::size_t out_packed_stride =
-        static_cast<std::size_t>(out_features) / 2U;
-    const std::size_t col_packed_off =
-        static_cast<std::size_t>(block_n + warp_n_base) / 2U;
-
-    auto emit_fused_row = [&](int row, float rs, float a00, float a01,
-                              float a10, float a11, float a20, float a21,
-                              float a30, float a31) {
-      const float g00 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a00, rs, s_bias[col_base_in_cta + 0])
-                   : (a00 * rs));
-      const float g01 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a01, rs, s_bias[col_base_in_cta + 1])
-                   : (a01 * rs));
-      const float g10 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a10, rs, s_bias[col_base_in_cta + 8])
-                   : (a10 * rs));
-      const float g11 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a11, rs, s_bias[col_base_in_cta + 9])
-                   : (a11 * rs));
-      const float g20 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a20, rs, s_bias[col_base_in_cta + 16])
-                   : (a20 * rs));
-      const float g21 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a21, rs, s_bias[col_base_in_cta + 17])
-                   : (a21 * rs));
-      const float g30 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a30, rs, s_bias[col_base_in_cta + 24])
-                   : (a30 * rs));
-      const float g31 = gelu_tanh_f32_sm120(
-          HAS_BIAS ? __fmaf_rn(a31, rs, s_bias[col_base_in_cta + 25])
-                   : (a31 * rs));
-
-      std::uint8_t b0, b1, b2, b3, sc0, sc1;
-      quantize_block16_fixed_s2_sm120(g00, g01, g10, g11, b0, b1, sc0);
-      quantize_block16_fixed_s2_sm120(g20, g21, g30, g31, b2, b3, sc1);
-
-      const unsigned packed_lane =
-          static_cast<unsigned>(b0) | (static_cast<unsigned>(b1) << 8) |
-          (static_cast<unsigned>(b2) << 16) | (static_cast<unsigned>(b3) << 24);
-      const unsigned l0 = __shfl_sync(0xFFFFFFFFU, packed_lane, lane_grp_base);
-      const unsigned l1 =
-          __shfl_sync(0xFFFFFFFFU, packed_lane, lane_grp_base + 1);
-      const unsigned l2 =
-          __shfl_sync(0xFFFFFFFFU, packed_lane, lane_grp_base + 2);
-      const unsigned l3 =
-          __shfl_sync(0xFFFFFFFFU, packed_lane, lane_grp_base + 3);
-
-      if (thread_in_group == 0 && row < rows) {
-        // Transpose 4 lanes x 4 bytes into 4 contiguous 4-byte N-tile words.
-        const std::uint32_t w0 = (l0 & 0xFFU) | ((l1 & 0xFFU) << 8) |
-                                 ((l2 & 0xFFU) << 16) | ((l3 & 0xFFU) << 24);
-        const std::uint32_t w1 =
-            ((l0 >> 8) & 0xFFU) | (((l1 >> 8) & 0xFFU) << 8) |
-            (((l2 >> 8) & 0xFFU) << 16) | (((l3 >> 8) & 0xFFU) << 24);
-        const std::uint32_t w2 =
-            ((l0 >> 16) & 0xFFU) | (((l1 >> 16) & 0xFFU) << 8) |
-            (((l2 >> 16) & 0xFFU) << 16) | (((l3 >> 16) & 0xFFU) << 24);
-        const std::uint32_t w3 = (l0 >> 24) | ((l1 >> 24) << 8) |
-                                 ((l2 >> 24) << 16) | ((l3 >> 24) << 24);
-        *reinterpret_cast<uint4 *>(
-            y_packed + static_cast<std::size_t>(row) * out_packed_stride +
-            col_packed_off) = make_uint4(w0, w1, w2, w3);
-
-        const std::uint16_t sc_pair = static_cast<std::uint16_t>(sc0) |
-                                      (static_cast<std::uint16_t>(sc1) << 8);
-        const std::size_t sc_off =
-            (static_cast<std::size_t>(tile_n) * rows_even +
-             static_cast<std::size_t>(row)) *
-                8U +
-            static_cast<std::size_t>(warp_n) * 2U;
-        *reinterpret_cast<std::uint16_t *>(y_scales + sc_off) = sc_pair;
-        if ((rows & 1) != 0 && row + 1 == rows) {
-          const std::size_t pad_off =
-              (static_cast<std::size_t>(tile_n) * rows_even +
-               static_cast<std::size_t>(rows)) *
-                  8U +
-              static_cast<std::size_t>(warp_n) * 2U;
-          *reinterpret_cast<std::uint16_t *>(y_scales + pad_off) = 0U;
-        }
-        if (tile_n == 0 && warp_n == 0) {
-          y_row_scales[row] = FIXED_S2;
-        }
-      }
-    };
-
 #pragma unroll
     for (int mt = 0; mt < W4A4_WARP_M_TILES; ++mt) {
       const int row0 = block_m + warp_m_base + mt * 16 + group_in_warp;
       const int row1 = row0 + 8;
-      const float rs0 = (row0 < rows) ? (x_row_scales[row0] * w_scale_2) : 0.0F;
-      const float rs1 = (row1 < rows) ? (x_row_scales[row1] * w_scale_2) : 0.0F;
-      emit_fused_row(row0, rs0, acc[mt][0][0], acc[mt][0][1], acc[mt][1][0],
-                     acc[mt][1][1], acc[mt][2][0], acc[mt][2][1], acc[mt][3][0],
-                     acc[mt][3][1]);
-      emit_fused_row(row1, rs1, acc[mt][0][2], acc[mt][0][3], acc[mt][1][2],
-                     acc[mt][1][3], acc[mt][2][2], acc[mt][2][3], acc[mt][3][2],
-                     acc[mt][3][3]);
-    }
-  } else {
-    float row_scale0[W4A4_WARP_M_TILES];
-    float row_scale1[W4A4_WARP_M_TILES];
-#pragma unroll
-    for (int mt = 0; mt < W4A4_WARP_M_TILES; ++mt) {
-      const int row0 = block_m + warp_m_base + mt * 16 + group_in_warp;
-      const int row1 = row0 + 8;
-      row_scale0[mt] = (row0 < rows) ? (x_row_scales[row0] * w_scale_2) : 0.0F;
-      row_scale1[mt] = (row1 < rows) ? (x_row_scales[row1] * w_scale_2) : 0.0F;
-    }
-#pragma unroll
-    for (int nt = 0; nt < W4A4_WARP_N_TILES; ++nt) {
-      const int col = block_n + warp_n_base + nt * 8 + thread_in_group * 2;
-      if (!FULL_K128_N128 && col >= out_features) {
-        continue;
+      if (row0 < rows) {
+        const float rs0 = row_scale0[mt];
+        const float y0 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][0], rs0, bias0)
+                                  : (acc[mt][nt][0] * rs0);
+        const float y1 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][1], rs0, bias1)
+                                  : (acc[mt][nt][1] * rs0);
+        *reinterpret_cast<__nv_bfloat162 *>(
+            y + static_cast<std::size_t>(row0) * out_features + col) =
+            __floats2bfloat162_rn(y0, y1);
       }
-      float bias0 = 0.0F;
-      float bias1 = 0.0F;
-      if constexpr (HAS_BIAS) {
-        const __nv_bfloat162 b_vec =
-            *reinterpret_cast<const __nv_bfloat162 *>(bias + col);
-        bias0 = __bfloat162float(__low2bfloat16(b_vec));
-        bias1 = __bfloat162float(__high2bfloat16(b_vec));
-      }
-#pragma unroll
-      for (int mt = 0; mt < W4A4_WARP_M_TILES; ++mt) {
-        const int row0 = block_m + warp_m_base + mt * 16 + group_in_warp;
-        const int row1 = row0 + 8;
-        if (row0 < rows) {
-          const float rs0 = row_scale0[mt];
-          const float y0 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][0], rs0, bias0)
-                                    : (acc[mt][nt][0] * rs0);
-          const float y1 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][1], rs0, bias1)
-                                    : (acc[mt][nt][1] * rs0);
-          *reinterpret_cast<__nv_bfloat162 *>(
-              y + static_cast<std::size_t>(row0) * out_features + col) =
-              __floats2bfloat162_rn(y0, y1);
-        }
-        if (row1 < rows) {
-          const float rs1 = row_scale1[mt];
-          const float y2 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][2], rs1, bias0)
-                                    : (acc[mt][nt][2] * rs1);
-          const float y3 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][3], rs1, bias1)
-                                    : (acc[mt][nt][3] * rs1);
-          *reinterpret_cast<__nv_bfloat162 *>(
-              y + static_cast<std::size_t>(row1) * out_features + col) =
-              __floats2bfloat162_rn(y2, y3);
-        }
+      if (row1 < rows) {
+        const float rs1 = row_scale1[mt];
+        const float y2 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][2], rs1, bias0)
+                                  : (acc[mt][nt][2] * rs1);
+        const float y3 = HAS_BIAS ? __fmaf_rn(acc[mt][nt][3], rs1, bias1)
+                                  : (acc[mt][nt][3] * rs1);
+        *reinterpret_cast<__nv_bfloat162 *>(
+            y + static_cast<std::size_t>(row1) * out_features + col) =
+            __floats2bfloat162_rn(y2, y3);
       }
     }
   }
@@ -2520,41 +2078,6 @@ Nvfp4PreparedWeight Nvfp4ArchOps<GpuArch::SM120>::prepare_weight(
 }
 
 template <>
-void Nvfp4ArchOps<GpuArch::SM120>::linear_w4a16(cudaStream_t stream,
-                                                const __nv_bfloat16 *input,
-                                                Nvfp4LinearWeightsView weights,
-                                                __nv_bfloat16 *output, int rows,
-                                                int in_features,
-                                                int out_features) {
-  const int tiles_m = (rows + W4A16_BM - 1) / W4A16_BM;
-  const int tiles_n = (out_features + W4A16_BN - 1) / W4A16_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(W4A16_THREADS);
-  const float scale_2_x_2p8 = weights.scale_2 * 256.0F;
-  const bool has_bias = weights.bias != nullptr;
-  const bool full_k64 = (in_features % W4A16_BK) == 0;
-
-  if (has_bias && full_k64) {
-    nvfp4_w4a16_sm120_kernel<true, true><<<grid, block, 0, stream>>>(
-        input, weights.packed, weights.scales_e4m3, scale_2_x_2p8, weights.bias,
-        output, rows, in_features, out_features);
-  } else if (!has_bias && full_k64) {
-    nvfp4_w4a16_sm120_kernel<false, true><<<grid, block, 0, stream>>>(
-        input, weights.packed, weights.scales_e4m3, scale_2_x_2p8, nullptr,
-        output, rows, in_features, out_features);
-  } else if (has_bias) {
-    nvfp4_w4a16_sm120_kernel<true, false><<<grid, block, 0, stream>>>(
-        input, weights.packed, weights.scales_e4m3, scale_2_x_2p8, weights.bias,
-        output, rows, in_features, out_features);
-  } else {
-    nvfp4_w4a16_sm120_kernel<false, false><<<grid, block, 0, stream>>>(
-        input, weights.packed, weights.scales_e4m3, scale_2_x_2p8, nullptr,
-        output, rows, in_features, out_features);
-  }
-  check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a16_sm120_kernel");
-}
-
-template <>
 void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
     cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
     const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
@@ -2622,33 +2145,29 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized(
                                 ((out_features % W4A4_BN) == 0);
 
     if (has_bias && full_k128_n128) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a4_sm120_kernel<true, true, false>>();
-      nvfp4_w4a4_sm120_kernel<true, true, false><<<grid, block, 0, stream>>>(
+      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<true, true>>();
+      nvfp4_w4a4_sm120_kernel<true, true><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
-          w.scales_e4m3.data(), w.scale_2, bias, output, nullptr, nullptr,
-          nullptr, rows, in_features, out_features);
+          w.scales_e4m3.data(), w.scale_2, bias, output, rows, in_features,
+          out_features);
     } else if (!has_bias && full_k128_n128) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a4_sm120_kernel<false, true, false>>();
-      nvfp4_w4a4_sm120_kernel<false, true, false><<<grid, block, 0, stream>>>(
+      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<false, true>>();
+      nvfp4_w4a4_sm120_kernel<false, true><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
-          w.scales_e4m3.data(), w.scale_2, nullptr, output, nullptr, nullptr,
-          nullptr, rows, in_features, out_features);
+          w.scales_e4m3.data(), w.scale_2, nullptr, output, rows, in_features,
+          out_features);
     } else if (has_bias) {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a4_sm120_kernel<true, false, false>>();
-      nvfp4_w4a4_sm120_kernel<true, false, false><<<grid, block, 0, stream>>>(
+      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<true, false>>();
+      nvfp4_w4a4_sm120_kernel<true, false><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
-          w.scales_e4m3.data(), w.scale_2, bias, output, nullptr, nullptr,
-          nullptr, rows, in_features, out_features);
+          w.scales_e4m3.data(), w.scale_2, bias, output, rows, in_features,
+          out_features);
     } else {
-      ensure_sm120_max_smem_carveout<
-          nvfp4_w4a4_sm120_kernel<false, false, false>>();
-      nvfp4_w4a4_sm120_kernel<false, false, false><<<grid, block, 0, stream>>>(
+      ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<false, false>>();
+      nvfp4_w4a4_sm120_kernel<false, false><<<grid, block, 0, stream>>>(
           x_packed, x_scales, x_act.row_scales, w.packed.data(),
-          w.scales_e4m3.data(), w.scale_2, nullptr, output, nullptr, nullptr,
-          nullptr, rows, in_features, out_features);
+          w.scales_e4m3.data(), w.scale_2, nullptr, output, rows, in_features,
+          out_features);
     }
     check_cuda(cudaPeekAtLastError(), "Launch nvfp4_w4a4_sm120_kernel");
     return;
@@ -2786,56 +2305,6 @@ void Nvfp4ArchOps<GpuArch::SM120>::linear_fp8_w8a16(
     int /*out_features*/) {
   throw std::invalid_argument(
       "SM 120 has native FP8 Tensor Cores; use linear_fp8_w8a8.");
-}
-
-template <>
-bool Nvfp4ArchOps<GpuArch::SM120>::supports_fused_ffn_gelu(
-    Nvfp4ActMode mode) noexcept {
-  // On SM 120, W4A8 pure-FP16-acc 4-CTA/SM GEMMs (~170-174 TF) + memory-bound
-  // gelu_tanh_quantize_16384 (0.88 ms) beat fused per-K64 promotion (~140 TF)
-  // by ~1.9 ms/layer (~185 ms/clip). Keep fused GELU+NVFP4 for W4A4.
-  return mode == Nvfp4ActMode::W4A4;
-}
-
-template <>
-void Nvfp4ArchOps<GpuArch::SM120>::linear_prequantized_gelu_quant(
-    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
-    const Nvfp4PreparedWeight &weights, const __nv_bfloat16 *bias,
-    QuantizedActView y_act, int rows, int in_features, int out_features) {
-  const auto &w = *static_cast<const Sm120Nvfp4Weight *>(weights.payload());
-  if (mode != Nvfp4ActMode::W4A4 || (in_features % W4A4_BK) != 0 ||
-      (out_features % W4A4_BN) != 0) {
-    throw std::invalid_argument(
-        "SM 120 fused FFN GELU+NVFP4 requires W4A4 with K,N % 128 == 0.");
-  }
-  if (!w.tiled_w4a4) {
-    throw std::logic_error(
-        "SM 120 fused FFN GELU+NVFP4 requires tiled W4A4 weights.");
-  }
-  const auto *x_packed = static_cast<const std::uint8_t *>(x_act.data);
-  const auto *x_scales = static_cast<const std::uint8_t *>(x_act.block_scales);
-  auto *y_packed = static_cast<std::uint8_t *>(y_act.data);
-  auto *y_scales = static_cast<std::uint8_t *>(y_act.block_scales);
-  const int tiles_m = (rows + W4A4_BM - 1) / W4A4_BM;
-  const int tiles_n = out_features / W4A4_BN;
-  const dim3 grid(static_cast<unsigned int>(tiles_m * tiles_n));
-  const dim3 block(W4A4_THREADS);
-  if (bias != nullptr) {
-    ensure_sm120_max_smem_carveout<nvfp4_w4a4_sm120_kernel<true, true, true>>();
-    nvfp4_w4a4_sm120_kernel<true, true, true><<<grid, block, 0, stream>>>(
-        x_packed, x_scales, x_act.row_scales, w.packed.data(),
-        w.scales_e4m3.data(), w.scale_2, bias, nullptr, y_packed, y_scales,
-        y_act.row_scales, rows, in_features, out_features);
-  } else {
-    ensure_sm120_max_smem_carveout<
-        nvfp4_w4a4_sm120_kernel<false, true, true>>();
-    nvfp4_w4a4_sm120_kernel<false, true, true><<<grid, block, 0, stream>>>(
-        x_packed, x_scales, x_act.row_scales, w.packed.data(),
-        w.scales_e4m3.data(), w.scale_2, nullptr, nullptr, y_packed, y_scales,
-        y_act.row_scales, rows, in_features, out_features);
-  }
-  check_cuda(cudaPeekAtLastError(),
-             "Launch nvfp4_w4a4_sm120_kernel (fused GELU+NVFP4)");
 }
 
 } // namespace mdit::gpu
