@@ -8,11 +8,11 @@ source "${SCRIPT_DIR}/../_common.sh"
 
 mdit_resolve_bin "${REPO_ROOT}"
 
-REQUEST_FILE="${REQUEST_FILE:-${SCRIPT_DIR}/request.json}"
+REQUEST_FILE="${REQUEST_FILE:-${SCRIPT_DIR}/request_t2i.json}"
 DEVICE="${DEVICE:-0}"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
 RESIDENCY="${RESIDENCY:-stage_partitioned}"
-OUTPUT="${OUTPUT:-${REPO_ROOT}/output/flux3_klein.png}"
+OUTPUT="${OUTPUT:-${REPO_ROOT}/output/flux3_klein_t2i.png}"
 
 PROMPT="${PROMPT:-}"
 WIDTH="${WIDTH:-}"
@@ -20,6 +20,8 @@ HEIGHT="${HEIGHT:-}"
 STEPS="${STEPS:-}"
 SEED="${SEED:-}"
 ALPHA="${ALPHA:-}"
+VAE_TILE_SIZE="${VAE_TILE_SIZE:-}"
+VAE_TILE_OVERLAP="${VAE_TILE_OVERLAP:-}"
 USE_CUDA_GRAPH="${USE_CUDA_GRAPH:-}"
 
 DRY_RUN=0
@@ -32,7 +34,7 @@ for arg in "$@"; do
   fi
 done
 
-if [[ "${DRY_RUN}" == "0" && "${REQUEST_FILE}" == "${SCRIPT_DIR}/request.json" ]]; then
+if [[ "${DRY_RUN}" == "0" && "${REQUEST_FILE}" == "${SCRIPT_DIR}/request_t2i.json" ]]; then
   if ! MODELS_DIR="${MODELS_DIR}" "${SCRIPT_DIR}/download.sh" --check >/dev/null; then
     echo "error: required weights for flux3_klein/t2i are missing in '${MODELS_DIR}'." >&2
     echo "       Run: MODELS_DIR=${MODELS_DIR} ./recipes/flux3_klein/download.sh" >&2
@@ -55,6 +57,8 @@ CMD=(
 [[ -n "${STEPS}" ]] && CMD+=(--set "steps=${STEPS}")
 [[ -n "${SEED}" ]] && CMD+=(--set "seed=${SEED}")
 [[ -n "${ALPHA}" ]] && CMD+=(--set "alpha=${ALPHA}")
+[[ -n "${VAE_TILE_SIZE}" ]] && CMD+=(--set "vae_tile_size=${VAE_TILE_SIZE}")
+[[ -n "${VAE_TILE_OVERLAP}" ]] && CMD+=(--set "vae_tile_overlap=${VAE_TILE_OVERLAP}")
 [[ -n "${USE_CUDA_GRAPH}" ]] && CMD+=(--set "use_cuda_graph=${USE_CUDA_GRAPH}")
 
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then

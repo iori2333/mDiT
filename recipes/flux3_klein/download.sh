@@ -19,10 +19,10 @@ usage() {
   cat <<'EOF'
 Usage: ./recipes/flux3_klein/download.sh [OPTIONS] [MODELS_DIR]
 
-Download official weights for the `flux3_klein/t2i` recipe:
+Download official shared weights for FLUX.3 Klein (`flux3_klein/t2i` and `flux3_klein/i2i`):
   - text_encoders/qwen3vl_4b_fp8_scaled.safetensors       (~5.24 GB, Comfy-Org/Qwen3-VL)
   - diffusion_models/flux3-image-klein-nvfp4.safetensors  (~5.28 GB, black-forest-labs/flux-3-image-klein-comfy)
-  - vae/flux2-vae.safetensors                             (~336 MB,  black-forest-labs/flux-3-image-klein-comfy)
+  - vae/flux2-vae.safetensors                             (~336 MB,  black-forest-labs/flux-3-image-klein-comfy, encoder + decoder)
 
 Note:
   `black-forest-labs/flux-3-image-klein-comfy` is a gated Hugging Face repository.
@@ -79,7 +79,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[flux3_klein/t2i] models_dir=${MODELS_DIR}"
+echo "[flux3_klein] models_dir=${MODELS_DIR}"
 
 mdit_fetch_hf_file \
   "Comfy-Org/Qwen3-VL" \
@@ -103,13 +103,13 @@ mdit_fetch_hf_file \
 
 if [[ "${CHECK_ONLY}" == "1" ]]; then
   if [[ "${MISSING_COUNT}" -gt 0 ]]; then
-    echo "[flux3_klein/t2i] ${MISSING_COUNT} required weight file(s) missing. Run ./recipes/flux3_klein/download.sh" >&2
+    echo "[flux3_klein] ${MISSING_COUNT} required weight file(s) missing. Run ./recipes/flux3_klein/download.sh" >&2
     exit 1
   fi
-  echo "[flux3_klein/t2i] all required weights present."
+  echo "[flux3_klein] all required weights present."
   exit 0
 fi
 
 if [[ "${DRY_RUN}" == "0" ]]; then
-  echo "[flux3_klein/t2i] weights ready in ${MODELS_DIR}"
+  echo "[flux3_klein] weights ready in ${MODELS_DIR}"
 fi

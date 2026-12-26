@@ -1,13 +1,13 @@
 # mdit
 
-A single-binary static C++20/CUDA + Rust text-to-image inference engine with an embedded React + TypeScript + Sass studio UI. Zero Python, PyTorch, or CUTLASS runtime dependencies.
+A single-binary static C++20/CUDA + Rust text-to-image and image-to-image inference engine with an embedded React + TypeScript + Sass studio UI. Zero Python, PyTorch, or CUTLASS runtime dependencies.
 
 ## Highlights
 
 - **Single Executable**: Compiles into a standalone `mdit` binary bundling static C++/CUDA kernels, all built-in recipes, the Axum HTTP/SSE server, the embedded Web UI, and gzip-compressed Qwen tokenizer assets.
-- **Multi-Arch CUDA Backend**: Unified architecture precision policy across SM120 Blackwell (`W4A4` / `W4A8-FP8` hybrid NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), SM89 Ada Lovelace (`W4A8-FP8` NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), and SM86 Ampere (`W4A8-INT8` `BK=128` zero-SMEM-B NVFP4 GEMM + `W8A16` bit-exact FP8→BF16 GEMM + `BR=128` direct-INT32 Full-INT8 SageAttention & short-seq BF16→FP32 FA2), plus K-loop fused multi-LoRA, static CUDA Graphs, and 2D NHWC Implicit-GEMM tiled VAE decoders (`Wan2.1 VAE` and `FLUX.2 Full VAE`).
+- **Multi-Arch CUDA Backend**: Unified architecture precision policy across SM120 Blackwell (`W4A4` / `W4A8-FP8` hybrid NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), SM89 Ada Lovelace (`W4A8-FP8` NVFP4 GEMM, `W8A8` FP8 GEMM, FP8→FP16 GQA FA2), and SM86 Ampere (`W4A8-INT8` `BK=128` zero-SMEM-B NVFP4 GEMM + `W8A16` bit-exact FP8→BF16 GEMM + fused Q/K RoPE `BR=128` direct-INT32 Full-INT8 SageAttention & short-seq BF16→FP32 FA2), plus K-loop fused multi-LoRA, single parameterized static CUDA Graphs, and 2D NHWC Implicit-GEMM tiled VAE encoders & decoders (`Wan2.1 VAE` and `FLUX.2 Full VAE`, BF16/FP16 templated).
 - **Compile-Time GPU Arch Selection**: Default builds bundle all supported GPU architectures (`sm86` + `sm89` + `sm120`) and all static recipes into one multi-arch binary via `cxx` (zero hand-written C ABI); single-arch builds remain selectable via Cargo features (`sm86`, `sm89`, `sm120`).
-- **Dynamic Recipe Registry & Schema-Driven UI**: `mdit serve` starts immediately without preloading weights; each recipe declares its own `model_schema`, `request_schema`, and `pipeline_spec`, and the Web UI renders controls dynamically, scans local `models/`, embeds PNG/JPEG metadata, and validates drag-and-drop Request JSON files.
+- **Dynamic Recipe Registry & Schema-Driven UI**: `mdit serve` starts immediately without preloading weights; each recipe declares its own `model_schema`, `request_schema` (including `image` and multi-reference `image_list` upload/gallery widgets), and `pipeline_spec`, and the Web UI renders controls dynamically, scans local `models/`, embeds PNG/JPEG metadata, and validates drag-and-drop Request JSON files.
 - **Cooperative GPU Cancellation**: Cancelling an active request, disconnecting SSE, switching/unloading a recipe, or sending `SIGINT` (`Ctrl+C`) cleanly interrupts running CUDA loops at the next step/tile boundary and releases VRAM.
 
 ## Supported Recipes
@@ -15,7 +15,9 @@ A single-binary static C++20/CUDA + Rust text-to-image inference engine with an 
 | Recipe ID | Pipeline & Precision | Default | Recipe Scripts |
 | --- | --- | --- | --- |
 | **`krea2/t2i`** | Qwen3-VL-4B (12-tap, SM89/120 W8A8 FP8 · SM86 W8A16) + Krea 2 DiT (SM120 Hybrid W4A4/W4A8-FP8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + SageAttn) + Wan2.1 2D VAE | `3840×2160`, 8 steps | [`recipes/krea2/`](recipes/krea2/README.md) |
+| **`krea2/i2i`** | Wan2.1 2D Tiled VAE Encoder/Decoder + Qwen3-VL-4B + Krea 2 DiT (`sdedit` Rectified Flow repaint & native `index_timestep_zero` reference mode, single parameterized CUDA Graph) | `1024×1024`, 8 steps (`denoise=0.75`) | [`recipes/krea2/`](recipes/krea2/README.md) |
 | **`flux3_klein/t2i`** | Qwen3-VL-4B (8-tap right-pad, SM89/120 W8A8 FP8 · SM86 W8A16) + FLUX.3 Klein Flow-Map DiT (SM120 Hybrid W4A4/W4A8-FP8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + SageAttn + official BF16 blocks) + FLUX.2 512ch VAE | `1024×1024`, 16 steps (no CFG) | [`recipes/flux3_klein/`](recipes/flux3_klein/README.md) |
+| **`flux3_klein/i2i`** | FLUX.2 512ch Tiled VAE Encoder/Decoder + Qwen3-VL-4B + FLUX.3 Klein native multi-reference DiT (1–10 `<ref_image_N>` refs via `image_cond` early blocks + 3-span joint blocks + 4D RoPE, single CUDA Graph) | `1024×1024`, 16 steps (no CFG) | [`recipes/flux3_klein/`](recipes/flux3_klein/README.md) |
 
 ## Supported GPU Architectures & Unified Precision Policy
 
@@ -25,7 +27,7 @@ All target GPU architectures consume the exact same checkpoint files (ComfyUI NV
 | --- | --- | --- | --- | --- |
 | **SM120 (Blackwell, RTX 50xx)** | `W4A4` / `W4A8-FP8` Hybrid | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | RTX 5060 Ti 16 GB: Krea 2 4K **`~81 s`** denoise; FLUX.3 1K **`5.32–5.48 s`** denoise |
 | **SM89 (Ada Lovelace, RTX 40xx)** | `W4A8-FP8` / `W4A8-FP8` | `W8A8-FP8` (FP32 acc) | FP8→FP16 FA2 | Native Ada FP8 Tensor Core GEMM & FA2 |
-| **SM86 (Ampere, RTX 30xx)** | `W4A8-INT8` (`BK=128`, `163–173 TFLOPS`) | `W8A16` (bit-exact FP8→BF16 TC) | Full-INT8 SageAttention (`kv≥256`, `169–179 TFLOPS`) / BF16→FP32 FA2 (`kv<256`) | RTX 3080 20 GB: Krea 2 4K **`~81 s`** denoise, FHD **`12.93 s`**; FLUX.3 1K **`5.04–5.05 s`** denoise (`5.92 s` `dit_resident`) |
+| **SM86 (Ampere, RTX 30xx)** | `W4A8-INT8` (`BK=128`, `74–75% TC SOL`) | `W8A16` (bit-exact FP8→BF16 TC) | Fused Q/K-RoPE Full-INT8 SageAttention (`kv≥256`, `br128` ≤65536 / FP32-acc `d128` >65536) / BF16→FP32 FA2 (`kv<256`) | RTX 3080 20 GB (`stage_partitioned`): FLUX.3 T2I 1K **`4.88 s`** denoise / `0.15 s` VAE dec, 2K **`26.88 s`**; FLUX.3 I2I 1K **`10.56 s`** denoise, 2K **`36.47 s`**; Krea 2 T2I 1K **`5.99 s`**, 2K **`31.43 s`**, 4K `3840×2160` **`9.64 s/it`** (`0.89 s` VAE dec) |
 
 ## Prerequisites
 
@@ -53,33 +55,32 @@ Optional build-time environment variables:
 
 ## Usage
 
-### 0. Download Weights & Launch via Recipe Scripts (Recommended)
+### 0. Download Weights & Run CLI Recipes (Recommended)
 
-Browse [`recipes/README.md`](recipes/README.md) for per-recipe weight downloaders, server/CLI launch scripts, env overrides, and `--dry-run` support:
+Browse [`recipes/README.md`](recipes/README.md) for per-model weight downloaders, one-shot CLI generation scripts (`generate_t2i.sh` / `generate_i2i.sh`), env overrides, and `--dry-run` support:
 
 ```bash
-# Download official weights for a recipe into ./models (uses hf CLI with curl fallback)
+# Download official shared weights into ./models (covers both T2I and I2I per model)
 ./recipes/krea2/download.sh
 ./recipes/flux3_klein/download.sh
 
-# Launch HTTP/SSE server + embedded Web UI with the recipe preloaded
-./recipes/krea2/serve.sh
-./recipes/flux3_klein/serve.sh
+# Run one-shot CLI generation directly (T2I or I2I)
+./recipes/krea2/generate_t2i.sh
+INPUT_IMAGE=output/krea2_t2i.png ./recipes/krea2/generate_i2i.sh
 
-# Or run one-shot CLI generation directly
-./recipes/krea2/generate.sh
-./recipes/flux3_klein/generate.sh
+./recipes/flux3_klein/generate_t2i.sh
+REF_IMAGES=output/flux3_klein_t2i.png ./recipes/flux3_klein/generate_i2i.sh
 ```
 
 ### 1. Start the Server & Embedded Web UI Directly
 
 ```bash
-# Instant startup — select and load any compiled recipe dynamically in the browser
+# Instant startup — select and switch any compiled T2I/I2I recipe dynamically in the browser
 ./target/release/mdit serve --open
 
 # Optional flags: --host 127.0.0.1 --port 8080 --models-dir models --output-dir output --device 0
 # Optional pre-load at startup (with optional --residency override):
-./target/release/mdit serve --preload-request recipes/flux3_klein/request.json --residency dit_resident --open
+./target/release/mdit serve --preload-request recipes/flux3_klein/request_t2i.json --residency dit_resident --open
 ```
 
 In the Web UI, open **Model Config** (or drop a Request JSON directly onto the page) to pick models/LoRAs, load or switch recipes, preview the live static pipeline graph, stream per-step SSE progress, cancel in-flight jobs, inspect embedded image metadata, and zoom/copy/save-as/delete generated images.
@@ -88,10 +89,10 @@ In the Web UI, open **Model Config** (or drop a Request JSON directly onto the p
 
 ```bash
 # FLUX.3 Klein 1K (16 steps, no CFG)
-./target/release/mdit generate -r examples/flux3_klein_request.example.json -o output/flux3_1k.png
+./target/release/mdit generate -r examples/flux3_klein_t2i_request.example.json -o output/flux3_1k.png
 
 # Krea 2 Turbo (override any recipe parameter with --set key=value)
-./target/release/mdit generate -r examples/krea2_request.example.json \
+./target/release/mdit generate -r examples/krea2_t2i_request.example.json \
   --set width=1024 --set height=576 --set steps=4 -o output/krea2_fast.png
 ```
 
@@ -112,8 +113,10 @@ In the Web UI, open **Model Config** (or drop a Request JSON directly onto the p
 
 Requests bind a registered `recipe`, its `residency` policy (`stage_partitioned` / `dit_resident` / `all_resident`), `models`, and recipe-defined `params`. See:
 
-- [examples/flux3_klein_request.example.json](examples/flux3_klein_request.example.json)
-- [examples/krea2_request.example.json](examples/krea2_request.example.json)
+- [examples/flux3_klein_t2i_request.example.json](examples/flux3_klein_t2i_request.example.json)
+- [examples/flux3_klein_i2i_request.example.json](examples/flux3_klein_i2i_request.example.json)
+- [examples/krea2_t2i_request.example.json](examples/krea2_t2i_request.example.json)
+- [examples/krea2_i2i_request.example.json](examples/krea2_i2i_request.example.json)
 
 ## HTTP / SSE API
 
@@ -133,8 +136,10 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 - [CUDA Backend & Multi-Arch Kernels](docs/design/cuda-backend.md) — SM120/SM89/SM86 dispatch & unified precision policy, NVFP4/FP8 Tensor Core GEMM, K-loop multi-LoRA, FP8 FA2 / INT8 SageAttention, fused DiT/VAE ops, and ComfyUI weight I/O
 - [Runtime, HTTP/SSE Serving & Web UI](docs/design/runtime-serving.md) — `cxx` FFI boundaries, SM120/SM89/SM86 precision labels, dynamic recipe registry, residency modes, cooperative GPU cancellation, metadata, and schema-driven SPA
 - [Workflow: `krea2/t2i`](docs/design/workflows/krea2-t2i.md) — Krea 2 Turbo 4K pipeline and SM120/SM86 benchmarks
+- [Workflow: `krea2/i2i`](docs/design/workflows/krea2-i2i.md) — Krea 2 Turbo Image-to-Image (Wan2.1 VAE Encoder, SDEdit & `index_timestep_zero`, SM86 benchmarks)
 - [Workflow: `flux3_klein/t2i`](docs/design/workflows/flux3-klein-t2i.md) — FLUX.3 Klein Flow-Map pipeline, precision ablation, static parameterized CUDA Graph, and SM120/SM86 benchmarks
-- [Launch Recipes](recipes/README.md) — Per-recipe `download.sh`, `serve.sh`, `generate.sh`, and default `request.json`
+- [Workflow: `flux3_klein/i2i`](docs/design/workflows/flux3-klein-i2i.md) — FLUX.3 Klein native multi-reference editing (`FLUX.2` VAE Encoder, `image_cond` 3-span DiT, 4D RoPE, `nsys` optimizations & SM86 benchmarks)
+- [Recipe Scripts](recipes/README.md) — Per-model `download.sh`, `generate_t2i.sh`, `generate_i2i.sh`, and default `request_*.json`
 
 ## Repository Layout
 
@@ -145,7 +150,7 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 │   └── mdit-recipes/       # Per-family static recipes (krea2, flux3_klein) and cxx bridges
 ├── src/                    # Rust CLI, Axum HTTP/SSE server, recipe registry, exporter, tokenizer
 ├── web/                    # Schema-driven React + TypeScript + Sass frontend
-├── recipes/                # Per-recipe download, serve, and generate scripts + manifests
+├── recipes/                # Per-model download & T2I/I2I CLI generation scripts + manifests
 ├── examples/               # Sample Request JSON files
 └── docs/design/            # Modular architecture and workflow design documents
 ```

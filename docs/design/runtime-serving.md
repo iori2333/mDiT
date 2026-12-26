@@ -12,8 +12,8 @@
   - `query_device_arch(device_id)`：返回 GPU Compute Capability（`120` / `89` / `86`），驱动 `arch_precision_labels(arch)`（`src/recipes/mod.rs`）统一生成 `mdit info` 精度策略输出、GEMM benchmark 默认模式与前端管线精度标签。
   - `quantize_bf16_to_nvfp4(...)`：供 `mdit export` 调用的 GPU 量化原语。
   - `bench_nvfp4_gemm(...)`：供 `mdit bench-gemm` 使用（SM120 默认 `w4a4`，SM89/SM86 默认 `w4a8`）。
-- **`src/ffi/krea2_t2i.rs` ↔ `csrc/mdit-recipes/krea2/t2i_bridge.{hpp,cpp}`**。
-- **`src/ffi/flux3_klein_t2i.rs` ↔ `csrc/mdit-recipes/flux3_klein/t2i_bridge.{hpp,cpp}`**。
+- **`src/ffi/krea2.rs` ↔ `csrc/mdit-recipes/krea2/bridge.{hpp,cpp}`**（统一桥接 `krea2/t2i` 与 `krea2/i2i`）。
+- **`src/ffi/flux3_klein.rs` ↔ `csrc/mdit-recipes/flux3_klein/bridge.{hpp,cpp}`**（统一桥接 `flux3_klein/t2i` 与 `flux3_klein/i2i`）。
 
 C++ 侧通过 `cxx::UniquePtr<...>` 管理 Recipe 生命周期（Drop 时同步流并立即释放 GPU 显存），通过 `ProgressSink` / `CancelFlag` 回调与 Rust 异步运行时通信。
 

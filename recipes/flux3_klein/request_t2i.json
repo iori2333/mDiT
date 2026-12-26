@@ -11,7 +11,7 @@
     "alpha": 16.0,
     "seed": 42,
     "vae_tile_size": 128,
-    "vae_tile_overlap": 8,
+    "vae_tile_overlap": 16,
     "use_cuda_graph": true,
     "image_format": "png",
     "png_compress": 1

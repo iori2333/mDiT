@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "recipe": "flux3_klein/i2i",
+  "residency": "dit_resident",
+  "models": {},
+  "params": {
+    "reference_images": [],
+    "prompt": "In <ref_image_0>, re-render the scene under dramatic golden sunset studio lighting with crisp warm rim highlights while preserving the exact subject identity and composition",
+    "width": 1024,
+    "height": 1024,
+    "steps": 16,
+    "alpha": 16.0,
+    "denoise": 1.0,
+    "seed": 42,
+    "ref_megapixels": 1.0,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 16,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

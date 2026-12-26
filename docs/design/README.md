@@ -1,6 +1,6 @@
 # mdit 设计文档总览
 
-> **定位**：单二进制静态 C++20/CUDA + Rust 文生图推理引擎，内置 React + TypeScript + Sass Web Studio，零 Python、PyTorch 或 CUTLASS 运行时依赖。
+> **定位**：单二进制静态 C++20/CUDA + Rust 文生图与图生图推理引擎，内置 React + TypeScript + Sass Web Studio，零 Python、PyTorch 或 CUTLASS 运行时依赖。
 
 ## 1. 文档导航
 
@@ -9,10 +9,12 @@
 | 分类 | 文档 | 覆盖内容 |
 | --- | --- | --- |
 | **总览** | [README.md](./README.md)（本文） | 三层静态架构、真实目录布局、单二进制构建链路与扩展指南 |
-| **核心模块** | [cuda-backend.md](./cuda-backend.md) | SM120 / SM89 / SM86 编译期分派与统一精度策略、NVFP4 (`W4A4`/`W4A8-FP8`/`W4A8-INT8`) 与 FP8 (`W8A8`/`W8A16`) GEMM、FP8 FA2 / INT8 SageAttention、融合 DiT/VAE 算子与 ComfyUI 权重 I/O |
-| **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、显存驻留策略、协作式 GPU 取消、Axum HTTP/SSE 服务、内嵌元数据与 Schema 驱动前端 |
+| **核心模块** | [cuda-backend.md](./cuda-backend.md) | SM120 / SM89 / SM86 编译期分派与统一精度策略、NVFP4 (`W4A4`/`W4A8-FP8`/`W4A8-INT8`) 与 FP8 (`W8A8`/`W8A16`) GEMM、FP8 FA2 / 融合 RoPE INT8 SageAttention、融合 DiT/VAE 编解码算子与 ComfyUI 权重 I/O |
+| **核心模块** | [runtime-serving.md](./runtime-serving.md) | `cxx` FFI 边界、动态 Recipe 注册表、安全图像输入加载、显存驻留策略、协作式 GPU 取消、Axum HTTP/SSE 服务、内嵌元数据与 Schema 驱动前端 |
 | **工作流** | [workflows/krea2-t2i.md](./workflows/krea2-t2i.md) | `krea2/t2i`：Qwen3-VL-4B (12-tap) + Krea 2 DiT + Wan2.1 2D VAE（SM120 / SM86 原生 4K 与 FHD 实测） |
+| **工作流** | [workflows/krea2-i2i.md](./workflows/krea2-i2i.md) | `krea2/i2i`：Wan2.1 2D VAE 编解码 + Krea 2 SDEdit / `index_timestep_zero` 参考模式与 SM86 实测优化 |
 | **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + 原生 BF16) + FLUX.2 512ch VAE（SM120 / SM86 实测与精度消融） |
+| **工作流** | [workflows/flux3-klein-i2i.md](./workflows/flux3-klein-i2i.md) | `flux3_klein/i2i`：FLUX.2 512ch VAE 编解码 + 原生多参考图 `image_cond` 3-span DiT + 4D RoPE 与 `nsys` 剖析优化 |
 
 ---
 
@@ -83,12 +85,14 @@ mdit/
 ├── README.md                          # 用户快速上手与构建指南
 ├── AGENTS.md                          # 工程规范与剖析验证准则
 ├── docs/design/                       # 模块化设计文档（本目录）
-├── recipes/                           # 各 Recipe 下载脚本、服务/CLI 启动脚本与默认 Request JSON
-│   ├── krea2/                         # download.sh / serve.sh / generate.sh / request.json
-│   └── flux3_klein/                   # download.sh / serve.sh / generate.sh / request.json
+├── recipes/                           # 按模型族组织的下载脚本、T2I/I2I CLI 生成脚本与默认 Request JSON
+│   ├── krea2/                         # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
+│   └── flux3_klein/                   # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
 ├── examples/
-│   ├── krea2_request.example.json     # krea2/t2i 请求示例
-│   └── flux3_klein_request.example.json # flux3_klein/t2i 请求示例
+│   ├── krea2_t2i_request.example.json       # krea2/t2i 请求示例
+│   ├── krea2_i2i_request.example.json       # krea2/i2i 请求示例
+│   ├── flux3_klein_t2i_request.example.json # flux3_klein/t2i 请求示例
+│   └── flux3_klein_i2i_request.example.json # flux3_klein/i2i 请求示例
 ├── csrc/
 │   ├── CMakeLists.txt                 # 静态库 mdit_core 与全部 mdit_recipe_*（按架构门控 CUDA 内核）
 │   ├── mdit/
@@ -115,16 +119,17 @@ mdit/
 │   │       ├── wan_vae.hpp / .cpp     # Wan2.1 2D 折叠分块 VAE
 │   │       └── flux2_vae.hpp / .cpp   # FLUX.2 512ch ComfyUI LDM 分块 VAE
 │   └── mdit-recipes/
-│       ├── krea2/                     # t2i.{hpp,cpp} + t2i_bridge.{hpp,cpp}
-│       └── flux3_klein/               # t2i.{hpp,cpp} + t2i_bridge.{hpp,cpp}
+│       ├── krea2/                     # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
+│       └── flux3_klein/               # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
 ├── src/
 │   ├── main.rs                        # CLI 入口（info / export / generate / serve / bench-gemm）
-│   ├── server.rs                      # Axum HTTP/SSE 服务、队列调度、协作取消、路径安全
+│   ├── server.rs                      # Axum HTTP/SSE 服务、64MB I2I 请求体、队列调度、协作取消、路径安全
 │   ├── request.rs                     # Request JSON 解析、models/ 扫描与路径收敛校验
+│   ├── image_input.rs                 # 安全图像输入解码（data URL / output:<filename> / CLI 路径）与 Lanczos3 缩放
 │   ├── image_meta.rs                  # PNG tEXt/iTXt 与 JPEG COM/EXIF 元数据读写
 │   ├── export.rs                      # GPU 加速 ComfyUI NVFP4 SafeTensors 导出器
 │   ├── tokenizer.rs                   # 内嵌 Gzip Qwen ByteLevel BPE（支持 Krea2 与 FLUX.3 模板）
-│   ├── ffi/                           # cxx 桥接声明（core / krea2_t2i / flux3_klein_t2i）
+│   ├── ffi/                           # cxx 桥接声明（core / krea2 / flux3_klein）
 │   └── recipes/                       # RegisteredRecipe / LoadedRecipe 注册与各 Recipe Schema
 └── web/                               # Schema 驱动 React + TypeScript + Sass 前端（Vitest 单测）
 ```

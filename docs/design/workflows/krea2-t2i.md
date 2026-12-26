@@ -1,7 +1,7 @@
 # 工作流设计：`krea2/t2i`（Krea 2 Turbo 4K 文生图）
 
 > **Recipe ID**：`krea2/t2i`  
-> **核心代码**：[krea2_dit.hpp](../../../csrc/mdit/models/krea2_dit.hpp) · [wan_vae.hpp](../../../csrc/mdit/models/wan_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/krea2/t2i.cpp) · [t2i.rs](../../../src/recipes/krea2/t2i.rs) · [示例请求](../../../examples/krea2_request.example.json)
+> **核心代码**：[krea2_dit.hpp](../../../csrc/mdit/models/krea2_dit.hpp) · [wan_vae.hpp](../../../csrc/mdit/models/wan_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/krea2/t2i.cpp) · [t2i.rs](../../../src/recipes/krea2/t2i.rs) · [示例请求](../../../examples/krea2_t2i_request.example.json)
 
 ---
 
@@ -57,15 +57,18 @@ flowchart LR
 | **冷启动端到端（含加载 + PNG）** | `259.14 s` | **`92.10 s`**（`load=6.83 s`） | **2.81×** |
 | **热态 `dit_resident` 端到端（+PNG）** | — | **`~84.7 s`** | **3.06×** |
 
-### 4.2 RTX 3080 20 GB (SM86) 实测
+### 4.2 RTX 3080 20 GB (SM86) 多尺度实测
 
-| 场景 | 分辨率 | CFG | Text Encode | DiT Load | DiT 8 步去噪 | VAE Decode | 引擎冷启动总计 |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Fast + CFG | `1024×576` | `cfg=3.0` | `47.5 ms` | `1.25 s` | **`6.91 s`** (`0.86 s/it`) | `0.15 s` | **`9.26 s`** |
-| FHD | `1920×1088` | `cfg=1.0` | `28.0 ms` | `1.25 s` | **`12.93 s`** (`1.62 s/it`) | `0.36 s` | **`15.48 s`** |
-| 原生 4K | `3840×2160` | `cfg=1.0` | `27.9 ms` | `1.70 s` | **`81.45 s`** (`10.18 s/it`) | `1.10 s` | **`85.26 s`** |
+测试配置：`stage_partitioned` 冷启动，`vae_tile_size=128`，`use_cuda_graph=true`（SM86 Roofline 优化后）：
 
-> FHD 对照精确 BF16-FA2 参考图（`16.52 s` 去噪）：`BK=128` W4A8-INT8 GEMM 与 `BR=128` 直累 INT32 SageAttention 合计带来 **+27.8%** 去噪提速（相对首版 SM86 基线 `14.69 s` 提速 **+13.6%**；原生 4K 从 `94.32 s` 降至 **`81.45 s`**，提速 **+15.8%**，单步 `10.18 s/it` 逼近 RTX 5060 Ti SM120 的 `10.12 s/it`），视觉细节一致（FHD 相对 BF16-FA2 PSNR `25.04 dB`，MAE `7.45/255`）。
+| 场景 | 分辨率 | 步数 / CFG | Text Encode | DiT 去噪 | VAE Decode | 引擎冷启动总计 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1K 1:1 | `1024×1024` | `8s`, `cfg=1.0` | `28 ms` | **`5.99 s`** (`0.75 s/it`) | **`0.08 s`** | **`8.28 s`** |
+| 2K 1:1 | `2048×2048` | `8s`, `cfg=1.0` | `28 ms` | **`31.43 s`** (`3.93 s/it`) | **`0.67 s`** | **`34.35 s`** |
+| 原生 4K 16:9 | `3840×2160` | `4s`, `cfg=1.0` | `28.2 ms` | **`38.54 s`** (`9.64 s/it`) | **`0.89 s`** | **`41.68 s`** |
+| 超长上下文 4K 1:1 | `4096×4096` (`T>65536`) | `4s`, `cfg=1.0` | `28.2 ms` | **`132.22 s`** (`33.05 s/it`) | **`1.84 s`** | **`136.40 s`** |
+
+> `4096×4096` 时序列总长 `T > 65536`，`launch_sage_sm86` 自动切换至 0-spill FP32 累加器 `d128` 路径规避 INT32 溢出，1K / 2K / 4K 全尺度均无伪影、无接缝。原生 `3840×2160` 单步降至 **`9.64 s/it`**（已超越 RTX 5060 Ti SM120 的 `10.12 s/it`），Wan2.1 4K VAE 解码耗时降至 **`0.89 s`**。
 
 ### 4.3 4K 三档显存驻留峰值（16 GB WDDM 可用净显存 ~13.0 GB；RTX 3080 20 GB 三档均可安全常驻）
 

@@ -30,7 +30,7 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 | --- | --- | --- | --- | --- | --- |
 | **`W4A4`** | NVFP4 (E2M1 + UE4M3 block16 + FP32 `scale_2`) | 动态 NVFP4 (`FIXED_S2=0.125`) | FP32 acc → BF16 | SM120 (RTX 5060 Ti): **289–325 TFLOPS** | SM120 DiT 平滑归一化后的输入投影（`q/k/v`、`mlp_in`/`gate`/`up`） |
 | **`W4A8-FP8`** | NVFP4（寄存器解包至 FP8） | 动态 per-row FP8 E4M3 | FP16 / FP32 acc → BF16 | SM120: **171–174 TFLOPS**（Compute SOL `85–86%`） | SM120 敏感输出投影（`attn_out`、`mlp_out`、`attn.gate`、`txtfusion`、`LoRA A`）；SM89 全 NVFP4 层 |
-| **`W4A8-INT8`** | NVFP4（加载期重排为 `Sm86RepackedW4A8`：`packed_w` + `mult_u8` + `smax_f32`） | 动态 per-row signed INT8（行宽按 128 填充以无分支 `cp.async.cg`） | `k=128` / `k=256` INT32 → FP32 提升 → BF16 | SM86 (RTX 3080): **163–173 TFLOPS**（融合 LoRA **168–170 TFLOPS**，Tensor Pipe `71–73%`，L2 `52–54%`，`0/0` spill） | SM86 全 NVFP4 层与 K-loop 融合 LoRA（相对 BF16 反量化基准 SNR `28.9–33.1 dB`） |
+| **`W4A8-INT8`** | NVFP4（加载期重排为 `Sm86RepackedW4A8`：`packed_w` + `mult_u8` + `smax_f32`） | 动态 per-row signed INT8（行宽按 128 填充以无分支 `cp.async.cg`） | `k=128` / `k=256` INT32 → FP32 提升 → BF16 | SM86 (RTX 3080): 生产 `ncu` Tensor Pipe **`74.1%–75.1%`**（独立微基准 `196.7 TOPS` / `76.2% TC SOL`，`0/0` spill） | SM86 全 NVFP4 层与 K-loop 融合 LoRA（相对 BF16 反量化基准 SNR `28.9–33.1 dB`） |
 | **`W8A8`** | Row-major FP8 E4M3 + tensor scale | 动态 per-row FP8 E4M3 | FP32 acc → BF16 | SM89 / SM120 零重排、零权重精度损 | SM89/SM120 `Qwen3-VL-4B` 官方 `fp8_scaled` 权重 |
 | **`W8A16`** | Row-major FP8 E4M3 + tensor scale（零重排、零额外显存） | 原生 BF16 | FP32 acc → BF16 | SM86 (RTX 3080): `160×2560→9728` **0.18 ms**，相对 FP32 SNR **55.59 dB**，`0/0` spill | SM86 `Qwen3-VL-4B` 官方 `fp8_scaled` 权重 |
 
@@ -41,7 +41,7 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
   - `cvt.rn.f16x2.e2m1x2` / `cvt.rn.satfinite.e2m1x2.f32`
 - **SM89 (`arch/sm89/mma.cuh`)**：基于 Ada 原生 `m16n8k32` FP8 MMA，将 NVFP4 权重的 E2M1 nibble 与 UE4M3 block16 scale 在寄存器内向量化解包为 E4M3 FP8（`W4A8-FP8`），兼顾显存压缩与 Ada 峰值 FP8 Tensor Core 吞吐。
 - **SM86 (`arch/sm86/mma.cuh`, `arch/sm86/nvfp4_linear.cu`)**：Ampere 缺乏硬件 FP4/FP8 Tensor Core，提供三条零溢出原生内核：
-  - **零 SMEM-B 重排 `W4A8-INT8`**：加载期 `repack_nvfp4_w4a8_sm86_kernel` 将每组 `k=256`（16 个 block16）的 `e4m3` scale 归一化为整数乘子 `mult_u8 ∈ [0, 21]` 与 `smax_f32`（完成后立即释放原始缓冲）；GEMM 主路径 `nvfp4_w4a8_bk128_sm86_kernel` 采用 8 warps（`1M×8N`, `128×128×128`, 3-stage `cp.async.cg` 占 48 KiB 静态 SMEM，2 CTAs/SM = 16 warps/SM，占用率较 `128×64` 翻倍至 `33.2%`），激活暂存区按 128 行对齐填充实现无分支加载，权重经 `__ldg` 直入寄存器并用 `prmt + mul + and + xor + sub` 解码 4 个带符号 INT8，驱动 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`（按 M-tile 每 `k=128` 原地提升至 FP32，省去 64 寄存器 `c_acc` 数组）；小网格或非 128 对齐形状自动回落至 `128×64×64`（4 warps）变体；融合 LoRA 内核 `nvfp4_w4a8_bk128_lora_sm86_kernel` 采用非展开两阶段循环与反提升屏障，全生产变体均严格 `REG:128, STACK:0`（`0 / 0` local memory spills），L2 SOL 从 `77.9%` 降至 `53.9%`。
+  - **零 SMEM-B 重排 `W4A8-INT8`**：加载期 `repack_nvfp4_w4a8_sm86_kernel` 将每组 `k=256`（16 个 block16）的 `e4m3` scale 归一化为整数乘子 `mult_u8 ∈ [0, 21]` 与 `smax_f32`（完成后立即释放原始缓冲）；GEMM 主路径 `nvfp4_w4a8_bk128_sm86_kernel` 采用 8 warps（`1M×8N`, `128×128×128`, 3-stage `cp.async.cg` 占 48 KiB 静态 SMEM，2 CTAs/SM = 16 warps/SM），激活暂存区按 128 行对齐填充实现无分支加载；权重经 `__ldg` 直入寄存器，使用 `PRMT RZ, sel, 0xFF` 符号掩码、非均匀 R-reg 常量 `0x03020100` 与 `__byte_perm` 乘子提取（热循环消除 22 条冗余 `IMAD` 指令，缩减至 `523` 条 SASS）解码 4 个带符号 INT8 并驱动 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`（每 `k=128` 原地提升至 FP32）；`!ACCUMULATE` 尾声复用已释放的 48 KiB `s_a`（`s_out[128][136]` 无 bank 冲突填充）合并写出 16B `STG.E.128`；生产 `ncu` 实测 Tensor Core SOL 达 **`74.06%–75.12%`**（`0 / 0` spill），小网格或非 128 对齐形状自动回落至 `128×64×64` 变体。
   - **Bit-exact `W8A16`（`fp8_w8a16_sm86_kernel`）**：`64×128×64` 8-warp tile（32 KiB SMEM，111 regs，0 spill），寄存器内将 `F8_E4M3` 逐字节无损解码为 `BF16`（乘 `2^8` 规避 subnormal 损失，epilogue 回乘 `scale * 2^-8`），驱动 `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`。
 
 ### 2.3 K-loop 融合多 LoRA（`linear_prequantized_with_lora`）
@@ -62,8 +62,9 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 - **原生 GQA 索引**：内核直接通过 `kv_head = head / gqa_ratio` 访问 K/V，无需在 HBM 中展开 KV（4K Krea 2 `48:12` GQA 的 8-bit KV 工作区仅占 `~100 MB`，相比展开 BF16 节省 8× 显存与带宽）。
 - **SM120 / SM89（FP8→FP16 FA2）**：采用 `QK_FP8_RANGE = 8.0`、`P_FP8_SCALE = 16.0`、`V_FP8_RANGE = 16.0`，配合 FP32 Online Softmax 与 FP16 输出累加器 `o_h[16][2]`，在 4K `L=32,700` 下实测 **`162.55 TFLOPS`**（Tensor Pipe Active `81.60%`），经 `ncu` 实测所有路径 **`0 / 0` local memory spills**。
 - **SM86（Full-INT8 SageAttention + 短序列 BF16→FP32 FA2）**：
-  - **长序列（`kv_tokens >= 256`，DiT 自注意力与长 Prompt）**：K/V 通道均值平滑（`compute_kv_stats_sm86_kernel` + `prequant_kv_sage_sm86_kernel`，`AttentionWorkspace::v_sc_bytes` 在 SM86 上自动分配 `3×` 存放 `[v_sc | k_mean | v_mean]`）。非因果大网格（`kv_tokens <= 65536` 且 CTA 数 `≥ 96`，覆盖全部 DiT 去噪）主路径 `gated_sage_attention_br128_sm86_kernel` 采用 `BR=128, BC=64, 256 threads`（8 warps，2 CTAs/SM = 16 warps/SM，32.5 KiB 静态 SMEM），单次 `cp.async` 提交与单屏障合并 K+V 加载（L2 SOL 从 `60.3%` 降至 `35.2%`），将满 64-token 热循环与末尾单块 tail 分离，`Q·K^T` 走 `m16n8k32.s8.s8`，`P_u8` 直接对齐运行最大值 `m` 以使 `P·V`（`m16n8k32.u8.s8`）原地累加至 `int32 o_i32[16][4]`（每 KV tile 消除 64 次 `I2F` + 64 次 `FFMA` + 2 次 `EX2`），同时保持精确 FP32 softmax 分母累加（规避长序列 `u8` 截断漂移），热循环严格 `0 / 0` local spills；因果及小网格回落至 `BR=64` 变体。在 RTX 3080 上实测：FLUX.3 1K (`4176`) **`1.54 ms` (139.5 TFLOPS)**、Krea 2 FHD (`8220`) **`9.66–9.83 ms` (169–172 TFLOPS，Tensor Pipe `74.1%`)**、Krea 2 4K (`32700`) **`146.5–147.5 ms` (178–179 TFLOPS)**，单层相对 FP32/FP64 SNR 达 **`54.9–55.2 dB`**（`L=8220` 扩散注意力 `52.6 dB`）。
-  - **短序列（`kv_tokens < 256`，Qwen3-VL 编码与 Krea 2 TxtFusion）**：自动旁路预量化，直跑精确 BF16→FP32 Tensor Core FA2（`gated_flash_attention_d128_bf16_sm86_kernel`，32 KiB SMEM，162–164 regs，**`0 / 0` spill**，SNR **`55.3 dB`**）。
+  - **长序列（`kv_tokens >= 256`，DiT 自注意力与长 Prompt）**：Split-T 确定性 K/V 通道均值平滑（`compute_kv_stats_split_sm86_kernel` + `reduce_kv_stats_sm86_kernel` + `prequant_kv_sage_sm86_kernel`，可选融合 K RMSNorm + 交错 RoPE，复用空闲 `ws.k_fp8` 零额外显存）。非因果大网格（`kv_tokens <= 65536` 且 CTA 数 `≥ 96`）主路径 `gated_sage_attention_br128_sm86_kernel` 采用 `BR=128, BC=64, 256 threads`（8 warps，2 CTAs/SM，32.5 KiB SMEM），融合 Q RMSNorm + RoPE，在 `Q·K^T` 中双缓冲 `kb[2][4]`，使用 `cvt.rni.sat.u8.f32 + __byte_perm` 饱和打包 `P_u8`（零 `IMAD.SHL`），并将后半块 `eval_pair(4..7)` 及 `tile_l` 归约重叠藏入 `pa0 @ V_lo` 的 Tensor Core MMA 中，全部 8/8 实例化变体（含非 64 对齐 tail）严格 **`0 / 0` spill**；在 RTX 3080 独立微基准达 **`73.83% TC SOL`**（理论上限 `76.4%` 的 96.6%）。
+  - **超长上下文（`kv_tokens > 65536`，如 `4096×4096` T2I/I2I `T=66,048–69,700`）**：`launch_sage_sm86` 自动切至 FP32 累加器变体 `gated_sage_attention_d128_sm86_kernel`（彻底避免 `int32 o_i32` 超过 `65536 × 255 × 127` 溢出，全部 8/8 非因果含融合 Q-RoPE 变体均严格 **`0 / 0` spill**）。
+  - **短序列（`kv_tokens < 256`，Qwen3-VL 编码与 Krea 2 TxtFusion）**：自动旁路预量化，直跑精确 BF16→FP32 Tensor Core FA2（`gated_flash_attention_d128_bf16_sm86_kernel`，32 KiB SMEM，**`0 / 0` spill**，SNR **`55.3 dB`**）。
 - **编译期模板适配多模型**：
   - `GateMode::{NONE, PER_HEAD, PER_ELEMENT}`：同时覆盖 `Qwen3-VL` / `FLUX.3`（无门控）与 `Krea 2`（逐元素 `out * sigmoid(gate)`）。
   - `CAUSAL` 与可独立指定的 `kv_tokens <= q_tokens`：支持 `Qwen3-VL` 因果注意力以及 FLUX.3 右填充场景下直接截断无效 padding token 作为 Key/Value。
@@ -82,11 +83,11 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 - **静态 CUDA Graph 设备指针原语**：`flux_timestep_embed_ptr_bf16` 与 `flow_euler_step_ptr_f32` 直接从设备内存读取 `sigma`、`target_sigma`、`dt`，使整个去噪循环只需捕获 1 份静态图并在各步间通过 16 字节异步 H2D 更新标量参数即可复用。
 
 ### 4.2 2D NHWC Implicit-GEMM VAE 算子（`vae_ops.hpp / .cu`）
-- **通用 2D `3×3` Conv**：NHWC 布局 + Implicit-GEMM（`conv2d_3x3_nhwc_bf16`）直接调用 Tensor Core，消除 `im2col` 显存膨胀。
+- **通用 2D `3×3` Conv（BF16 / FP16 双 `HalfTraits` 模板）**：`conv2d_3x3_implicit_gemm_kernel<HalfT, HAS_RESIDUAL, STRIDE, BN>` 采用 3-stage `cp.async` 流水线（输入 `cp.async.ca` 保留 L1 空间复用，权重 `cp.async.cg` 绕过 L1 避免挤占，42/48 KiB 静态 SMEM + `MaxShared` 2 CTAs/SM）、`c_blk` 内循环 / `tap` 外循环、预计算 9-bit `a_tap_mask` 与 `a_center` 指针、1D `SWIZZLE_GROUP_M=8` L2 CTA 调度，以及 **`BN ∈ {96, 128}`** 通道自适应分派（消除 Wan2.1 VAE `96`/`192` 通道 25% 填充浪费）；全部 36 个（12 实例化 × 3 架构）内核严格 **`0 / 0` spill**，在 RTX 3080 上 `ncu` 实测 Flux2 `128→128` / `256→256` 达 **`84.75%–86.67% TC SOL`**（`93.7–106.8 TFLOPS`），Stride-2 达 **`92.20% DRAM SOL`**，Wan2.1 `96→96` / `192→192` 吞吐提升 **+40%–50%**。首尾 3 通道另有寄存器/SMEM 特化核 `conv2d_3x3_in3` / `conv2d_3x3_out3`。
 - **多家族 VAE 归一化支持**：
-  - `wan_rmsnorm_nhwc_bf16` + `wan_unscale_nchw_to_nhwc_bf16`（Wan2.1 VAE）。
-  - `groupnorm32_nhwc_bf16`（支持高达 512 通道的向量化 FP32 统计归约 + 可选融合 SiLU）与 `flux2_bn_unpatchify_nchw_to_nhwc_bf16`（BatchNorm 反归一化 + `2×2` unpatchify，FLUX.2 VAE）。
-- **分块羽化合成**：支持任意分辨率无接缝分块解码，避免高分辨率下中间特征图显存溢出。
+  - `wan_rmsnorm_nhwc` + `wan_unscale_nchw_to_nhwc`（Wan2.1 VAE 像素级 RMSNorm）。
+  - `groupnorm32_nhwc`（16B `uint4` 合并单遍统计归约 + 向量化应用与可选融合 SiLU）与 `flux2_bn_unpatchify_nchw_to_nhwc` / `finalize_flux2_latent_f32`（FLUX.2 VAE）。
+- **均匀分块羽化合成**：`compute_tile_starts` 在最小分块数内将所有分块起点均匀分布在 `[0, total - tile_size]` 并按相邻分块实际重叠宽度设置羽化带（`2048×2048` 512px 羽化、`4096×4096` 256px 羽化，零额外分块），彻底消除空间 `GroupNorm32` VAE（如 FLUX.2）在 2K/4K 高对比场景下的分块亮度接缝。
 
 ---
 

@@ -1,7 +1,7 @@
 # 工作流设计：`flux3_klein/t2i`（FLUX.3 Klein 流映射文生图）
 
 > **Recipe ID**：`flux3_klein/t2i`  
-> **核心代码**：[flux3_dit.hpp](../../../csrc/mdit/models/flux3_dit.hpp) · [flux2_vae.hpp](../../../csrc/mdit/models/flux2_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/flux3_klein/t2i.cpp) · [t2i.rs](../../../src/recipes/flux3_klein/t2i.rs) · [示例请求](../../../examples/flux3_klein_request.example.json)
+> **核心代码**：[flux3_dit.hpp](../../../csrc/mdit/models/flux3_dit.hpp) · [flux2_vae.hpp](../../../csrc/mdit/models/flux2_vae.hpp) · [t2i.cpp](../../../csrc/mdit-recipes/flux3_klein/t2i.cpp) · [t2i.rs](../../../src/recipes/flux3_klein/t2i.rs) · [示例请求](../../../examples/flux3_klein_t2i_request.example.json)
 
 ---
 
@@ -77,14 +77,14 @@ flowchart LR
 | 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` | `29.1 ms` | `93.6 + 2.1 ms` | **`5.32 s`** (`0.33 s/it`) | **`0.38 s`** | **`~5.83 s`** | `9.51 s` |
 | 二次元车站 2K 宽屏 | `2048×1152` | `stage_partitioned` | `38.2 ms` | `99.6 + 5.8 ms` | **`14.06 s`** (`0.88 s/it`) | **`2.02 s`** | **`~16.22 s`** | `19.88 s` |
 
-### 4.2 RTX 3080 20 GB (SM86)
+### 4.2 RTX 3080 20 GB (SM86) 多尺度实测
 
-测试环境：SM86 默认精度（`W4A8-INT8` + 原生 BF16 + Full-INT8 SageAttention + Qwen3-VL `W8A16`），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
+测试环境：SM86 默认精度（`W4A8-INT8` + 原生 BF16 + Full-INT8 SageAttention + Qwen3-VL `W8A16`），`alpha=16.0`，`vae_tile_size=128`，`vae_tile_overlap=16`（均匀分块羽化）：
 
-| 场景 | 分辨率 | 驻留模式 | Text Encode | Cond + Graph | DiT 16 步去噪 | VAE Decode | 引擎总计 |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 官方示例（人像+足球） | `1024×1024` | `dit_resident` | `23.3 ms` | `76.9 + 6.7 ms` | **`5.05 s`** (`0.32 s/it`) | **`0.22 s`** | **`5.92 s`** |
-| 官方示例（人像+足球） | `1024×1024` | `stage_partitioned` | `26.1 ms` | `79.7 + 6.1 ms` | **`5.04 s`** (`0.315 s/it`) | **`0.21 s`** | **`6.72 s`** |
-| 密集霓虹文字咖啡馆压测 | `1024×1024` | `stage_partitioned` | `30.8 ms` | `77.0 + 5.7 ms` | **`5.17 s`** (`0.32 s/it`) | **`0.21 s`** | **`6.85 s`** |
+| 场景 | 分辨率 | 步数 | 驻留模式 | DiT 去噪 | VAE Decode | 引擎总计 |
+| --- | --- | :---: | --- | ---: | ---: | ---: |
+| 1K 1:1 | `1024×1024` | 16 | `stage_partitioned` | **`4.88 s`** (`0.305 s/it`) | **`0.15 s`** | **`6.49 s`** |
+| 2K 1:1 | `2048×2048` | 16 | `stage_partitioned` | **`26.35 s`** (`1.65 s/it`) | **`1.23 s`** | **`29.07 s`** |
+| 4K 1:1 (`T=66,048`) | `4096×4096` | 16 | `stage_partitioned` | **`261.54 s`** (`16.35 s/it`) | **`3.54 s`** | **`266.69 s`** |
 
-> 对照精确 BF16-FA2 参考图（`5.93 s` 去噪）：`BK=128` W4A8-INT8 GEMM + `BR=128` 直累 INT32 SageAttention 合计带来 **+17.7%** 去噪提速（相对首版 SM86 基线 `5.43–5.50 s` 提速 **+7.7%–8.9%**，`dit_resident` 总计 **`5.92 s`**），端到端 PSNR **`28.16 dB`**（MAE `4.58/255`），霓虹招牌与黑板菜单文字 100% 拼写准确且视觉无损。`nsys` 剖析显示去噪热路径 96%+ 集中在 Tensor Core GEMM 与 SageAttention。
+> Roofline 迭代优化后（3-stage `conv2d_3x3` 达 `84.8%–86.7% TC SOL`、W4A8-INT8 达 `74.1%–75.1% TC SOL`、重叠 SageAttention 达 `73.8% TC SOL`），1K 16 步去噪由 `5.04 s` 降至 **`4.88 s`**，FLUX.2 VAE 1K 解码由 `0.21 s` 降至 **`0.15 s`**；2K/4K 均匀分块实际重叠羽化彻底消除 GroupNorm32 分块亮度接缝（0 额外分块）。

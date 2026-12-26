@@ -17,7 +17,7 @@
     "seed": 42,
     "cfg_scale": 1.0,
     "shift": 1.15,
-    "vae_tile_size": 64,
+    "vae_tile_size": 128,
     "vae_tile_overlap": 8,
     "use_cuda_graph": true,
     "image_format": "png",

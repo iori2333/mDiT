@@ -19,10 +19,10 @@ usage() {
   cat <<'EOF'
 Usage: ./recipes/krea2/download.sh [OPTIONS] [MODELS_DIR]
 
-Download official weights for the `krea2/t2i` recipe from Comfy-Org/Krea-2:
+Download official shared weights for Krea 2 (`krea2/t2i` and `krea2/i2i`) from Comfy-Org/Krea-2:
   - text_encoders/qwen3vl_4b_fp8_scaled.safetensors   (~5.24 GB, shared with flux3_klein)
   - diffusion_models/krea2_turbo_nvfp4.safetensors    (~7.67 GB)
-  - vae/qwen_image_vae.safetensors                    (~254 MB)
+  - vae/qwen_image_vae.safetensors                    (~254 MB, encoder + decoder)
 
 Options:
   --models-dir DIR   Target models root directory (default: ./models)
@@ -73,7 +73,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[krea2/t2i] models_dir=${MODELS_DIR}"
+echo "[krea2] models_dir=${MODELS_DIR}"
 
 mdit_fetch_hf_file \
   "Comfy-Org/Krea-2" \
@@ -95,13 +95,13 @@ mdit_fetch_hf_file \
 
 if [[ "${CHECK_ONLY}" == "1" ]]; then
   if [[ "${MISSING_COUNT}" -gt 0 ]]; then
-    echo "[krea2/t2i] ${MISSING_COUNT} required weight file(s) missing. Run ./recipes/krea2/download.sh" >&2
+    echo "[krea2] ${MISSING_COUNT} required weight file(s) missing. Run ./recipes/krea2/download.sh" >&2
     exit 1
   fi
-  echo "[krea2/t2i] all required weights present."
+  echo "[krea2] all required weights present."
   exit 0
 fi
 
 if [[ "${DRY_RUN}" == "0" ]]; then
-  echo "[krea2/t2i] weights ready in ${MODELS_DIR}"
+  echo "[krea2] weights ready in ${MODELS_DIR}"
 fi
