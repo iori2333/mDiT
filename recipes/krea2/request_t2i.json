@@ -11,8 +11,8 @@
   "params": {
     "prompt": "A serene alpine observatory under a starry twilight sky, hand-painted anime key visual, fine brushwork, dramatic lighting",
     "negative_prompt": "",
-    "width": 3840,
-    "height": 2160,
+    "width": 1024,
+    "height": 1024,
     "steps": 8,
     "seed": 42,
     "cfg_scale": 1.0,

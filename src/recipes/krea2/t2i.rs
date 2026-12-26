@@ -73,10 +73,10 @@ struct Krea2T2IParams {
 }
 
 fn default_width() -> i32 {
-    3840
+    1024
 }
 fn default_height() -> i32 {
-    2160
+    1024
 }
 fn default_steps() -> i32 {
     8
@@ -85,7 +85,7 @@ fn default_shift() -> f32 {
     1.15
 }
 fn default_vae_tile_size() -> i32 {
-    64
+    128
 }
 fn default_vae_tile_overlap() -> i32 {
     8
@@ -108,13 +108,13 @@ impl Default for Krea2T2IParams {
         Self {
             prompt: String::new(),
             negative_prompt: String::new(),
-            width: 3840,
-            height: 2160,
+            width: 1024,
+            height: 1024,
             steps: 8,
             seed: None,
             cfg_scale: 1.0,
             shift: 1.15,
-            vae_tile_size: 64,
+            vae_tile_size: 128,
             vae_tile_overlap: 8,
             use_cuda_graph: true,
             image_format: "png".to_string(),
@@ -234,7 +234,7 @@ impl Krea2T2IRegistered {
                 label: "输出分辨率 (16 的倍数)",
                 group: "primary",
                 widget: "resolution",
-                default: json!({ "width": 3840, "height": 2160 }),
+                default: json!({ "width": 1024, "height": 1024 }),
                 required: true,
                 placeholder: None,
                 description: None,
@@ -246,11 +246,11 @@ impl Krea2T2IRegistered {
                 width_key: Some("width"),
                 height_key: Some("height"),
                 presets: Some(vec![
-                    ResolutionPreset { label: "4K", tag: "16:9", width: 3840, height: 2160 },
-                    ResolutionPreset { label: "2K", tag: "16:9", width: 2560, height: 1440 },
-                    ResolutionPreset { label: "FHD", tag: "16:9", width: 1920, height: 1088 },
+                    ResolutionPreset { label: "1K", tag: "1:1", width: 1024, height: 1024 },
                     ResolutionPreset { label: "Fast", tag: "16:9", width: 1024, height: 576 },
-                    ResolutionPreset { label: "Square", tag: "1:1", width: 1024, height: 1024 },
+                    ResolutionPreset { label: "FHD", tag: "16:9", width: 1920, height: 1088 },
+                    ResolutionPreset { label: "2K", tag: "16:9", width: 2560, height: 1440 },
+                    ResolutionPreset { label: "4K", tag: "16:9", width: 3840, height: 2160 },
                 ]),
             },
             FieldSpec {
