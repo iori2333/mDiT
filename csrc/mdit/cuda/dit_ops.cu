@@ -213,6 +213,34 @@ __global__ void silu_bf16_inplace_kernel(__nv_bfloat16 *__restrict__ x,
   }
 }
 
+__global__ void swiglu_concat_bf16_vec8_kernel(
+    const __nv_bfloat16 *__restrict__ mlp_in, __nv_bfloat16 *__restrict__ out,
+    int mlp_dim) {
+  const int vec8_cols = mlp_dim >> 3;
+  const int c = static_cast<int>(blockIdx.x) * THREADS + threadIdx.x;
+  if (c >= vec8_cols) {
+    return;
+  }
+  const std::size_t r = static_cast<std::size_t>(blockIdx.y);
+  const auto *gate_v =
+      reinterpret_cast<const uint4 *>(mlp_in) + r * (2U * vec8_cols);
+  const auto *up_v = gate_v + vec8_cols;
+  const uint4 gv = gate_v[c];
+  const uint4 uv = up_v[c];
+  auto apply_pair = [](std::uint32_t gb, std::uint32_t ub) -> std::uint32_t {
+    const float2 g =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gb));
+    const float2 u =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&ub));
+    const __nv_bfloat162 y =
+        __floats2bfloat162_rn(silu_f32(g.x) * u.x, silu_f32(g.y) * u.y);
+    return *reinterpret_cast<const std::uint32_t *>(&y);
+  };
+  reinterpret_cast<uint4 *>(out)[r * vec8_cols + c] =
+      make_uint4(apply_pair(gv.x, uv.x), apply_pair(gv.y, uv.y),
+                 apply_pair(gv.z, uv.z), apply_pair(gv.w, uv.w));
+}
+
 __global__ void swiglu_concat_bf16_kernel(
     const __nv_bfloat16 *__restrict__ mlp_in, __nv_bfloat16 *__restrict__ out,
     int rows, int mlp_dim) {
@@ -889,6 +917,61 @@ __global__ void quantize_rows_i8_vec4(const __nv_bfloat16 *__restrict__ input,
   }
 }
 
+// Single-HBM-read row-wise FP8 quantization using uint4 (8 BF16s) + dynamic
+// SMEM staging (for cols % 8 == 0 && cols <= 8192 -> 33% less HBM traffic).
+__global__ void quantize_rows_fp8_vec8_smem(
+    const __nv_bfloat16 *__restrict__ input, std::uint8_t *__restrict__ quantized,
+    float *__restrict__ scales, int columns) {
+  extern __shared__ uint4 s_row_u4[];
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage reduction;
+  __shared__ float row_scale;
+
+  const int vec8_cols = columns >> 3;
+  const std::size_t row_off = static_cast<std::size_t>(blockIdx.x) * vec8_cols;
+  const auto *in_v8 = reinterpret_cast<const uint4 *>(input) + row_off;
+  auto *out_v8 = reinterpret_cast<uint2 *>(quantized) + row_off;
+
+  float maximum = 0.0F;
+  for (int col8 = threadIdx.x; col8 < vec8_cols; col8 += THREADS) {
+    const uint4 raw = in_v8[col8];
+    s_row_u4[col8] = raw;
+    const float2 p0 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+    const float2 p1 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+    const float2 p2 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
+    const float2 p3 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
+    maximum = fmaxf(maximum, fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)),
+                                   fmaxf(fabsf(p1.x), fabsf(p1.y))));
+    maximum = fmaxf(maximum, fmaxf(fmaxf(fabsf(p2.x), fabsf(p2.y)),
+                                   fmaxf(fabsf(p3.x), fabsf(p3.y))));
+  }
+  const float row_maximum = BlockReduce(reduction).Reduce(maximum, Maximum{});
+  if (threadIdx.x == 0) {
+    row_scale = fmaxf(row_maximum, 1.0e-8F) / FP8_ACT_RANGE;
+    scales[blockIdx.x] = row_scale;
+  }
+  __syncthreads();
+  const float inv_s = 1.0F / row_scale;
+
+  for (int col8 = threadIdx.x; col8 < vec8_cols; col8 += THREADS) {
+    const uint4 raw = s_row_u4[col8];
+    const float2 p0 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+    const float2 p1 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+    const float2 p2 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
+    const float2 p3 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
+    out_v8[col8] =
+        make_uint2(quantize_fp8x4(p0, p1, inv_s), quantize_fp8x4(p2, p3, inv_s));
+  }
+}
+
 __global__ void quantize_rows_fp8_vec4(const __nv_bfloat16 *__restrict__ input,
                                        std::uint8_t *__restrict__ quantized,
                                        float *__restrict__ scales,
@@ -923,6 +1006,33 @@ __global__ void quantize_rows_fp8_vec4(const __nv_bfloat16 *__restrict__ input,
     load_bf16x4(in_vec + col4, p0, p1);
     out_vec[col4] = quantize_fp8x4(p0, p1, inv_s);
   }
+}
+
+__global__ void quantize_rows_fp8_prescaled_vec8(
+    const __nv_bfloat16 *__restrict__ input, std::uint8_t *__restrict__ quantized,
+    const float *__restrict__ scales, int rows, int columns) {
+  const int vec8_cols = columns >> 3;
+  const std::size_t total = static_cast<std::size_t>(rows) * vec8_cols;
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int row = static_cast<int>(idx / vec8_cols);
+  const float s = fmaxf(scales[row], 1.0e-8F);
+  const float inv_s = 1.0F / s;
+  const uint4 raw = reinterpret_cast<const uint4 *>(input)[idx];
+  const float2 p0 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+  const float2 p1 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+  const float2 p2 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.z));
+  const float2 p3 =
+      __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.w));
+  const std::uint32_t lo = quantize_fp8x4(p0, p1, inv_s);
+  const std::uint32_t hi = quantize_fp8x4(p2, p3, inv_s);
+  reinterpret_cast<uint2 *>(quantized)[idx] = make_uint2(lo, hi);
 }
 
 __global__ void
@@ -1799,9 +1909,11 @@ __global__ void per_head_rmsnorm_rope_128_kernel(
   }
 }
 
-// Single-pass per-head RMSNorm + RoPE -> SM120 FA2 per-KV-tile FP8 K layout:
+// Single-pass per-head RMSNorm + RoPE -> SM89/SM120 FA2 per-KV-tile FP8 K layout:
 // k_fp8[head, padded_kv, 128], k_sc[head, num_kv_tiles] (1 float per 64-row tile).
 // Grid: (num_kv_tiles, num_kv_heads), Block: 256 threads (8 warps, 8 rows/warp).
+// For INTERLEAVED / NONE layouts, each thread keeps its own 8x4 rotated values
+// in registers (zero 32 KiB SMEM staging -> 2x occupancy, 0 bank conflicts).
 template <RopeLayout LAYOUT>
 __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     const __nv_bfloat16 *__restrict__ k_bf16,
@@ -1810,7 +1922,8 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     std::uint8_t *__restrict__ k_fp8, float *__restrict__ k_sc, int tokens,
     int padded_kv, int num_kv_heads, float eps) {
   constexpr int BC = 64;
-  __shared__ float s_k[BC][128];
+  constexpr bool USE_SMEM_STAGING = (LAYOUT == RopeLayout::SPLIT_HALF);
+  __shared__ float s_k[USE_SMEM_STAGING ? BC : 1][USE_SMEM_STAGING ? 128 : 1];
   __shared__ float s_warp_max[8];
 
   const int kv_tile = static_cast<int>(blockIdx.x);
@@ -1835,21 +1948,23 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     w3 = wp1.y;
   }
 
+  float k_reg[USE_SMEM_STAGING ? 1 : 8][4];
   float local_max = 0.0F;
+#pragma unroll
   for (int r_in = 0; r_in < 8; ++r_in) {
     const int r = warp * 8 + r_in;
     const int tok = kv_base + r;
     if (tok >= tokens) {
-      if constexpr (LAYOUT == RopeLayout::SPLIT_HALF) {
+      if constexpr (USE_SMEM_STAGING) {
         s_k[r][lane] = 0.0F;
         s_k[r][lane + 32] = 0.0F;
         s_k[r][lane + 64] = 0.0F;
         s_k[r][lane + 96] = 0.0F;
       } else {
-        s_k[r][lane * 4 + 0] = 0.0F;
-        s_k[r][lane * 4 + 1] = 0.0F;
-        s_k[r][lane * 4 + 2] = 0.0F;
-        s_k[r][lane * 4 + 3] = 0.0F;
+        k_reg[r_in][0] = 0.0F;
+        k_reg[r_in][1] = 0.0F;
+        k_reg[r_in][2] = 0.0F;
+        k_reg[r_in][3] = 0.0F;
       }
       continue;
     }
@@ -1857,7 +1972,7 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     const __nv_bfloat16 *ptr =
         k_bf16 + (static_cast<std::size_t>(tok) * num_kv_heads + head) * 128;
 
-    if constexpr (LAYOUT == RopeLayout::SPLIT_HALF) {
+    if constexpr (USE_SMEM_STAGING) {
       const int i0 = lane;
       const int i1 = lane + 32;
       const int j0 = lane + 64;
@@ -1906,21 +2021,20 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
       p1.x *= inv_rms * w2;
       p1.y *= inv_rms * w3;
       if constexpr (LAYOUT == RopeLayout::INTERLEAVED) {
-        const float c0 = rope_cos[tok * 64 + lane * 2 + 0];
-        const float s0 = rope_sin[tok * 64 + lane * 2 + 0];
-        const float c1 = rope_cos[tok * 64 + lane * 2 + 1];
-        const float s1 = rope_sin[tok * 64 + lane * 2 + 1];
-        const float r0x = p0.x * c0 - p0.y * s0;
-        const float r0y = p0.x * s0 + p0.y * c0;
-        const float r1x = p1.x * c1 - p1.y * s1;
-        const float r1y = p1.x * s1 + p1.y * c1;
+        const std::size_t r_off = static_cast<std::size_t>(tok) * 64U + lane * 2;
+        const float2 cs = *reinterpret_cast<const float2 *>(rope_cos + r_off);
+        const float2 sn = *reinterpret_cast<const float2 *>(rope_sin + r_off);
+        const float r0x = p0.x * cs.x - p0.y * sn.x;
+        const float r0y = p0.x * sn.x + p0.y * cs.x;
+        const float r1x = p1.x * cs.y - p1.y * sn.y;
+        const float r1y = p1.x * sn.y + p1.y * cs.y;
         p0 = make_float2(r0x, r0y);
         p1 = make_float2(r1x, r1y);
       }
-      s_k[r][lane * 4 + 0] = p0.x;
-      s_k[r][lane * 4 + 1] = p0.y;
-      s_k[r][lane * 4 + 2] = p1.x;
-      s_k[r][lane * 4 + 3] = p1.y;
+      k_reg[r_in][0] = p0.x;
+      k_reg[r_in][1] = p0.y;
+      k_reg[r_in][2] = p1.x;
+      k_reg[r_in][3] = p1.y;
       local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)),
                                          fmaxf(fabsf(p1.x), fabsf(p1.y))));
     }
@@ -1946,13 +2060,20 @@ __global__ void per_head_rmsnorm_rope_to_fp8_k_128_kernel(
     k_sc[static_cast<std::size_t>(head) * num_kv_tiles + kv_tile] = sc;
   }
 
+#pragma unroll
   for (int r_in = 0; r_in < 8; ++r_in) {
     const int r = warp * 8 + r_in;
     const std::size_t dst_row =
         static_cast<std::size_t>(head) * static_cast<std::size_t>(padded_kv) +
         static_cast<std::size_t>(kv_base + r);
-    const float2 p0 = make_float2(s_k[r][lane * 4 + 0], s_k[r][lane * 4 + 1]);
-    const float2 p1 = make_float2(s_k[r][lane * 4 + 2], s_k[r][lane * 4 + 3]);
+    float2 p0, p1;
+    if constexpr (USE_SMEM_STAGING) {
+      p0 = make_float2(s_k[r][lane * 4 + 0], s_k[r][lane * 4 + 1]);
+      p1 = make_float2(s_k[r][lane * 4 + 2], s_k[r][lane * 4 + 3]);
+    } else {
+      p0 = make_float2(k_reg[r_in][0], k_reg[r_in][1]);
+      p1 = make_float2(k_reg[r_in][2], k_reg[r_in][3]);
+    }
     reinterpret_cast<std::uint32_t *>(k_fp8 + dst_row * 128)[lane] =
         quantize_fp8x4(p0, p1, inv_sc);
   }
@@ -2241,9 +2362,17 @@ void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
         input, static_cast<std::int8_t *>(out_act.data), out_act.row_scales,
         cols);
   } else if (format == ActFormat::FP8) {
-    quantize_rows_fp8_vec4<<<rows, THREADS, 0, stream>>>(
-        input, static_cast<std::uint8_t *>(out_act.data), out_act.row_scales,
-        cols);
+    if ((cols % 8) == 0 && cols <= 8192) {
+      const std::size_t smem_bytes =
+          static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
+      quantize_rows_fp8_vec8_smem<<<rows, THREADS, smem_bytes, stream>>>(
+          input, static_cast<std::uint8_t *>(out_act.data), out_act.row_scales,
+          cols);
+    } else {
+      quantize_rows_fp8_vec4<<<rows, THREADS, 0, stream>>>(
+          input, static_cast<std::uint8_t *>(out_act.data), out_act.row_scales,
+          cols);
+    }
   } else if (format == ActFormat::NVFP4) {
     quantize_rows_nvfp4_vec4<<<rows, THREADS, 0, stream>>>(
         input, static_cast<std::uint8_t *>(out_act.data),
@@ -2253,6 +2382,22 @@ void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
     throw std::invalid_argument("Unsupported ActFormat in quantize_rows_bf16.");
   }
   check_cuda(cudaPeekAtLastError(), "Launch quantize_rows_bf16");
+}
+
+void quantize_rows_fp8_prescaled(cudaStream_t stream,
+                                 const __nv_bfloat16 *input,
+                                 QuantizedActView out_act, int rows, int cols) {
+  if (rows <= 0 || cols <= 0 || (cols % 8) != 0) {
+    throw std::invalid_argument(
+        "quantize_rows_fp8_prescaled requires cols % 8 == 0.");
+  }
+  const std::size_t total =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols >> 3);
+  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+  quantize_rows_fp8_prescaled_vec8<<<grid, THREADS, 0, stream>>>(
+      input, static_cast<std::uint8_t *>(out_act.data), out_act.row_scales, rows,
+      cols);
+  check_cuda(cudaPeekAtLastError(), "Launch quantize_rows_fp8_prescaled");
 }
 
 void add_one_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *w,
@@ -2568,10 +2713,18 @@ void swiglu_concat_bf16(cudaStream_t stream, const __nv_bfloat16 *mlp_in,
   if ((mlp_dim % 4) != 0) {
     throw std::invalid_argument("swiglu_concat_bf16 requires mlp_dim % 4 == 0");
   }
-  const std::size_t total = static_cast<std::size_t>(rows) * (mlp_dim >> 2);
-  const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-  swiglu_concat_bf16_kernel<<<grid, THREADS, 0, stream>>>(mlp_in, out, rows,
-                                                          mlp_dim);
+  if ((mlp_dim % 8) == 0) {
+    const int vec8_cols = mlp_dim >> 3;
+    const dim3 grid(static_cast<unsigned>((vec8_cols + THREADS - 1) / THREADS),
+                    static_cast<unsigned>(rows));
+    swiglu_concat_bf16_vec8_kernel<<<grid, THREADS, 0, stream>>>(mlp_in, out,
+                                                                 mlp_dim);
+  } else {
+    const std::size_t total = static_cast<std::size_t>(rows) * (mlp_dim >> 2);
+    const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+    swiglu_concat_bf16_kernel<<<grid, THREADS, 0, stream>>>(mlp_in, out, rows,
+                                                            mlp_dim);
+  }
   check_cuda(cudaPeekAtLastError(), "Launch swiglu_concat_bf16_kernel");
 }
 

@@ -59,6 +59,12 @@ void quantize_rows_bf16(cudaStream_t stream, ActFormat format,
                         const __nv_bfloat16 *input, QuantizedActView out_act,
                         int rows, int cols);
 
+// Single-pass row-wise BF16 -> FP8 quantization using precomputed `out_act.row_scales`
+// (`cols % 8 == 0`, e.g. emitted by a fused GEMM+SwiGLU epilogue).
+void quantize_rows_fp8_prescaled(cudaStream_t stream,
+                                 const __nv_bfloat16 *input,
+                                 QuantizedActView out_act, int rows, int cols);
+
 // Add 1.0F to zero-centered RMSNorm scale weights in-place: w[i] = 1.0 + w[i].
 void add_one_bf16_inplace(cudaStream_t stream, __nv_bfloat16 *w,
                           std::size_t count);

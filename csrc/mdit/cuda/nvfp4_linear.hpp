@@ -122,6 +122,28 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
       const Nvfp4PreparedWeight &lora_b, int lora_rank, __nv_bfloat16 *output,
       int rows, int in_features, int out_features);
 
+  // Optional fused Gate+Up NVFP4 GEMM + SwiGLU activation writing BF16
+  // `[rows, mlp_dim]` + precomputed per-row FP8 scales (`row_scales[rows]`).
+  // Returns true if executed by the arch backend, false to fall back to
+  // unfused `linear_prequantized` + `fused_swiglu_quant`.
+  static bool linear_prequantized_swiglu(
+      cudaStream_t /*stream*/, Nvfp4ActMode /*mode*/,
+      QuantizedActView /*x_act*/, const Nvfp4PreparedWeight & /*weights*/,
+      __nv_bfloat16 * /*mlp_act_bf16*/, float * /*out_row_scales*/,
+      int /*rows*/, int /*in_features*/, int /*mlp_dim*/) {
+    return false;
+  }
+
+  // Optional split-weight variant (separate `w_gate` and `w_up` matrices).
+  static bool linear_prequantized_swiglu_split(
+      cudaStream_t /*stream*/, Nvfp4ActMode /*mode*/,
+      QuantizedActView /*x_act*/, const Nvfp4PreparedWeight & /*w_gate*/,
+      const Nvfp4PreparedWeight & /*w_up*/, __nv_bfloat16 * /*mlp_act_bf16*/,
+      float * /*out_row_scales*/, int /*rows*/, int /*in_features*/,
+      int /*mlp_dim*/) {
+    return false;
+  }
+
   // Direct W8A8 FP8 E4M3 x FP8 E4M3 -> FP32 acc -> BF16 GEMM (SM89/SM120).
   static void linear_fp8_w8a8(cudaStream_t stream, const std::uint8_t *x_fp8,
                               const float *x_row_scales,
@@ -136,6 +158,21 @@ template <GpuArch ARCH> struct Nvfp4ArchOps {
                                __nv_bfloat16 *output, int rows, int in_features,
                                int out_features);
 };
+
+#if defined(MDIT_HAS_SM89) && MDIT_HAS_SM89
+template <>
+bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu(
+    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    const Nvfp4PreparedWeight &weights, __nv_bfloat16 *mlp_act_bf16,
+    float *out_row_scales, int rows, int in_features, int mlp_dim);
+
+template <>
+bool Nvfp4ArchOps<GpuArch::SM89>::linear_prequantized_swiglu_split(
+    cudaStream_t stream, Nvfp4ActMode mode, QuantizedActView x_act,
+    const Nvfp4PreparedWeight &w_gate, const Nvfp4PreparedWeight &w_up,
+    __nv_bfloat16 *mlp_act_bf16, float *out_row_scales, int rows,
+    int in_features, int mlp_dim);
+#endif
 
 // Runtime-dispatched wrappers (used outside hot block loops).
 ActFormat nvfp4_act_format(GpuArch arch, Nvfp4ActMode mode);
