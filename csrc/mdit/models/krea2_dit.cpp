@@ -195,14 +195,15 @@ Krea2DiT::Krea2DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
 }
 
 Krea2DiTWorkspace Krea2DiT::allocate_workspace(int txt_len, int lat_h,
-                                               int lat_w) const {
+                                               int lat_w,
+                                               int max_ref_tokens) const {
   gpu::DeviceGuard guard(dev_);
   if ((lat_h % cfg_.patch) != 0 || (lat_w % cfg_.patch) != 0) {
     throw std::invalid_argument(
         "Krea2DiT requires latent H and W divisible by patch size 2");
   }
   const int img_tokens = (lat_h / cfg_.patch) * (lat_w / cfg_.patch);
-  const int total_tokens = txt_len + img_tokens;
+  const int total_tokens = txt_len + img_tokens + max_ref_tokens;
   const int chunk_size = std::min(total_tokens, cfg_.mlp_chunk_tokens);
 
   Krea2DiTWorkspace ws;
@@ -290,8 +291,11 @@ Krea2DiTWorkspace Krea2DiT::allocate_workspace(int txt_len, int lat_h,
   ws.t_hidden = gpu::DeviceBuffer<__nv_bfloat16>(dev_, H);
   ws.t_out = gpu::DeviceBuffer<__nv_bfloat16>(dev_, H);
   ws.tvec_base = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
+  ws.tvec_zero_base = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
   ws.mod_buf[0] = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
   ws.mod_buf[1] = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
+  ws.mod_zero_buf[0] = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
+  ws.mod_zero_buf[1] = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 6 * H);
   ws.last_mod = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 2 * H);
   ws.patch_io = gpu::DeviceBuffer<__nv_bfloat16>(
       dev_, static_cast<std::size_t>(img_tokens) * cfg_.channels * cfg_.patch *
@@ -419,23 +423,31 @@ void Krea2DiT::run_txtfusion_block(
   gpu::residual_add_bf16(stream, x, out_buf, static_cast<std::size_t>(rows) * D);
 }
 
-Krea2Conditioning Krea2DiT::prepare_conditioning(cublasHandle_t blas,
-                                                 cudaStream_t stream,
-                                                 const __nv_bfloat16 *qwen_taps,
-                                                 int txt_len, int lat_h,
-                                                 int lat_w) const {
+Krea2Conditioning Krea2DiT::prepare_conditioning(
+    cublasHandle_t blas, cudaStream_t stream, const __nv_bfloat16 *qwen_taps,
+    int txt_len, int lat_h, int lat_w,
+    const std::vector<Krea2RefLatentView> &refs) const {
   gpu::DeviceGuard guard(dev_);
   const int D = cfg_.txtdim;
   const int L = cfg_.txtlayers;
   const int MLP = cfg_.txtmlpdim;
   const int rows_lw = txt_len * L;
   const int img_tokens = (lat_h / cfg_.patch) * (lat_w / cfg_.patch);
-  const int total_tokens = txt_len + img_tokens;
+  int ref_tokens = 0;
+  for (const auto &r : refs) {
+    if ((r.lat_h % cfg_.patch) != 0 || (r.lat_w % cfg_.patch) != 0) {
+      throw std::invalid_argument(
+          "Krea2DiT reference latent H and W must be divisible by patch size 2");
+    }
+    ref_tokens += (r.lat_h / cfg_.patch) * (r.lat_w / cfg_.patch);
+  }
+  const int total_tokens = txt_len + img_tokens + ref_tokens;
 
   Krea2Conditioning cond;
   cond.txt_len = txt_len;
   cond.lat_h = lat_h;
   cond.lat_w = lat_w;
+  cond.ref_tokens = ref_tokens;
   cond.txt_cond = gpu::DeviceBuffer<__nv_bfloat16>(
       dev_, static_cast<std::size_t>(txt_len) * cfg_.features);
   cond.rope_cos = gpu::DeviceBuffer<float>(
@@ -531,11 +543,54 @@ Krea2Conditioning Krea2DiT::prepare_conditioning(cublasHandle_t blas,
                    txtmlp3_b.data(), cond.txt_cond.data(), txt_len,
                    cfg_.features, cfg_.features);
 
-  // 5. Build 3-axis RoPE tables for [txt_len + h_patches * w_patches, 64].
-  gpu::build_krea2_rope_tables(stream, cond.rope_cos.data(),
-                               cond.rope_sin.data(), txt_len,
-                               lat_h / cfg_.patch, lat_w / cfg_.patch,
-                               cfg_.rope_theta);
+  // 5. Build 3-axis RoPE tables (and optional pre-embedded reference latents).
+  if (ref_tokens == 0) {
+    gpu::build_krea2_rope_tables(stream, cond.rope_cos.data(),
+                                 cond.rope_sin.data(), txt_len,
+                                 lat_h / cfg_.patch, lat_w / cfg_.patch,
+                                 cfg_.rope_theta);
+  } else {
+    cond.ref_emb = gpu::DeviceBuffer<__nv_bfloat16>(
+        dev_, static_cast<std::size_t>(ref_tokens) * cfg_.features);
+    int max_ref_tok = 0;
+    for (const auto &r : refs) {
+      max_ref_tok =
+          std::max(max_ref_tok, (r.lat_h / cfg_.patch) * (r.lat_w / cfg_.patch));
+    }
+    gpu::DeviceBuffer<__nv_bfloat16> ref_patch(
+        dev_, static_cast<std::size_t>(max_ref_tok) * cfg_.channels *
+                  cfg_.patch * cfg_.patch);
+    std::size_t ref_off = 0;
+    for (const auto &r : refs) {
+      const int r_tok = (r.lat_h / cfg_.patch) * (r.lat_w / cfg_.patch);
+      gpu::krea2_patchify_f32_to_bf16(stream, r.data_nchw_f32, ref_patch.data(),
+                                      r.lat_h, r.lat_w);
+      gpu::bf16_linear(blas, stream, ref_patch.data(), first_w.data(),
+                       first_b.data(),
+                       cond.ref_emb.data() + ref_off * cfg_.features, r_tok,
+                       cfg_.channels * cfg_.patch * cfg_.patch, cfg_.features);
+      ref_off += static_cast<std::size_t>(r_tok);
+    }
+
+    gpu::build_krea2_rope_text_segment(stream, cond.rope_cos.data(),
+                                       cond.rope_sin.data(), txt_len);
+    std::size_t rope_off = static_cast<std::size_t>(txt_len);
+    gpu::build_krea2_rope_image_segment(
+        stream, cond.rope_cos.data() + rope_off * 64U,
+        cond.rope_sin.data() + rope_off * 64U, lat_h / cfg_.patch,
+        lat_w / cfg_.patch, 0.0F, cfg_.rope_theta);
+    rope_off += static_cast<std::size_t>(img_tokens);
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+      const auto &r = refs[i];
+      const int hp = r.lat_h / cfg_.patch;
+      const int wp = r.lat_w / cfg_.patch;
+      gpu::build_krea2_rope_image_segment(
+          stream, cond.rope_cos.data() + rope_off * 64U,
+          cond.rope_sin.data() + rope_off * 64U, hp, wp,
+          static_cast<float>(i + 1U), cfg_.rope_theta);
+      rope_off += static_cast<std::size_t>(hp * wp);
+    }
+  }
 
   gpu::check_cuda(cudaStreamSynchronize(stream),
                   "Sync Krea2DiT prepare_conditioning");
@@ -548,13 +603,92 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
                             Krea2DiTWorkspace &ws,
                             float *velocity_out_f32) const {
   const int H = cfg_.features;
+  // Timestep embedding -> tmlp -> tproj -> tvec_base [6 * H]
+  gpu::krea2_timestep_embed_bf16(stream, timestep, ws.t_emb.data(), cfg_.tdim);
+  gpu::bf16_linear(blas, stream, ws.t_emb.data(), tmlp0_w.data(),
+                   tmlp0_b.data(), ws.t_hidden.data(), 1, cfg_.tdim, H);
+  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tmlp2_w.data(),
+                   tmlp2_b.data(), ws.t_out.data(), 1, H, H);
+  gpu::check_cuda(cudaMemcpyAsync(ws.t_hidden.data(), ws.t_out.data(),
+                                  H * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToDevice, stream),
+                  "Copy t_out to t_hidden for tproj");
+  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tproj_w.data(),
+                   tproj_b.data(), ws.tvec_base.data(), 1, H, 6 * H);
+
+  const bool has_ref_zero = cond.ref_tokens > 0;
+  if (has_ref_zero) {
+    gpu::krea2_timestep_embed_bf16(stream, 0.0F, ws.t_emb.data(), cfg_.tdim);
+    gpu::bf16_linear(blas, stream, ws.t_emb.data(), tmlp0_w.data(),
+                     tmlp0_b.data(), ws.t_hidden.data(), 1, cfg_.tdim, H);
+    gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+    gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tmlp2_w.data(),
+                     tmlp2_b.data(), ws.out_buf.data(), 1, H, H);
+    gpu::gelu_tanh_bf16_inplace(stream, ws.out_buf.data(), H);
+    gpu::bf16_linear(blas, stream, ws.out_buf.data(), tproj_w.data(),
+                     tproj_b.data(), ws.tvec_zero_base.data(), 1, H, 6 * H);
+  }
+  run_forward_core(blas, stream, latent_in_f32, cond, ws, velocity_out_f32,
+                   has_ref_zero);
+}
+
+void Krea2DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
+                                const float *latent_in_f32,
+                                const float *d_step_params,
+                                const Krea2Conditioning &cond,
+                                Krea2DiTWorkspace &ws,
+                                float *velocity_out_f32) const {
+  const int H = cfg_.features;
+  // d_step_params[0] = timestep * 1000.0F, d_step_params[1] = 0.0F.
+  gpu::flux_timestep_embed_ptr_bf16(stream, d_step_params + 0, ws.t_emb.data(),
+                                    cfg_.tdim);
+  gpu::bf16_linear(blas, stream, ws.t_emb.data(), tmlp0_w.data(),
+                   tmlp0_b.data(), ws.t_hidden.data(), 1, cfg_.tdim, H);
+  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tmlp2_w.data(),
+                   tmlp2_b.data(), ws.t_out.data(), 1, H, H);
+  gpu::check_cuda(cudaMemcpyAsync(ws.t_hidden.data(), ws.t_out.data(),
+                                  H * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToDevice, stream),
+                  "Copy t_out to t_hidden for tproj");
+  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tproj_w.data(),
+                   tproj_b.data(), ws.tvec_base.data(), 1, H, 6 * H);
+
+  const bool has_ref_zero = cond.ref_tokens > 0;
+  if (has_ref_zero) {
+    gpu::flux_timestep_embed_ptr_bf16(stream, d_step_params + 1,
+                                      ws.t_emb.data(), cfg_.tdim);
+    gpu::bf16_linear(blas, stream, ws.t_emb.data(), tmlp0_w.data(),
+                     tmlp0_b.data(), ws.t_hidden.data(), 1, cfg_.tdim, H);
+    gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
+    gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tmlp2_w.data(),
+                     tmlp2_b.data(), ws.out_buf.data(), 1, H, H);
+    gpu::gelu_tanh_bf16_inplace(stream, ws.out_buf.data(), H);
+    gpu::bf16_linear(blas, stream, ws.out_buf.data(), tproj_w.data(),
+                     tproj_b.data(), ws.tvec_zero_base.data(), 1, H, 6 * H);
+  }
+  run_forward_core(blas, stream, latent_in_f32, cond, ws, velocity_out_f32,
+                   has_ref_zero);
+}
+
+void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
+                                const float *latent_in_f32,
+                                const Krea2Conditioning &cond,
+                                Krea2DiTWorkspace &ws, float *velocity_out_f32,
+                                bool has_ref_zero) const {
+  const int H = cfg_.features;
   const int KV = cfg_.kvheads * cfg_.headdim;
   const int MLP = cfg_.mlpdim;
   const int txt_len = cond.txt_len;
   const int lat_h = cond.lat_h;
   const int lat_w = cond.lat_w;
   const int img_tokens = (lat_h / cfg_.patch) * (lat_w / cfg_.patch);
-  const int total_tokens = txt_len + img_tokens;
+  const int ref_tokens = cond.ref_tokens;
+  const int tz_idx = txt_len + img_tokens;
+  const int total_tokens = tz_idx + ref_tokens;
   if (total_tokens > ws.max_total_tokens || img_tokens > ws.max_img_tokens) {
     throw std::invalid_argument("Krea2DiT::forward_step exceeds workspace capacity");
   }
@@ -638,7 +772,7 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
                                   cudaMemcpyDeviceToDevice, stream),
                   "Copy txt_cond into combined");
 
-  // 2. Patchify latent_in -> first(img) -> combined[txt_len .. total_tokens)
+  // 2. Patchify latent_in -> first(img) -> combined[txt_len .. txt_len + img_tokens)
   gpu::krea2_patchify_f32_to_bf16(stream, latent_in_f32, ws.patch_io.data(),
                                   lat_h, lat_w);
   gpu::bf16_linear(blas, stream, ws.patch_io.data(), first_w.data(),
@@ -646,20 +780,17 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
                    ws.combined.data() + static_cast<std::size_t>(txt_len) * H,
                    img_tokens, cfg_.channels * cfg_.patch * cfg_.patch, H);
 
-  // 3. Timestep embedding -> tmlp -> tproj -> tvec_base [6 * H]
-  gpu::krea2_timestep_embed_bf16(stream, timestep, ws.t_emb.data(), cfg_.tdim);
-  gpu::bf16_linear(blas, stream, ws.t_emb.data(), tmlp0_w.data(),
-                   tmlp0_b.data(), ws.t_hidden.data(), 1, cfg_.tdim, H);
-  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
-  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tmlp2_w.data(),
-                   tmlp2_b.data(), ws.t_out.data(), 1, H, H);
-  gpu::check_cuda(cudaMemcpyAsync(ws.t_hidden.data(), ws.t_out.data(),
-                                  H * sizeof(__nv_bfloat16),
-                                  cudaMemcpyDeviceToDevice, stream),
-                  "Copy t_out to t_hidden for tproj");
-  gpu::gelu_tanh_bf16_inplace(stream, ws.t_hidden.data(), H);
-  gpu::bf16_linear(blas, stream, ws.t_hidden.data(), tproj_w.data(),
-                   tproj_b.data(), ws.tvec_base.data(), 1, H, 6 * H);
+  // 2b. Optional pre-embedded reference latents -> combined[tz_idx .. total_tokens)
+  if (ref_tokens > 0) {
+    gpu::check_cuda(
+        cudaMemcpyAsync(ws.combined.data() +
+                            static_cast<std::size_t>(tz_idx) * H,
+                        cond.ref_emb.data(),
+                        static_cast<std::size_t>(ref_tokens) * H *
+                            sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream),
+        "Copy ref_emb into combined");
+  }
 
   // 4. 28 SingleStreamBlocks:
   //    Non-sensitive 5 layers (wq/wk/wv/mlp.gate/mlp.up) -> W4A4
@@ -680,6 +811,26 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
     const __nv_bfloat16 *postshift = mod_cur + 4 * H;
     const __nv_bfloat16 *prev_postgate = prev_mod + 5 * H;
 
+    const __nv_bfloat16 *ref_prescale = nullptr;
+    const __nv_bfloat16 *ref_preshift = nullptr;
+    const __nv_bfloat16 *ref_pregate = nullptr;
+    const __nv_bfloat16 *ref_postscale = nullptr;
+    const __nv_bfloat16 *ref_postshift = nullptr;
+    const __nv_bfloat16 *ref_prev_postgate = nullptr;
+    const int pre_split = has_ref_zero ? tz_idx : -1;
+    if (has_ref_zero) {
+      __nv_bfloat16 *mod_z = ws.mod_zero_buf[i & 1].data();
+      const __nv_bfloat16 *prev_mod_z = ws.mod_zero_buf[(i - 1) & 1].data();
+      gpu::vec_add_bf16(stream, ws.tvec_zero_base.data(), blk.mod_lin.data(),
+                        mod_z, 6 * H);
+      ref_prescale = mod_z + 0 * H;
+      ref_preshift = mod_z + 1 * H;
+      ref_pregate = mod_z + 2 * H;
+      ref_postscale = mod_z + 3 * H;
+      ref_postshift = mod_z + 4 * H;
+      ref_prev_postgate = prev_mod_z + 5 * H;
+    }
+
     // 4a. Single-pass pre-attention norm + AdaLN ->
     //     SM120: BOTH NVFP4 (wq/wk/wv) and FP8 (gate + LoRA A)
     //     SM89 : FP8 only (wq/wk/wv/gate + LoRA A)
@@ -689,14 +840,16 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
           stream, ws.combined.data(), (i > 0) ? ws.out_buf.data() : nullptr,
           (i > 0) ? prev_postgate : nullptr, blk.prenorm.data(), prescale,
           preshift, ws.act_hidden_nv4.view(), ws.act_hidden_fp8.view(),
-          total_tokens, H, cfg_.rms_norm_eps);
+          total_tokens, H, cfg_.rms_norm_eps, pre_split,
+          (i > 0) ? ref_prev_postgate : nullptr, ref_prescale, ref_preshift);
     } else {
       gpu::fused_residual_rmsnorm_adaln_quant(
           stream, w4a8_fmt, ws.combined.data(),
           (i > 0) ? ws.out_buf.data() : nullptr,
           (i > 0) ? prev_postgate : nullptr, blk.prenorm.data(), prescale,
           preshift, ws.act_hidden_fp8.view(), total_tokens, H,
-          cfg_.rms_norm_eps);
+          cfg_.rms_norm_eps, pre_split, (i > 0) ? ref_prev_postgate : nullptr,
+          ref_prescale, ref_preshift);
     }
 
     // 4b. Compute fused Q/K/V/Gate LoRA-A first, then launch 4 single-write
@@ -815,11 +968,11 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
     }
 
     // 4c. Per-head QK-norm + 3-axis Interleaved RoPE + 4:1 GQA gated attention
-    gpu::per_head_rmsnorm_rope_inplace(
-        stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
-        cond.rope_sin.data(), total_tokens, cfg_.heads, cfg_.headdim,
-        cfg_.rms_norm_eps, gpu::RopeLayout::INTERLEAVED);
     if (policy_.has_fp8_tc) {
+      gpu::per_head_rmsnorm_rope_inplace(
+          stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
+          cond.rope_sin.data(), total_tokens, cfg_.heads, cfg_.headdim,
+          cfg_.rms_norm_eps, gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_to_fp8_k(
           stream, ws.k_buf, blk.knorm.data(), cond.rope_cos.data(),
           cond.rope_sin.data(), attn_ws.k_fp8, attn_ws.k_sc, total_tokens,
@@ -832,7 +985,18 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
           1, total_tokens, total_tokens, cfg_.heads, cfg_.kvheads,
           gpu::GateMode::PER_ELEMENT, /*causal=*/false,
           /*prequantized_kv=*/true, stream);
+    } else if (arch_ == gpu::GpuArch::SM86 && total_tokens >= 256) {
+      gpu::flash_attention_d128_rope_sm86(
+          ws.q_buf, ws.k_buf, ws.v_buf, blk.qnorm.data(), blk.knorm.data(),
+          cond.rope_cos.data(), cond.rope_sin.data(), cfg_.rms_norm_eps,
+          ws.gate_buf, ws.out_buf.data(), attn_ws, 1, total_tokens,
+          total_tokens, cfg_.heads, cfg_.kvheads, gpu::GateMode::PER_ELEMENT,
+          stream);
     } else {
+      gpu::per_head_rmsnorm_rope_inplace(
+          stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
+          cond.rope_sin.data(), total_tokens, cfg_.heads, cfg_.headdim,
+          cfg_.rms_norm_eps, gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_inplace(
           stream, ws.k_buf, blk.knorm.data(), cond.rope_cos.data(),
           cond.rope_sin.data(), total_tokens, cfg_.kvheads, cfg_.headdim,
@@ -872,12 +1036,33 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
       __nv_bfloat16 *o_ptr =
           ws.out_buf.data() + static_cast<std::size_t>(row0) * H;
 
+      const __nv_bfloat16 *c_pregate = pregate;
+      const __nv_bfloat16 *c_postscale = postscale;
+      const __nv_bfloat16 *c_postshift = postshift;
+      int c_split = -1;
+      const __nv_bfloat16 *c_pregate_b = nullptr;
+      const __nv_bfloat16 *c_postscale_b = nullptr;
+      const __nv_bfloat16 *c_postshift_b = nullptr;
+      if (has_ref_zero) {
+        if (row0 >= tz_idx) {
+          c_pregate = ref_pregate;
+          c_postscale = ref_postscale;
+          c_postshift = ref_postshift;
+        } else if (row0 + chunk > tz_idx) {
+          c_split = tz_idx - row0;
+          c_pregate_b = ref_pregate;
+          c_postscale_b = ref_postscale;
+          c_postshift_b = ref_postshift;
+        }
+      }
+
       if (policy_.has_fp4_tc) {
         if (!blk.lora_gu.empty()) {
           gpu::fused_residual_rmsnorm_adaln_quant_dual(
-              stream, x_ptr, o_ptr, pregate, blk.postnorm.data(), postscale,
-              postshift, ws.act_hidden_nv4.view(), ws.act_hidden_fp8.view(),
-              chunk, H, cfg_.rms_norm_eps);
+              stream, x_ptr, o_ptr, c_pregate, blk.postnorm.data(), c_postscale,
+              c_postshift, ws.act_hidden_nv4.view(), ws.act_hidden_fp8.view(),
+              chunk, H, cfg_.rms_norm_eps, c_split, c_pregate_b, c_postscale_b,
+              c_postshift_b);
           const int R = blk.lora_gu.padded_rank;
           linear_w4a8(ws.act_hidden_fp8.view(), blk.lora_gu.a_fused,
                       ws.lora_h_bf16.data(), chunk, H, 2 * R);
@@ -903,9 +1088,10 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
           }
         } else {
           gpu::fused_residual_rmsnorm_adaln_quant(
-              stream, gpu::ActFormat::NVFP4, x_ptr, o_ptr, pregate,
-              blk.postnorm.data(), postscale, postshift,
-              ws.act_hidden_nv4.view(), chunk, H, cfg_.rms_norm_eps);
+              stream, gpu::ActFormat::NVFP4, x_ptr, o_ptr, c_pregate,
+              blk.postnorm.data(), c_postscale, c_postshift,
+              ws.act_hidden_nv4.view(), chunk, H, cfg_.rms_norm_eps, c_split,
+              c_pregate_b, c_postscale_b, c_postshift_b);
           linear_w4a4(ws.act_hidden_nv4.view(), blk.w_gate_mlp, ws.mlp_buf_gate,
                       chunk, H, MLP);
           linear_w4a4(ws.act_hidden_nv4.view(), blk.w_up_mlp, ws.mlp_buf_up,
@@ -913,9 +1099,10 @@ void Krea2DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
         }
       } else {
         gpu::fused_residual_rmsnorm_adaln_quant(
-            stream, w4a8_fmt, x_ptr, o_ptr, pregate, blk.postnorm.data(),
-            postscale, postshift, ws.act_hidden_fp8.view(), chunk, H,
-            cfg_.rms_norm_eps);
+            stream, w4a8_fmt, x_ptr, o_ptr, c_pregate, blk.postnorm.data(),
+            c_postscale, c_postshift, ws.act_hidden_fp8.view(), chunk, H,
+            cfg_.rms_norm_eps, c_split, c_pregate_b, c_postscale_b,
+            c_postshift_b);
         if (!blk.lora_gu.empty()) {
           const int R = blk.lora_gu.padded_rank;
           linear_w4a8(ws.act_hidden_fp8.view(), blk.lora_gu.a_fused,

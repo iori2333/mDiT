@@ -48,13 +48,39 @@ template <auto KernelFn> void ensure_sm86_max_smem_carveout() {
 
 // Direct 4-nibble E2M1 -> signed INT8 register unpack using precomputed
 // integer multiplier `m_u8` in [0..20]. Zero FP32, zero LUT build, zero SMEM.
+// Uses PRMT(RZ, (nib4>>1)&0x4444, 0xFF) for sign_mask (0 UR->R IMAD.U32).
+__device__ __forceinline__ std::uint32_t make_c_mag_lo_reg_sm86() {
+  std::uint32_t c_mag_lo;
+  const std::uint32_t tid_u = static_cast<std::uint32_t>(threadIdx.x);
+  // 0xEA = (A & B) | C = (tid & 0) | 0x03020100; non-uniform R-reg prevents
+  // ptxas from emitting 15 repeated IMAD.U32 R?, RZ, RZ, UR14 copies.
+  asm volatile("lop3.b32 %0, %1, 0, 0x03020100, 0xEA;"
+               : "=r"(c_mag_lo)
+               : "r"(tid_u));
+  return c_mag_lo;
+}
+
+template <int BYTE_IDX>
+__device__ __forceinline__ std::uint32_t extract_m_u8_sm86(std::uint32_t x) {
+  if constexpr (BYTE_IDX == 0) {
+    return x & 0xFFU;
+  } else if constexpr (BYTE_IDX == 1) {
+    return __byte_perm(x, 0U, 0x4441U);
+  } else if constexpr (BYTE_IDX == 2) {
+    return __byte_perm(x, 0U, 0x4442U);
+  } else {
+    return x >> 24;
+  }
+}
+
 __device__ __forceinline__ std::uint32_t
 unpack_4_e2m1_scaled_reg(std::uint32_t nib4, std::uint32_t m_u8,
-                         std::uint32_t c_mag_lo, std::uint32_t c_sign_tbl) {
+                         std::uint32_t c_mag_lo,
+                         std::uint32_t /*unused_sign_tbl*/ = 0U) {
   const std::uint32_t mag4 = __byte_perm(c_mag_lo, 0x0C080604U, nib4 & 0x7777U);
   const std::uint32_t prod = mag4 * m_u8 + 0x01010101U;
   const std::uint32_t sign_mask =
-      __byte_perm(c_sign_tbl, 0U, (nib4 >> 3) & 0x1111U);
+      __byte_perm(0U, 0x000000FFU, (nib4 >> 1) & 0x4444U);
   const std::uint32_t q_xor = ((prod >> 1) & 0x7F7F7F7FU) ^ sign_mask;
   return q_xor + (sign_mask & 0x01010101U);
 }
@@ -342,43 +368,45 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
 
     std::uint32_t b[4][2][2];
     {
-      const std::uint32_t c_mag_lo = 0x03020100U;
-      const std::uint32_t c_sign_tbl = 0x0000FF00U;
-      b[0][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.x, m_cur0.x & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
+      // Keep non-uniform R-reg c_mag_lo on !ACCUMULATE (0 spills); on
+      // ACCUMULATE use uniform 0x03020100 so epilogue RMW keeps 0 spills.
+      const std::uint32_t c_mag_lo =
+          (!ACCUMULATE) ? make_c_mag_lo_reg_sm86() : 0x03020100U;
+      b[0][0][0] = unpack_4_e2m1_scaled_reg(
+          w_cur0.x, extract_m_u8_sm86<0>(m_cur0.x), c_mag_lo);
       b[0][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.x >> 16, (m_cur0.x >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
-      b[0][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.x, m_cur1.x & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
+          w_cur0.x >> 16, extract_m_u8_sm86<1>(m_cur0.x), c_mag_lo);
+      b[0][1][0] = unpack_4_e2m1_scaled_reg(
+          w_cur1.x, extract_m_u8_sm86<0>(m_cur1.x), c_mag_lo);
       b[0][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.x >> 16, (m_cur1.x >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
+          w_cur1.x >> 16, extract_m_u8_sm86<1>(m_cur1.x), c_mag_lo);
 
-      b[1][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.y, (m_cur0.x >> 16) & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
-      b[1][0][1] = unpack_4_e2m1_scaled_reg(w_cur0.y >> 16, m_cur0.x >> 24,
-                                            c_mag_lo, c_sign_tbl);
-      b[1][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.y, (m_cur1.x >> 16) & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
-      b[1][1][1] = unpack_4_e2m1_scaled_reg(w_cur1.y >> 16, m_cur1.x >> 24,
-                                            c_mag_lo, c_sign_tbl);
+      b[1][0][0] = unpack_4_e2m1_scaled_reg(
+          w_cur0.y, extract_m_u8_sm86<2>(m_cur0.x), c_mag_lo);
+      b[1][0][1] = unpack_4_e2m1_scaled_reg(
+          w_cur0.y >> 16, extract_m_u8_sm86<3>(m_cur0.x), c_mag_lo);
+      b[1][1][0] = unpack_4_e2m1_scaled_reg(
+          w_cur1.y, extract_m_u8_sm86<2>(m_cur1.x), c_mag_lo);
+      b[1][1][1] = unpack_4_e2m1_scaled_reg(
+          w_cur1.y >> 16, extract_m_u8_sm86<3>(m_cur1.x), c_mag_lo);
 
-      b[2][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.z, m_cur0.y & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
+      b[2][0][0] = unpack_4_e2m1_scaled_reg(
+          w_cur0.z, extract_m_u8_sm86<0>(m_cur0.y), c_mag_lo);
       b[2][0][1] = unpack_4_e2m1_scaled_reg(
-          w_cur0.z >> 16, (m_cur0.y >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
-      b[2][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.z, m_cur1.y & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
+          w_cur0.z >> 16, extract_m_u8_sm86<1>(m_cur0.y), c_mag_lo);
+      b[2][1][0] = unpack_4_e2m1_scaled_reg(
+          w_cur1.z, extract_m_u8_sm86<0>(m_cur1.y), c_mag_lo);
       b[2][1][1] = unpack_4_e2m1_scaled_reg(
-          w_cur1.z >> 16, (m_cur1.y >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
+          w_cur1.z >> 16, extract_m_u8_sm86<1>(m_cur1.y), c_mag_lo);
 
-      b[3][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.w, (m_cur0.y >> 16) & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
-      b[3][0][1] = unpack_4_e2m1_scaled_reg(w_cur0.w >> 16, m_cur0.y >> 24,
-                                            c_mag_lo, c_sign_tbl);
-      b[3][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.w, (m_cur1.y >> 16) & 0xFFU,
-                                            c_mag_lo, c_sign_tbl);
-      b[3][1][1] = unpack_4_e2m1_scaled_reg(w_cur1.w >> 16, m_cur1.y >> 24,
-                                            c_mag_lo, c_sign_tbl);
+      b[3][0][0] = unpack_4_e2m1_scaled_reg(
+          w_cur0.w, extract_m_u8_sm86<2>(m_cur0.y), c_mag_lo);
+      b[3][0][1] = unpack_4_e2m1_scaled_reg(
+          w_cur0.w >> 16, extract_m_u8_sm86<3>(m_cur0.y), c_mag_lo);
+      b[3][1][0] = unpack_4_e2m1_scaled_reg(
+          w_cur1.w, extract_m_u8_sm86<2>(m_cur1.y), c_mag_lo);
+      b[3][1][1] = unpack_4_e2m1_scaled_reg(
+          w_cur1.w >> 16, extract_m_u8_sm86<3>(m_cur1.y), c_mag_lo);
     }
 
     const std::uint32_t num_k256 =
@@ -468,76 +496,121 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_sm86_kernel(
   const int lane_id = tid & 31;
   const int group_in_warp = lane_id >> 2;
   const int thread_in_group = lane_id & 3;
-  const int col0 = ep_bn + warp_n * 16 + thread_in_group * 2;
-  const int col1 = col0 + 8;
+  const int lc0 = warp_n * 16 + thread_in_group * 2;
+  const int lc1 = lc0 + 8;
 
   float bias0_0 = 0.0F, bias0_1 = 0.0F, bias1_0 = 0.0F, bias1_1 = 0.0F;
   if constexpr (HAS_BIAS) {
     const __nv_bfloat162 bv0 =
-        *reinterpret_cast<const __nv_bfloat162 *>(bias + col0);
+        *reinterpret_cast<const __nv_bfloat162 *>(bias + ep_bn + lc0);
     const __nv_bfloat162 bv1 =
-        *reinterpret_cast<const __nv_bfloat162 *>(bias + col1);
+        *reinterpret_cast<const __nv_bfloat162 *>(bias + ep_bn + lc1);
     bias0_0 = __bfloat162float(__low2bfloat16(bv0));
     bias0_1 = __bfloat162float(__high2bfloat16(bv0));
     bias1_0 = __bfloat162float(__low2bfloat16(bv1));
     bias1_1 = __bfloat162float(__high2bfloat16(bv1));
   }
 
-#pragma unroll
-  for (int mt = 0; mt < 8; ++mt) {
-    const int r0 = ep_bm + mt * 16 + group_in_warp;
-    const int r1 = r0 + 8;
-    if (r0 < rows) {
-      const float rs0 = x_row_scales[r0];
-      __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
-      float y00 = HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
-                           : (acc[mt][0][0] * rs0);
-      float y01 = HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
-                           : (acc[mt][0][1] * rs0);
-      float y10 = HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
-                           : (acc[mt][1][0] * rs0);
-      float y11 = HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
-                           : (acc[mt][1][1] * rs0);
-      auto *dst00 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0);
-      if constexpr (ACCUMULATE) {
-        const float2 p0 = __bfloat1622float2(*dst00);
-        y00 += p0.x;
-        y01 += p0.y;
-      }
-      *dst00 = __floats2bfloat162_rn(y00, y01);
-      auto *dst01 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1);
-      if constexpr (ACCUMULATE) {
-        const float2 p1 = __bfloat1622float2(*dst01);
-        y10 += p1.x;
-        y11 += p1.y;
-      }
-      *dst01 = __floats2bfloat162_rn(y10, y11);
+  // Stage coalesced 16B STG.E.128 writeback through dead 48 KiB s_a.
+  __syncthreads();
+  if constexpr (!ACCUMULATE) {
+    constexpr int EP_STRIDE = 136; // +8 BF16 (+16B) eliminates bank conflicts
+    auto *s_out = reinterpret_cast<__nv_bfloat16(*)[EP_STRIDE]>(s_a);
+    float *s_rs = reinterpret_cast<float *>(
+        reinterpret_cast<char *>(s_a) + 128 * EP_STRIDE * sizeof(__nv_bfloat16));
+    if (tid < 128) {
+      const int gr = ep_bm + tid;
+      s_rs[tid] = (gr < rows) ? x_row_scales[gr] : 0.0F;
     }
-    if (r1 < rows) {
-      const float rs1 = x_row_scales[r1];
-      __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
-      float y02 = HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
-                           : (acc[mt][0][2] * rs1);
-      float y03 = HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
-                           : (acc[mt][0][3] * rs1);
-      float y12 = HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
-                           : (acc[mt][1][2] * rs1);
-      float y13 = HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
-                           : (acc[mt][1][3] * rs1);
-      auto *dst10 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0);
-      if constexpr (ACCUMULATE) {
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) {
+      const int lr0 = mt * 16 + group_in_warp;
+      const int lr1 = lr0 + 8;
+      const float rs0 = s_rs[lr0];
+      const float rs1 = s_rs[lr1];
+      const float y00 = HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
+                                 : (acc[mt][0][0] * rs0);
+      const float y01 = HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
+                                 : (acc[mt][0][1] * rs0);
+      const float y10 = HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
+                                 : (acc[mt][1][0] * rs0);
+      const float y11 = HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
+                                 : (acc[mt][1][1] * rs0);
+      const float y02 = HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
+                                 : (acc[mt][0][2] * rs1);
+      const float y03 = HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
+                                 : (acc[mt][0][3] * rs1);
+      const float y12 = HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
+                                 : (acc[mt][1][2] * rs1);
+      const float y13 = HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
+                                 : (acc[mt][1][3] * rs1);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc0]) =
+          __floats2bfloat162_rn(y00, y01);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc1]) =
+          __floats2bfloat162_rn(y10, y11);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc0]) =
+          __floats2bfloat162_rn(y02, y03);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc1]) =
+          __floats2bfloat162_rn(y12, y13);
+    }
+    __syncthreads();
+    const int r_base = tid >> 4;
+    const int c_v8 = tid & 15;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int lr = r_base + p * 16;
+      const int gr = ep_bm + lr;
+      if (FULL_M || gr < rows) {
+        *reinterpret_cast<uint4 *>(
+            y + static_cast<std::size_t>(gr) * out_features + ep_bn +
+            c_v8 * 8) = *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
+      }
+    }
+  } else {
+    // Direct FP32-exact BF162 RMW epilogue keeps ACCUMULATE strictly 0 spills.
+    const int col0 = ep_bn + lc0;
+    const int col1 = ep_bn + lc1;
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) {
+      const int r0 = ep_bm + mt * 16 + group_in_warp;
+      const int r1 = r0 + 8;
+      if (FULL_M || r0 < rows) {
+        const float rs0 = x_row_scales[r0];
+        __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
+        float y00 = HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
+                             : (acc[mt][0][0] * rs0);
+        float y01 = HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
+                             : (acc[mt][0][1] * rs0);
+        float y10 = HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
+                             : (acc[mt][1][0] * rs0);
+        float y11 = HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
+                             : (acc[mt][1][1] * rs0);
+        auto *dst00 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0);
+        const float2 p0 = __bfloat1622float2(*dst00);
+        *dst00 = __floats2bfloat162_rn(y00 + p0.x, y01 + p0.y);
+        auto *dst01 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1);
+        const float2 p1 = __bfloat1622float2(*dst01);
+        *dst01 = __floats2bfloat162_rn(y10 + p1.x, y11 + p1.y);
+      }
+      if (FULL_M || r1 < rows) {
+        const float rs1 = x_row_scales[r1];
+        __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
+        float y02 = HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
+                             : (acc[mt][0][2] * rs1);
+        float y03 = HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
+                             : (acc[mt][0][3] * rs1);
+        float y12 = HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
+                             : (acc[mt][1][2] * rs1);
+        float y13 = HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
+                             : (acc[mt][1][3] * rs1);
+        auto *dst10 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0);
         const float2 p0 = __bfloat1622float2(*dst10);
-        y02 += p0.x;
-        y03 += p0.y;
-      }
-      *dst10 = __floats2bfloat162_rn(y02, y03);
-      auto *dst11 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1);
-      if constexpr (ACCUMULATE) {
+        *dst10 = __floats2bfloat162_rn(y02 + p0.x, y03 + p0.y);
+        auto *dst11 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1);
         const float2 p1 = __bfloat1622float2(*dst11);
-        y12 += p1.x;
-        y13 += p1.y;
+        *dst11 = __floats2bfloat162_rn(y12 + p1.x, y13 + p1.y);
       }
-      *dst11 = __floats2bfloat162_rn(y12, y13);
     }
   }
 }
@@ -688,43 +761,43 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
 
       std::uint32_t b[4][2][2];
       {
-        const std::uint32_t c_mag_lo = 0x03020100U;
-        const std::uint32_t c_sign_tbl = 0x0000FF00U;
-        b[0][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.x, m_cur0.x & 0xFFU,
-                                              c_mag_lo, c_sign_tbl);
+        const std::uint32_t c_mag_lo =
+            FULL_M ? make_c_mag_lo_reg_sm86() : 0x03020100U;
+        b[0][0][0] = unpack_4_e2m1_scaled_reg(
+            w_cur0.x, extract_m_u8_sm86<0>(m_cur0.x), c_mag_lo);
         b[0][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.x >> 16, (m_cur0.x >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[0][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.x, m_cur1.x & 0xFFU,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur0.x >> 16, extract_m_u8_sm86<1>(m_cur0.x), c_mag_lo);
+        b[0][1][0] = unpack_4_e2m1_scaled_reg(
+            w_cur1.x, extract_m_u8_sm86<0>(m_cur1.x), c_mag_lo);
         b[0][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.x >> 16, (m_cur1.x >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
+            w_cur1.x >> 16, extract_m_u8_sm86<1>(m_cur1.x), c_mag_lo);
 
         b[1][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.y, (m_cur0.x >> 16) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[1][0][1] = unpack_4_e2m1_scaled_reg(w_cur0.y >> 16, m_cur0.x >> 24,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur0.y, extract_m_u8_sm86<2>(m_cur0.x), c_mag_lo);
+        b[1][0][1] = unpack_4_e2m1_scaled_reg(
+            w_cur0.y >> 16, extract_m_u8_sm86<3>(m_cur0.x), c_mag_lo);
         b[1][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.y, (m_cur1.x >> 16) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[1][1][1] = unpack_4_e2m1_scaled_reg(w_cur1.y >> 16, m_cur1.x >> 24,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur1.y, extract_m_u8_sm86<2>(m_cur1.x), c_mag_lo);
+        b[1][1][1] = unpack_4_e2m1_scaled_reg(
+            w_cur1.y >> 16, extract_m_u8_sm86<3>(m_cur1.x), c_mag_lo);
 
-        b[2][0][0] = unpack_4_e2m1_scaled_reg(w_cur0.z, m_cur0.y & 0xFFU,
-                                              c_mag_lo, c_sign_tbl);
+        b[2][0][0] = unpack_4_e2m1_scaled_reg(
+            w_cur0.z, extract_m_u8_sm86<0>(m_cur0.y), c_mag_lo);
         b[2][0][1] = unpack_4_e2m1_scaled_reg(
-            w_cur0.z >> 16, (m_cur0.y >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[2][1][0] = unpack_4_e2m1_scaled_reg(w_cur1.z, m_cur1.y & 0xFFU,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur0.z >> 16, extract_m_u8_sm86<1>(m_cur0.y), c_mag_lo);
+        b[2][1][0] = unpack_4_e2m1_scaled_reg(
+            w_cur1.z, extract_m_u8_sm86<0>(m_cur1.y), c_mag_lo);
         b[2][1][1] = unpack_4_e2m1_scaled_reg(
-            w_cur1.z >> 16, (m_cur1.y >> 8) & 0xFFU, c_mag_lo, c_sign_tbl);
+            w_cur1.z >> 16, extract_m_u8_sm86<1>(m_cur1.y), c_mag_lo);
 
         b[3][0][0] = unpack_4_e2m1_scaled_reg(
-            w_cur0.w, (m_cur0.y >> 16) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[3][0][1] = unpack_4_e2m1_scaled_reg(w_cur0.w >> 16, m_cur0.y >> 24,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur0.w, extract_m_u8_sm86<2>(m_cur0.y), c_mag_lo);
+        b[3][0][1] = unpack_4_e2m1_scaled_reg(
+            w_cur0.w >> 16, extract_m_u8_sm86<3>(m_cur0.y), c_mag_lo);
         b[3][1][0] = unpack_4_e2m1_scaled_reg(
-            w_cur1.w, (m_cur1.y >> 16) & 0xFFU, c_mag_lo, c_sign_tbl);
-        b[3][1][1] = unpack_4_e2m1_scaled_reg(w_cur1.w >> 16, m_cur1.y >> 24,
-                                              c_mag_lo, c_sign_tbl);
+            w_cur1.w, extract_m_u8_sm86<2>(m_cur1.y), c_mag_lo);
+        b[3][1][1] = unpack_4_e2m1_scaled_reg(
+            w_cur1.w >> 16, extract_m_u8_sm86<3>(m_cur1.y), c_mag_lo);
       }
 
       int ph_sm = phase;
@@ -836,27 +909,68 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_sm86_kernel(
   const int lane_id = tid & 31;
   const int group_in_warp = lane_id >> 2;
   const int thread_in_group = lane_id & 3;
-  const int col0 = ep_bn + warp_n * 16 + thread_in_group * 2;
-  const int col1 = col0 + 8;
-#pragma unroll
-  for (int mt = 0; mt < 8; ++mt) {
-    const int r0 = ep_bm + mt * 16 + group_in_warp;
-    const int r1 = r0 + 8;
-    if (r0 < rows) {
-      const float rs0 = x_row_scales[r0];
-      __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
-      *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0) =
-          __floats2bfloat162_rn(acc[mt][0][0] * rs0, acc[mt][0][1] * rs0);
-      *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1) =
-          __floats2bfloat162_rn(acc[mt][1][0] * rs0, acc[mt][1][1] * rs0);
+  const int lc0 = warp_n * 16 + thread_in_group * 2;
+  const int lc1 = lc0 + 8;
+
+  if constexpr (FULL_M) {
+    __syncthreads();
+    constexpr int EP_STRIDE = 136;
+    auto *s_out = reinterpret_cast<__nv_bfloat16(*)[EP_STRIDE]>(s_a);
+    float *s_rs = reinterpret_cast<float *>(
+        reinterpret_cast<char *>(s_a) + 128 * EP_STRIDE * sizeof(__nv_bfloat16));
+    if (tid < 128) {
+      s_rs[tid] = x_row_scales[ep_bm + tid];
     }
-    if (r1 < rows) {
-      const float rs1 = x_row_scales[r1];
-      __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
-      *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0) =
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) {
+      const int lr0 = mt * 16 + group_in_warp;
+      const int lr1 = lr0 + 8;
+      const float rs0 = s_rs[lr0];
+      const float rs1 = s_rs[lr1];
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc0]) =
+          __floats2bfloat162_rn(acc[mt][0][0] * rs0, acc[mt][0][1] * rs0);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc1]) =
+          __floats2bfloat162_rn(acc[mt][1][0] * rs0, acc[mt][1][1] * rs0);
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc0]) =
           __floats2bfloat162_rn(acc[mt][0][2] * rs1, acc[mt][0][3] * rs1);
-      *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1) =
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc1]) =
           __floats2bfloat162_rn(acc[mt][1][2] * rs1, acc[mt][1][3] * rs1);
+    }
+    __syncthreads();
+    const int r_base = tid >> 4;
+    const int c_v8 = tid & 15;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int lr = r_base + p * 16;
+      const int gr = ep_bm + lr;
+      *reinterpret_cast<uint4 *>(
+          y + static_cast<std::size_t>(gr) * out_features + ep_bn + c_v8 * 8) =
+          *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
+    }
+  } else {
+    const int col0 = ep_bn + lc0;
+    const int col1 = ep_bn + lc1;
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) {
+      const int r0 = ep_bm + mt * 16 + group_in_warp;
+      const int r1 = r0 + 8;
+      if (r0 < rows) {
+        const float rs0 = x_row_scales[r0];
+        __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
+        *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0) =
+            __floats2bfloat162_rn(acc[mt][0][0] * rs0, acc[mt][0][1] * rs0);
+        *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1) =
+            __floats2bfloat162_rn(acc[mt][1][0] * rs0, acc[mt][1][1] * rs0);
+      }
+      if (r1 < rows) {
+        const float rs1 = x_row_scales[r1];
+        __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
+        *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0) =
+            __floats2bfloat162_rn(acc[mt][0][2] * rs1, acc[mt][0][3] * rs1);
+        *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1) =
+            __floats2bfloat162_rn(acc[mt][1][2] * rs1, acc[mt][1][3] * rs1);
+      }
     }
   }
 }

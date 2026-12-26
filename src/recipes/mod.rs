@@ -5,7 +5,7 @@ use crate::request::LoadRecipeRequest;
 use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -97,6 +97,13 @@ pub struct GeneratedOutput {
     pub resolved_params: Value,
 }
 
+/// Runtime context passed into `LoadedRecipe::generate` for safe image input resolution.
+#[derive(Debug, Clone, Default)]
+pub struct GenerateContext {
+    pub output_dir: Option<PathBuf>,
+    pub allow_local_image_paths: bool,
+}
+
 pub trait LoadedRecipe: Send + Sync {
     fn id(&self) -> &'static str;
     fn residency(&self) -> &str;
@@ -111,6 +118,7 @@ pub trait LoadedRecipe: Send + Sync {
         &self,
         request_id: &str,
         params: &Value,
+        ctx: &GenerateContext,
         cancel: Arc<AtomicBool>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<GeneratedOutput>;

@@ -24,22 +24,31 @@ struct Flux3DiTConfig {
   int in_channels = 128;
   int txt_in_dim = 20480;     // 8 Qwen3-VL taps * 2560
   int mlp_hidden_dim = 9216;  // mlp_ratio = 3.0
-  int depth = 5;              // early mode blocks (image & txt)
+  int depth = 5;              // early mode blocks (image, image_cond & txt)
   int depth_single_blocks = 28;
   bool flow_map = true;
+  bool load_image_cond = false; // enable image_cond early blocks for I2I/edit
   float rope_theta = 10000.0F;
   float image_rope_scale = 0.5F;
   float norm_eps = 1.0e-6F;
 };
 
-// Precomputed per-prompt conditioning (txt_in(qwen_taps) + 4D RoPE tables).
+struct Flux3RefLatentView {
+  const float *data_nchw_f32 = nullptr; // [128, lat_h, lat_w] on GPU
+  int lat_h = 0;
+  int lat_w = 0;
+};
+
+// Precomputed per-prompt conditioning (txt_in + optional emb_in.image_cond + 4D RoPE).
 struct Flux3Conditioning {
   int txt_len = 0;
   int lat_h = 0;
   int lat_w = 0;
+  int ref_tokens = 0;
   gpu::DeviceBuffer<__nv_bfloat16> txt_emb; // [txt_len, 3072]
-  gpu::DeviceBuffer<float> rope_cos;        // [img_tokens + txt_len, 64]
-  gpu::DeviceBuffer<float> rope_sin;        // [img_tokens + txt_len, 64]
+  gpu::DeviceBuffer<__nv_bfloat16> ref_emb; // [ref_tokens, 3072] (empty for T2I)
+  gpu::DeviceBuffer<float> rope_cos;        // [img_tokens + ref_tokens + txt_len, 64]
+  gpu::DeviceBuffer<float> rope_sin;        // [img_tokens + ref_tokens + txt_len, 64]
 };
 
 // Static pre-allocated workspace for FLUX.3 denoising loop (CUDA Graph safe).
@@ -84,11 +93,13 @@ struct Flux3DiTWorkspace {
   gpu::DeviceBuffer<__nv_bfloat16> vec_zero;       // [3072]
   gpu::DeviceBuffer<__nv_bfloat16> vec_target;     // [3072]
   gpu::DeviceBuffer<__nv_bfloat16> vec_silu;       // [3072]
-  gpu::DeviceBuffer<__nv_bfloat16> early_mod_img;  // [9216] (shift, scale, gate)
-  gpu::DeviceBuffer<__nv_bfloat16> early_mod_txt;  // [9216]
-  gpu::DeviceBuffer<__nv_bfloat16> single_mod_img; // [9216]
-  gpu::DeviceBuffer<__nv_bfloat16> single_mod_txt; // [9216]
-  gpu::DeviceBuffer<__nv_bfloat16> final_mod_img;  // [6144] (shift, scale)
+  gpu::DeviceBuffer<__nv_bfloat16> early_mod_img;   // [9216] (shift, scale, gate)
+  gpu::DeviceBuffer<__nv_bfloat16> early_mod_cond;  // [9216]
+  gpu::DeviceBuffer<__nv_bfloat16> early_mod_txt;   // [9216]
+  gpu::DeviceBuffer<__nv_bfloat16> single_mod_img;  // [9216]
+  gpu::DeviceBuffer<__nv_bfloat16> single_mod_cond; // [9216]
+  gpu::DeviceBuffer<__nv_bfloat16> single_mod_txt;  // [9216]
+  gpu::DeviceBuffer<__nv_bfloat16> final_mod_img;   // [6144] (shift, scale)
 
   std::size_t total_bytes = 0;
 
@@ -107,15 +118,15 @@ public:
   Flux3DiT(const Flux3DiT &) = delete;
   Flux3DiT &operator=(const Flux3DiT &) = delete;
 
-  Flux3DiTWorkspace allocate_workspace(int max_txt_len, int lat_h,
-                                       int lat_w) const;
+  Flux3DiTWorkspace allocate_workspace(int max_txt_len, int lat_h, int lat_w,
+                                       int max_ref_tokens = 0) const;
 
-  // Precompute txt_in(qwen_taps) and 4D RoPE tables once per prompt.
-  Flux3Conditioning prepare_conditioning(cublasHandle_t blas,
-                                         cudaStream_t stream,
-                                         const __nv_bfloat16 *qwen_taps,
-                                         int txt_len, int lat_h,
-                                         int lat_w) const;
+  // Precompute txt_in(qwen_taps), optional emb_in.image_cond(refs), and 4D RoPE
+  // tables once per request.
+  Flux3Conditioning prepare_conditioning(
+      cublasHandle_t blas, cudaStream_t stream, const __nv_bfloat16 *qwen_taps,
+      int txt_len, int lat_h, int lat_w,
+      const std::vector<Flux3RefLatentView> &refs = {}) const;
 
   // Device-parameterized single denoising forward pass (100% CUDA Graph safe):
   //   d_step_params[0] = sigma * 1000.0F
@@ -167,7 +178,11 @@ private:
                  const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a,
                  int split_row, const __nv_bfloat16 *scale_b,
                  const __nv_bfloat16 *shift_b, const float *rope_cos,
-                 const float *rope_sin, int rows, Flux3DiTWorkspace &ws) const;
+                 const float *rope_sin, int rows, Flux3DiTWorkspace &ws,
+                 int split_row2 = -1,
+                 const __nv_bfloat16 *prev_gate_c = nullptr,
+                 const __nv_bfloat16 *scale_c = nullptr,
+                 const __nv_bfloat16 *shift_c = nullptr) const;
 
   DeviceId dev_;
   Flux3DiTConfig cfg_;
@@ -177,19 +192,23 @@ private:
 
   // Input / time / modulation / final projections (all BF16, bias=False)
   gpu::DeviceBuffer<__nv_bfloat16> emb_in_image_;       // [3072, 128]
+  gpu::DeviceBuffer<__nv_bfloat16> emb_in_image_cond_;  // [3072, 128] (I2I)
   gpu::DeviceBuffer<__nv_bfloat16> txt_in_;             // [3072, 20480]
   gpu::DeviceBuffer<__nv_bfloat16> time_in_w0_;         // [3072, 256]
   gpu::DeviceBuffer<__nv_bfloat16> time_in_w1_;         // [3072, 3072]
   gpu::DeviceBuffer<__nv_bfloat16> ref_time_in_w0_;     // [3072, 256]
   gpu::DeviceBuffer<__nv_bfloat16> ref_time_in_w1_;     // [3072, 3072]
   gpu::DeviceBuffer<__nv_bfloat16> early_mod_img_lin_;  // [9216, 3072]
+  gpu::DeviceBuffer<__nv_bfloat16> early_mod_cond_lin_; // [9216, 3072] (I2I)
   gpu::DeviceBuffer<__nv_bfloat16> early_mod_txt_lin_;  // [9216, 3072]
   gpu::DeviceBuffer<__nv_bfloat16> single_mod_img_lin_; // [9216, 3072]
+  gpu::DeviceBuffer<__nv_bfloat16> single_mod_cond_lin_;// [9216, 3072] (I2I)
   gpu::DeviceBuffer<__nv_bfloat16> single_mod_txt_lin_; // [9216, 3072]
   gpu::DeviceBuffer<__nv_bfloat16> final_mod_lin_;      // [6144, 3072]
   gpu::DeviceBuffer<__nv_bfloat16> final_linear_;       // [128, 3072]
 
   std::vector<BlockWeights> img_early_blocks_;
+  std::vector<BlockWeights> img_cond_early_blocks_;
   std::vector<BlockWeights> txt_early_blocks_;
   std::vector<BlockWeights> single_blocks_;
 };

@@ -23,6 +23,8 @@ export interface FieldSpec {
     | "boolean"
     | "select"
     | "resolution"
+    | "image"
+    | "image_list"
     | string;
   default: unknown;
   required?: boolean;

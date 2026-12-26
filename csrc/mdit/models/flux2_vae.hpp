@@ -26,7 +26,8 @@ class Flux2VAE {
 public:
   Flux2VAE(DeviceId dev, cudaStream_t stream,
            const std::string &safetensors_path, float bn_eps = 1.0e-4F,
-           std::optional<gpu::HalfDType> dtype_override = std::nullopt);
+           std::optional<gpu::HalfDType> dtype_override = std::nullopt,
+           bool load_encoder = false);
   ~Flux2VAE() = default;
 
   Flux2VAE(const Flux2VAE &) = delete;
@@ -40,7 +41,17 @@ public:
       int lat_h, int lat_w, int tile_size = 64, int overlap = 8,
       const std::function<bool()> &is_cancelled = nullptr) const;
 
+  // Encode host RGB uint8 [height, width, 3] (divisible by 16) to patchified
+  // and BatchNorm-normalized FLUX.2 latent [128, height/16, width/16] FP32 on GPU.
+  // `tile_size` and `overlap` are in the (H/8, W/8) unpatchified spatial grid.
+  gpu::DeviceBuffer<float> encode_tiled_from_rgb_u8(
+      cublasHandle_t blas, cudaStream_t stream,
+      const std::uint8_t *host_rgb_u8, int height, int width,
+      int tile_size = 128, int overlap = 8,
+      const std::function<bool()> &is_cancelled = nullptr) const;
+
   gpu::HalfDType dtype() const noexcept { return dtype_; }
+  bool has_encoder() const noexcept { return has_encoder_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 
 private:
@@ -84,8 +95,21 @@ private:
       int lat_h, int lat_w, int tile_size, int overlap,
       const std::function<bool()> &is_cancelled) const;
 
+  template <typename HalfT>
+  void encode_tile(cublasHandle_t blas, cudaStream_t stream,
+                   const HalfT *tile_rgb_nhwc, int th, int tw, HalfT *buf_a,
+                   HalfT *buf_b, HalfT *buf_c, HalfT *attn_scores,
+                   float *gn_stats, HalfT *tile_mu_out) const;
+
+  template <typename HalfT>
+  gpu::DeviceBuffer<float> encode_tiled_impl(
+      cublasHandle_t blas, cudaStream_t stream,
+      const std::uint8_t *host_rgb_u8, int height, int width, int tile_size,
+      int overlap, const std::function<bool()> &is_cancelled) const;
+
   DeviceId dev_;
   gpu::HalfDType dtype_ = gpu::HalfDType::BF16;
+  bool has_encoder_ = false;
   float bn_eps_ = 1.0e-4F;
 
   // Channels detected from checkpoint weights:
@@ -93,6 +117,7 @@ private:
   //   FLUX.2 small decoder VAE: [384, 384, 192, 96]
   int mid_ch_ = 512;
   int out_ch_ = 128;
+  int enc_mid_ch_ = 512;
 
   gpu::DeviceBuffer<float> bn_mean_; // [128] FP32
   gpu::DeviceBuffer<float> bn_var_;  // [128] FP32
@@ -109,6 +134,17 @@ private:
 
   gpu::DeviceBuffer<std::uint16_t> conv_norm_out_w_, conv_norm_out_b_; // out_ch
   Conv2dWeights conv_out_; // 3x3: out_ch -> 3
+
+  // Optional encoder weights (loaded when load_encoder == true)
+  Conv2dWeights enc_conv_in_; // 3x3: 3 -> 128
+  std::array<std::array<ResBlockWeights, 2>, 4> enc_down_res_;
+  std::array<Conv2dWeights, 3> enc_down_conv_; // stride-2 asym conv3x3
+  ResBlockWeights enc_mid_res0_;
+  MidAttnWeights enc_mid_attn_;
+  ResBlockWeights enc_mid_res1_;
+  gpu::DeviceBuffer<std::uint16_t> enc_norm_out_w_, enc_norm_out_b_;
+  Conv2dWeights enc_conv_out_; // 3x3: enc_mid_ch -> 64
+  Conv2dWeights quant_conv_;   // 1x1: 64 -> 64
 
   std::size_t total_weight_bytes_ = 0;
 };

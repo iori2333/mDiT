@@ -86,18 +86,24 @@ load_conv3x3_ohwi_half(DeviceId dev, cudaStream_t stream,
   return out;
 }
 
+// Evenly distribute the minimal number of tiles covering [0, total) with at
+// least `overlap` units between adjacent tiles. This maximizes feather width
+// across every seam without adding extra tiles (important for spatial
+// GroupNorm32 VAEs such as FLUX.2 at 2K/4K).
 std::vector<int> compute_tile_starts(int total, int tile_size, int overlap) {
   if (total <= tile_size) {
     return {0};
   }
-  const int stride = std::max(1, tile_size - overlap);
+  const int max_stride = std::max(1, tile_size - overlap);
+  const int span = total - tile_size;
+  const int intervals = (span + max_stride - 1) / max_stride;
   std::vector<int> starts;
-  for (int pos = 0; pos < total; pos += stride) {
-    if (pos + tile_size >= total) {
-      starts.push_back(std::max(0, total - tile_size));
-      break;
+  starts.reserve(static_cast<std::size_t>(intervals + 1));
+  for (int i = 0; i <= intervals; ++i) {
+    const int pos = (i == intervals) ? span : (span * i) / intervals;
+    if (starts.empty() || pos > starts.back()) {
+      starts.push_back(pos);
     }
-    starts.push_back(pos);
   }
   return starts;
 }
@@ -106,11 +112,13 @@ std::vector<int> compute_tile_starts(int total, int tile_size, int overlap) {
 
 Flux2VAE::Flux2VAE(DeviceId dev, cudaStream_t stream,
                    const std::string &safetensors_path, float bn_eps,
-                   std::optional<gpu::HalfDType> dtype_override)
+                   std::optional<gpu::HalfDType> dtype_override,
+                   bool load_encoder)
     : dev_(dev),
       dtype_(dtype_override.value_or(
           gpu::arch_precision_policy(gpu::query_device_arch(dev))
               .vae_half_dtype)),
+      has_encoder_(load_encoder),
       bn_eps_(bn_eps) {
   gpu::DeviceGuard guard(dev_);
   SafeTensorsFile st(safetensors_path);
@@ -162,12 +170,11 @@ Flux2VAE::Flux2VAE(DeviceId dev, cudaStream_t stream,
   conv_in_ = load_c3("decoder.conv_in");
   mid_ch_ = conv_in_.out_c;
 
-  mid_res0_ = load_res("decoder.mid.block_1");
-  {
-    const std::string ap = "decoder.mid.attn_1";
-    mid_attn_.norm_w =
+  auto load_mid_attn = [&](const std::string &ap, int ch) -> MidAttnWeights {
+    MidAttnWeights attn;
+    attn.norm_w =
         load_half_tensor_u16(dev_, stream, st, ap + ".norm.weight", dtype_);
-    mid_attn_.norm_b =
+    attn.norm_b =
         load_half_tensor_u16(dev_, stream, st, ap + ".norm.bias", dtype_);
     auto wq = read_tensor_as_half_u16(st, ap + ".q.weight", dtype_);
     auto wk = read_tensor_as_half_u16(st, ap + ".k.weight", dtype_);
@@ -187,29 +194,29 @@ Flux2VAE::Flux2VAE(DeviceId dev, cudaStream_t stream,
     bqkv.insert(bqkv.end(), bk.begin(), bk.end());
     bqkv.insert(bqkv.end(), bv.begin(), bv.end());
 
-    mid_attn_.to_qkv.in_c = mid_ch_;
-    mid_attn_.to_qkv.out_c = 3 * mid_ch_;
-    mid_attn_.to_qkv.w_ohwi =
-        gpu::DeviceBuffer<std::uint16_t>(dev_, wqkv.size());
-    mid_attn_.to_qkv.bias =
-        gpu::DeviceBuffer<std::uint16_t>(dev_, bqkv.size());
-    gpu::check_cuda(cudaMemcpyAsync(mid_attn_.to_qkv.w_ohwi.data(),
-                                    wqkv.data(),
+    attn.to_qkv.in_c = ch;
+    attn.to_qkv.out_c = 3 * ch;
+    attn.to_qkv.w_ohwi = gpu::DeviceBuffer<std::uint16_t>(dev_, wqkv.size());
+    attn.to_qkv.bias = gpu::DeviceBuffer<std::uint16_t>(dev_, bqkv.size());
+    gpu::check_cuda(cudaMemcpyAsync(attn.to_qkv.w_ohwi.data(), wqkv.data(),
                                     wqkv.size() * sizeof(std::uint16_t),
                                     cudaMemcpyHostToDevice, stream),
                     "Upload Flux2VAE mid_attn to_qkv");
-    gpu::check_cuda(cudaMemcpyAsync(mid_attn_.to_qkv.bias.data(), bqkv.data(),
+    gpu::check_cuda(cudaMemcpyAsync(attn.to_qkv.bias.data(), bqkv.data(),
                                     bqkv.size() * sizeof(std::uint16_t),
                                     cudaMemcpyHostToDevice, stream),
                     "Upload Flux2VAE mid_attn to_qkv bias");
     gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Flux2VAE mid_attn");
 
-    mid_attn_.to_out = load_c1(ap + ".proj_out");
-    total_weight_bytes_ += mid_attn_.norm_w.bytes() +
-                           mid_attn_.norm_b.bytes() +
-                           mid_attn_.to_qkv.w_ohwi.bytes() +
-                           mid_attn_.to_qkv.bias.bytes();
-  }
+    attn.to_out = load_c1(ap + ".proj_out");
+    total_weight_bytes_ += attn.norm_w.bytes() + attn.norm_b.bytes() +
+                           attn.to_qkv.w_ohwi.bytes() +
+                           attn.to_qkv.bias.bytes();
+    return attn;
+  };
+
+  mid_res0_ = load_res("decoder.mid.block_1");
+  mid_attn_ = load_mid_attn("decoder.mid.attn_1", mid_ch_);
   mid_res1_ = load_res("decoder.mid.block_2");
 
   // ComfyUI LDM decoder.up runs 3 -> 2 -> 1 -> 0 (3, 2, 1 have upsample.conv)
@@ -232,6 +239,38 @@ Flux2VAE::Flux2VAE(DeviceId dev, cudaStream_t stream,
   conv_out_ = load_c3("decoder.conv_out");
   out_ch_ = conv_out_.in_c;
   total_weight_bytes_ += conv_norm_out_w_.bytes() + conv_norm_out_b_.bytes();
+
+  if (load_encoder) {
+    if (!st.has("encoder.conv_in.weight")) {
+      throw std::runtime_error(
+          "Flux2VAE checkpoint does not contain encoder weights (use full "
+          "flux2_vae_full.safetensors for I2I): " +
+          safetensors_path);
+    }
+    enc_conv_in_ = load_c3("encoder.conv_in");
+    for (int b = 0; b < 4; ++b) {
+      const std::string bp = "encoder.down." + std::to_string(b);
+      for (int r = 0; r < 2; ++r) {
+        enc_down_res_[static_cast<std::size_t>(b)][static_cast<std::size_t>(r)] =
+            load_res(bp + ".block." + std::to_string(r));
+      }
+      if (b < 3) {
+        enc_down_conv_[static_cast<std::size_t>(b)] =
+            load_c3(bp + ".downsample.conv");
+      }
+    }
+    enc_mid_ch_ = enc_down_res_[3][1].conv2.out_c;
+    enc_mid_res0_ = load_res("encoder.mid.block_1");
+    enc_mid_attn_ = load_mid_attn("encoder.mid.attn_1", enc_mid_ch_);
+    enc_mid_res1_ = load_res("encoder.mid.block_2");
+    enc_norm_out_w_ =
+        load_half_tensor_u16(dev_, stream, st, "encoder.norm_out.weight", dtype_);
+    enc_norm_out_b_ =
+        load_half_tensor_u16(dev_, stream, st, "encoder.norm_out.bias", dtype_);
+    enc_conv_out_ = load_c3("encoder.conv_out");
+    quant_conv_ = load_c1("encoder.quant_conv");
+    total_weight_bytes_ += enc_norm_out_w_.bytes() + enc_norm_out_b_.bytes();
+  }
 
   gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Flux2VAE weight load");
 }
@@ -440,8 +479,13 @@ std::vector<std::uint8_t> Flux2VAE::decode_tiled_impl(
   for (std::size_t yi = 0; yi < y_starts.size(); ++yi) {
     const int ly0 = y_starts[yi];
     const int th = std::min(tile_size, unp_h - ly0);
-    const int f_top = (yi > 0) ? (overlap * 8) : 0;
-    const int f_bot = (yi + 1 < y_starts.size()) ? (overlap * 8) : 0;
+    const int ov_top =
+        (yi > 0) ? std::max(0, y_starts[yi - 1] + tile_size - ly0) : 0;
+    const int ov_bot = (yi + 1 < y_starts.size())
+                           ? std::max(0, ly0 + th - y_starts[yi + 1])
+                           : 0;
+    const int f_top = ov_top * 8;
+    const int f_bot = ov_bot * 8;
 
     for (std::size_t xi = 0; xi < x_starts.size(); ++xi) {
       if (is_cancelled && is_cancelled()) {
@@ -451,8 +495,13 @@ std::vector<std::uint8_t> Flux2VAE::decode_tiled_impl(
       }
       const int lx0 = x_starts[xi];
       const int tw = std::min(tile_size, unp_w - lx0);
-      const int f_left = (xi > 0) ? (overlap * 8) : 0;
-      const int f_right = (xi + 1 < x_starts.size()) ? (overlap * 8) : 0;
+      const int ov_left =
+          (xi > 0) ? std::max(0, x_starts[xi - 1] + tile_size - lx0) : 0;
+      const int ov_right = (xi + 1 < x_starts.size())
+                               ? std::max(0, lx0 + tw - x_starts[xi + 1])
+                               : 0;
+      const int f_left = ov_left * 8;
+      const int f_right = ov_right * 8;
 
       const HalfT *src_tile =
           z_post.data() +
@@ -499,6 +548,228 @@ std::vector<std::uint8_t> Flux2VAE::decode_tiled_to_rgb_u8(
       dtype_, [&]<typename HalfT>() -> std::vector<std::uint8_t> {
         return decode_tiled_impl<HalfT>(blas, stream, latent_nchw_f32, lat_h,
                                         lat_w, tile_size, overlap,
+                                        is_cancelled);
+      });
+}
+
+template <typename HalfT>
+void Flux2VAE::encode_tile(cublasHandle_t blas, cudaStream_t stream,
+                           const HalfT *tile_rgb_nhwc, int th, int tw,
+                           HalfT *buf_a, HalfT *buf_b, HalfT *buf_c,
+                           HalfT *attn_scores, float *gn_stats,
+                           HalfT *tile_mu_out) const {
+  constexpr float GN_EPS = 1.0e-6F;
+  int h = th * 8;
+  int w = tw * 8;
+
+  const int c0 = enc_down_res_[0][0].conv2.out_c; // 128
+  const int c1 = enc_down_res_[1][0].conv2.out_c; // 256
+  const int c2 = enc_down_res_[2][0].conv2.out_c; // 512
+
+  // encoder.conv_in: 3 -> c0
+  gpu::conv2d_3x3_nhwc<HalfT>(stream, tile_rgb_nhwc,
+                              as_half<HalfT>(enc_conv_in_.w_ohwi),
+                              as_half<HalfT>(enc_conv_in_.bias), nullptr, buf_a,
+                              h, w, 3, c0);
+
+  // down.0 (8x): c0 -> c0 + stride-2 asym downsample -> (4*th, 4*tw)
+  run_resblock<HalfT>(blas, stream, enc_down_res_[0][0], buf_a, buf_b, buf_c,
+                      nullptr, gn_stats, h, w);
+  run_resblock<HalfT>(blas, stream, enc_down_res_[0][1], buf_b, buf_a, buf_c,
+                      nullptr, gn_stats, h, w);
+  gpu::conv2d_3x3_stride2_asym_nhwc<HalfT>(
+      stream, buf_a, as_half<HalfT>(enc_down_conv_[0].w_ohwi),
+      as_half<HalfT>(enc_down_conv_[0].bias), buf_b, h, w, c0, c0);
+  h >>= 1;
+  w >>= 1;
+
+  // down.1 (4x): c0 -> c1 (w/ shortcut) -> c1 + stride-2 asym -> (2*th, 2*tw)
+  run_resblock<HalfT>(blas, stream, enc_down_res_[1][0], buf_b, buf_a, buf_c,
+                      attn_scores, gn_stats, h, w);
+  run_resblock<HalfT>(blas, stream, enc_down_res_[1][1], buf_a, buf_b, buf_c,
+                      nullptr, gn_stats, h, w);
+  gpu::conv2d_3x3_stride2_asym_nhwc<HalfT>(
+      stream, buf_b, as_half<HalfT>(enc_down_conv_[1].w_ohwi),
+      as_half<HalfT>(enc_down_conv_[1].bias), buf_a, h, w, c1, c1);
+  h >>= 1;
+  w >>= 1;
+
+  // down.2 (2x): c1 -> c2 (w/ shortcut) -> c2 + stride-2 asym -> (th, tw)
+  run_resblock<HalfT>(blas, stream, enc_down_res_[2][0], buf_a, buf_b, buf_c,
+                      attn_scores, gn_stats, h, w);
+  run_resblock<HalfT>(blas, stream, enc_down_res_[2][1], buf_b, buf_a, buf_c,
+                      nullptr, gn_stats, h, w);
+  gpu::conv2d_3x3_stride2_asym_nhwc<HalfT>(
+      stream, buf_a, as_half<HalfT>(enc_down_conv_[2].w_ohwi),
+      as_half<HalfT>(enc_down_conv_[2].bias), buf_b, h, w, c2, c2);
+  h >>= 1;
+  w >>= 1;
+
+  // down.3 (1x): c2 -> enc_mid_ch -> enc_mid_ch
+  run_resblock<HalfT>(blas, stream, enc_down_res_[3][0], buf_b, buf_a, buf_c,
+                      nullptr, gn_stats, h, w);
+  run_resblock<HalfT>(blas, stream, enc_down_res_[3][1], buf_a, buf_b, buf_c,
+                      nullptr, gn_stats, h, w);
+
+  // mid: block_1 -> attn_1 -> block_2
+  run_resblock<HalfT>(blas, stream, enc_mid_res0_, buf_b, buf_a, buf_c, nullptr,
+                      gn_stats, h, w);
+  {
+    const int pix = h * w;
+    gpu::groupnorm32_nhwc<HalfT>(
+        stream, buf_a, as_half<HalfT>(enc_mid_attn_.norm_w),
+        as_half<HalfT>(enc_mid_attn_.norm_b), buf_b, gn_stats, pix, enc_mid_ch_,
+        GN_EPS, /*apply_silu=*/false);
+    gpu::vae_linear_nhwc<HalfT>(blas, stream, buf_b,
+                                as_half<HalfT>(enc_mid_attn_.to_qkv.w_ohwi),
+                                as_half<HalfT>(enc_mid_attn_.to_qkv.bias),
+                                buf_c, pix, enc_mid_ch_, 3 * enc_mid_ch_);
+    gpu::wan_mid_attention_nhwc<HalfT>(blas, stream, buf_c, attn_scores, buf_b,
+                                       pix, enc_mid_ch_);
+    gpu::vae_linear_nhwc<HalfT>(blas, stream, buf_b,
+                                as_half<HalfT>(enc_mid_attn_.to_out.w_ohwi),
+                                as_half<HalfT>(enc_mid_attn_.to_out.bias),
+                                buf_c, pix, enc_mid_ch_, enc_mid_ch_);
+    gpu::vae_residual_add<HalfT>(stream, buf_a, buf_c,
+                                 static_cast<std::size_t>(pix) * enc_mid_ch_);
+  }
+  run_resblock<HalfT>(blas, stream, enc_mid_res1_, buf_a, buf_b, buf_c, nullptr,
+                      gn_stats, h, w);
+
+  // Head: GroupNorm32(enc_mid_ch) + SiLU -> conv_out(enc_mid_ch->64) -> quant_conv(64->64)
+  gpu::groupnorm32_nhwc<HalfT>(
+      stream, buf_b, as_half<HalfT>(enc_norm_out_w_),
+      as_half<HalfT>(enc_norm_out_b_), buf_a, gn_stats, h * w, enc_mid_ch_,
+      GN_EPS, /*apply_silu=*/true);
+  gpu::conv2d_3x3_nhwc<HalfT>(
+      stream, buf_a, as_half<HalfT>(enc_conv_out_.w_ohwi),
+      as_half<HalfT>(enc_conv_out_.bias), nullptr, buf_c, h, w, enc_mid_ch_,
+      64);
+  gpu::vae_linear_nhwc<HalfT>(blas, stream, buf_c,
+                              as_half<HalfT>(quant_conv_.w_ohwi),
+                              as_half<HalfT>(quant_conv_.bias), tile_mu_out,
+                              h * w, 64, 64);
+}
+
+template <typename HalfT>
+gpu::DeviceBuffer<float> Flux2VAE::encode_tiled_impl(
+    cublasHandle_t blas, cudaStream_t stream, const std::uint8_t *host_rgb_u8,
+    int height, int width, int tile_size, int overlap,
+    const std::function<bool()> &is_cancelled) const {
+  if (!has_encoder_) {
+    throw std::runtime_error(
+        "Flux2VAE was constructed with load_encoder=false");
+  }
+  if (height <= 0 || width <= 0 || (height % 16) != 0 || (width % 16) != 0) {
+    throw std::invalid_argument(
+        "Flux2VAE::encode requires positive height and width divisible by 16");
+  }
+  gpu::DeviceGuard guard(dev_);
+  const int unp_h = height / 8;
+  const int unp_w = width / 8;
+  const int unp_pix = unp_h * unp_w;
+  const int lat_h = height / 16;
+  const int lat_w = width / 16;
+
+  // 1. Upload full RGB uint8 image once.
+  const std::size_t rgb_bytes =
+      static_cast<std::size_t>(height) * static_cast<std::size_t>(width) * 3U;
+  gpu::DeviceBuffer<std::uint8_t> d_rgb(dev_, rgb_bytes);
+  gpu::check_cuda(cudaMemcpyAsync(d_rgb.data(), host_rgb_u8, rgb_bytes,
+                                  cudaMemcpyHostToDevice, stream),
+                  "Upload input RGB for Flux2VAE encode");
+
+  // 2. Allocate unpatchified [32, H/8, W/8] FP32 accumulators.
+  gpu::DeviceBuffer<float> unp_accum(dev_,
+                                     static_cast<std::size_t>(unp_pix) * 32U);
+  gpu::DeviceBuffer<float> weight_accum(dev_,
+                                        static_cast<std::size_t>(unp_pix));
+  gpu::check_cuda(
+      cudaMemsetAsync(unp_accum.data(), 0, unp_accum.bytes(), stream),
+      "Zero Flux2VAE encode unp_accum");
+  gpu::check_cuda(
+      cudaMemsetAsync(weight_accum.data(), 0, weight_accum.bytes(), stream),
+      "Zero Flux2VAE encode weight_accum");
+
+  // 3. Per-tile reusable scratch buffers.
+  const int max_th = std::min(tile_size, unp_h);
+  const int max_tw = std::min(tile_size, unp_w);
+  const std::size_t c0 = static_cast<std::size_t>(enc_down_res_[0][0].conv2.out_c);
+  const std::size_t c1 = static_cast<std::size_t>(enc_down_res_[1][0].conv2.out_c);
+  const std::size_t max_elems = std::max<std::size_t>(
+      static_cast<std::size_t>(max_th * 8) * (max_tw * 8) * c0,
+      static_cast<std::size_t>(max_th) * max_tw *
+          static_cast<std::size_t>(3 * enc_mid_ch_));
+  const std::size_t attn_elems = std::max<std::size_t>(
+      static_cast<std::size_t>(max_th * max_tw) * (max_th * max_tw),
+      static_cast<std::size_t>(max_th * 4) * (max_tw * 4) * c1);
+
+  gpu::DeviceBuffer<HalfT> tile_rgb(
+      dev_, static_cast<std::size_t>(max_th * 8) * (max_tw * 8) * 3U);
+  gpu::DeviceBuffer<HalfT> buf_a(dev_, max_elems);
+  gpu::DeviceBuffer<HalfT> buf_b(dev_, max_elems);
+  gpu::DeviceBuffer<HalfT> buf_c(dev_, max_elems);
+  gpu::DeviceBuffer<HalfT> attn_scores(dev_, attn_elems);
+  gpu::DeviceBuffer<float> gn_stats(dev_, 64U);
+  gpu::DeviceBuffer<HalfT> tile_mu(
+      dev_, static_cast<std::size_t>(max_th) * max_tw * 64U);
+
+  const auto y_starts = compute_tile_starts(unp_h, tile_size, overlap);
+  const auto x_starts = compute_tile_starts(unp_w, tile_size, overlap);
+
+  for (std::size_t yi = 0; yi < y_starts.size(); ++yi) {
+    const int ly0 = y_starts[yi];
+    const int th = std::min(tile_size, unp_h - ly0);
+    const int f_top =
+        (yi > 0) ? std::max(0, y_starts[yi - 1] + tile_size - ly0) : 0;
+    const int f_bot = (yi + 1 < y_starts.size())
+                          ? std::max(0, ly0 + th - y_starts[yi + 1])
+                          : 0;
+
+    for (std::size_t xi = 0; xi < x_starts.size(); ++xi) {
+      if (is_cancelled && is_cancelled()) {
+        gpu::check_cuda(cudaStreamSynchronize(stream),
+                        "Sync Flux2VAE encode before cancel");
+        throw CancelledError("MDIT_CANCELLED: cancelled during VAE encode");
+      }
+      const int lx0 = x_starts[xi];
+      const int tw = std::min(tile_size, unp_w - lx0);
+      const int f_left =
+          (xi > 0) ? std::max(0, x_starts[xi - 1] + tile_size - lx0) : 0;
+      const int f_right = (xi + 1 < x_starts.size())
+                              ? std::max(0, lx0 + tw - x_starts[xi + 1])
+                              : 0;
+
+      gpu::rgb_u8_tile_to_nhwc_half<HalfT>(stream, d_rgb.data(),
+                                           tile_rgb.data(), height, width,
+                                           ly0 * 8, lx0 * 8, th * 8, tw * 8);
+      encode_tile<HalfT>(blas, stream, tile_rgb.data(), th, tw, buf_a.data(),
+                         buf_b.data(), buf_c.data(), attn_scores.data(),
+                         gn_stats.data(), tile_mu.data());
+      gpu::accumulate_latent_tile_f32<HalfT>(
+          stream, tile_mu.data(), 64, 32, unp_accum.data(), weight_accum.data(),
+          unp_h, unp_w, ly0, lx0, th, tw, f_top, f_bot, f_left, f_right);
+    }
+  }
+
+  // 4. Finalize + 2x2 patchify + BatchNorm normalize -> [128, H/16, W/16] FP32.
+  gpu::DeviceBuffer<float> latent_out(
+      dev_, static_cast<std::size_t>(lat_h) * lat_w * 128U);
+  gpu::finalize_flux2_latent_f32(stream, unp_accum.data(), weight_accum.data(),
+                                 bn_mean_.data(), bn_var_.data(), bn_eps_,
+                                 latent_out.data(), lat_h, lat_w);
+  gpu::check_cuda(cudaStreamSynchronize(stream), "Sync Flux2VAE encode");
+  return latent_out;
+}
+
+gpu::DeviceBuffer<float> Flux2VAE::encode_tiled_from_rgb_u8(
+    cublasHandle_t blas, cudaStream_t stream, const std::uint8_t *host_rgb_u8,
+    int height, int width, int tile_size, int overlap,
+    const std::function<bool()> &is_cancelled) const {
+  return gpu::dispatch_half_dtype(
+      dtype_, [&]<typename HalfT>() -> gpu::DeviceBuffer<float> {
+        return encode_tiled_impl<HalfT>(blas, stream, host_rgb_u8, height,
+                                        width, tile_size, overlap,
                                         is_cancelled);
       });
 }

@@ -366,6 +366,123 @@ __global__ void flux_timestep_embed_ptr_kernel(
   out[i + half] = __float2bfloat16(static_cast<float>(sin(phase)));
 }
 
+__global__ void build_flux3_rope_image_segment_kernel(
+    float *__restrict__ cos_out, float *__restrict__ sin_out, int lat_h,
+    int lat_w, float l_index, float theta, float image_rope_scale) {
+  const int tokens = lat_h * lat_w;
+  const int idx =
+      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+  if (idx >= tokens * 64) {
+    return;
+  }
+  const int tok = idx / 64;
+  const int pair = idx % 64;
+  const int axis = pair / 16; // 0:t, 1:row, 2:col, 3:l
+  const int band = pair % 16;
+
+  double coord = 0.0;
+  if (axis == 1) {
+    coord = static_cast<double>(tok / lat_w) *
+            static_cast<double>(image_rope_scale);
+  } else if (axis == 2) {
+    coord = static_cast<double>(tok % lat_w) *
+            static_cast<double>(image_rope_scale);
+  } else if (axis == 3) {
+    coord = static_cast<double>(l_index);
+  }
+  const double omega =
+      1.0 / pow(static_cast<double>(theta), static_cast<double>(2 * band) / 32.0);
+  const double angle = coord * omega;
+  cos_out[idx] = static_cast<float>(cos(angle));
+  sin_out[idx] = static_cast<float>(sin(angle));
+}
+
+__global__ void build_flux3_rope_text_segment_kernel(
+    float *__restrict__ cos_out, float *__restrict__ sin_out, int text_len,
+    float theta) {
+  const int idx =
+      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+  if (idx >= text_len * 64) {
+    return;
+  }
+  const int tok = idx / 64;
+  const int pair = idx % 64;
+  const int axis = pair / 16;
+  const int band = pair % 16;
+  const double coord = (axis == 3) ? static_cast<double>(tok) : 0.0;
+  const double omega =
+      1.0 / pow(static_cast<double>(theta), static_cast<double>(2 * band) / 32.0);
+  const double angle = coord * omega;
+  cos_out[idx] = static_cast<float>(cos(angle));
+  sin_out[idx] = static_cast<float>(sin(angle));
+}
+
+__global__ void build_krea2_rope_image_segment_kernel(
+    float *__restrict__ cos_out, float *__restrict__ sin_out, int h_patches,
+    int w_patches, float index, float theta) {
+  const int tokens = h_patches * w_patches;
+  const int idx =
+      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+  if (idx >= tokens * 64) {
+    return;
+  }
+  const int tok = idx / 64;
+  const int pair = idx % 64;
+  double angle = 0.0;
+  if (pair < 16) {
+    const double omega =
+        1.0 / pow(static_cast<double>(theta), static_cast<double>(2 * pair) / 32.0);
+    angle = static_cast<double>(index) * omega;
+  } else if (pair < 40) {
+    const int p = pair - 16;
+    const double omega =
+        1.0 / pow(static_cast<double>(theta), static_cast<double>(2 * p) / 48.0);
+    angle = static_cast<double>(tok / w_patches) * omega;
+  } else {
+    const int p = pair - 40;
+    const double omega =
+        1.0 / pow(static_cast<double>(theta), static_cast<double>(2 * p) / 48.0);
+    angle = static_cast<double>(tok % w_patches) * omega;
+  }
+  cos_out[idx] = static_cast<float>(cos(angle));
+  sin_out[idx] = static_cast<float>(sin(angle));
+}
+
+__global__ void build_krea2_rope_text_segment_kernel(
+    float *__restrict__ cos_out, float *__restrict__ sin_out, int txt_len) {
+  const int idx =
+      static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x);
+  if (idx >= txt_len * 64) {
+    return;
+  }
+  cos_out[idx] = 1.0F;
+  sin_out[idx] = 0.0F;
+}
+
+__global__ void flow_init_sdedit_f32_kernel(float *__restrict__ latent,
+                                            const float *__restrict__ noise,
+                                            std::size_t count, float sigma) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx < count) {
+    const float one_minus = 1.0F - sigma;
+    latent[idx] = sigma * noise[idx] + one_minus * latent[idx];
+  }
+}
+
+__global__ void flow_euler_cfg_step_ptr_f32_kernel(
+    float *__restrict__ x, const float *__restrict__ v_cond,
+    const float *__restrict__ v_uncond, std::size_t count, float cfg_scale,
+    const float *__restrict__ d_dt) {
+  const std::size_t idx =
+      static_cast<std::size_t>(blockIdx.x) * THREADS + threadIdx.x;
+  if (idx < count) {
+    const float vu = v_uncond[idx];
+    const float v = vu + cfg_scale * (v_cond[idx] - vu);
+    x[idx] += d_dt[0] * v;
+  }
+}
+
 __global__ void flow_euler_step_ptr_f32_kernel(
     float *__restrict__ x, const float *__restrict__ model_out,
     std::size_t count, const float *__restrict__ d_dt) {
@@ -384,7 +501,10 @@ __global__ void layernorm_adaln_spans_bf16_kernel(
     const __nv_bfloat16 *__restrict__ scale_a,
     const __nv_bfloat16 *__restrict__ shift_a, int split_row,
     const __nv_bfloat16 *__restrict__ scale_b,
-    const __nv_bfloat16 *__restrict__ shift_b,
+    const __nv_bfloat16 *__restrict__ shift_b, int split_row2,
+    const __nv_bfloat16 *__restrict__ prev_gate_c,
+    const __nv_bfloat16 *__restrict__ scale_c,
+    const __nv_bfloat16 *__restrict__ shift_c,
     __nv_bfloat16 *__restrict__ out_bf16, int hidden_dim, float eps) {
   extern __shared__ uint2 s_staged[];
   using BlockReduce = cub::BlockReduce<float, THREADS>;
@@ -394,20 +514,29 @@ __global__ void layernorm_adaln_spans_bf16_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
-  const bool use_b = static_cast<int>(row) >= split_row;
+  const bool use_c =
+      (scale_c != nullptr) && (split_row2 >= 0) &&
+      (static_cast<int>(row) >= split_row2);
+  const bool use_b = !use_c && (static_cast<int>(row) >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
                    : nullptr;
-  const __nv_bfloat16 *pg =
-      HAS_RESIDUAL
-          ? ((prev_gate_b != nullptr && use_b) ? prev_gate_b : prev_gate_a)
-          : nullptr;
+  const __nv_bfloat16 *pg = nullptr;
+  if constexpr (HAS_RESIDUAL) {
+    if (use_c && prev_gate_c != nullptr) {
+      pg = prev_gate_c;
+    } else if (use_b && prev_gate_b != nullptr) {
+      pg = prev_gate_b;
+    } else {
+      pg = prev_gate_a;
+    }
+  }
   const auto *pg_v = reinterpret_cast<const uint2 *>(pg);
   const auto *sc_v = reinterpret_cast<const uint2 *>(
-      (scale_b != nullptr && use_b) ? scale_b : scale_a);
+      use_c ? scale_c : ((scale_b != nullptr && use_b) ? scale_b : scale_a));
   const auto *sh_v = reinterpret_cast<const uint2 *>(
-      (shift_b != nullptr && use_b) ? shift_b : shift_a);
+      use_c ? shift_c : ((shift_b != nullptr && use_b) ? shift_b : shift_a));
   auto *out_v = reinterpret_cast<uint2 *>(out_bf16) + row * vec_cols;
 
   float sum = 0.0F;
@@ -484,7 +613,10 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
     const __nv_bfloat16 *__restrict__ scale_a,
     const __nv_bfloat16 *__restrict__ shift_a, int split_row,
     const __nv_bfloat16 *__restrict__ scale_b,
-    const __nv_bfloat16 *__restrict__ shift_b, void *__restrict__ out_data,
+    const __nv_bfloat16 *__restrict__ shift_b, int split_row2,
+    const __nv_bfloat16 *__restrict__ prev_gate_c,
+    const __nv_bfloat16 *__restrict__ scale_c,
+    const __nv_bfloat16 *__restrict__ shift_c, void *__restrict__ out_data,
     std::uint8_t *__restrict__ out_block_scales,
     float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps) {
   extern __shared__ uint2 s_staged[];
@@ -496,20 +628,29 @@ __global__ void fused_layernorm_adaln_quant_spans_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
-  const bool use_b = static_cast<int>(row) >= split_row;
+  const bool use_c =
+      (scale_c != nullptr) && (split_row2 >= 0) &&
+      (static_cast<int>(row) >= split_row2);
+  const bool use_b = !use_c && (static_cast<int>(row) >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
                    : nullptr;
-  const __nv_bfloat16 *pg =
-      HAS_RESIDUAL
-          ? ((prev_gate_b != nullptr && use_b) ? prev_gate_b : prev_gate_a)
-          : nullptr;
+  const __nv_bfloat16 *pg = nullptr;
+  if constexpr (HAS_RESIDUAL) {
+    if (use_c && prev_gate_c != nullptr) {
+      pg = prev_gate_c;
+    } else if (use_b && prev_gate_b != nullptr) {
+      pg = prev_gate_b;
+    } else {
+      pg = prev_gate_a;
+    }
+  }
   const auto *pg_v = reinterpret_cast<const uint2 *>(pg);
   const auto *sc_v = reinterpret_cast<const uint2 *>(
-      (scale_b != nullptr && use_b) ? scale_b : scale_a);
+      use_c ? scale_c : ((scale_b != nullptr && use_b) ? scale_b : scale_a));
   const auto *sh_v = reinterpret_cast<const uint2 *>(
-      (shift_b != nullptr && use_b) ? shift_b : shift_a);
+      use_c ? shift_c : ((shift_b != nullptr && use_b) ? shift_b : shift_a));
 
   float sum = 0.0F;
   for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
@@ -946,7 +1087,10 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
     const __nv_bfloat16 *__restrict__ prev_gate,
     const __nv_bfloat16 *__restrict__ norm_weight,
     const __nv_bfloat16 *__restrict__ mod_scale,
-    const __nv_bfloat16 *__restrict__ mod_shift, void *__restrict__ out_data,
+    const __nv_bfloat16 *__restrict__ mod_shift, int split_row,
+    const __nv_bfloat16 *__restrict__ prev_gate_b,
+    const __nv_bfloat16 *__restrict__ mod_scale_b,
+    const __nv_bfloat16 *__restrict__ mod_shift_b, void *__restrict__ out_data,
     std::uint8_t *__restrict__ out_block_scales,
     float *__restrict__ out_row_scales, int rows, int hidden_dim, float eps) {
   extern __shared__ uint2 s_staged[];
@@ -957,17 +1101,28 @@ __global__ void fused_rmsnorm_adaln_quant_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
+  const bool use_b =
+      (split_row >= 0) && (static_cast<int>(row) >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
                    : nullptr;
   const auto *pg_v =
-      HAS_RESIDUAL ? reinterpret_cast<const uint2 *>(prev_gate) : nullptr;
+      HAS_RESIDUAL
+          ? reinterpret_cast<const uint2 *>(
+                (use_b && prev_gate_b != nullptr) ? prev_gate_b : prev_gate)
+          : nullptr;
   const auto *w_v = reinterpret_cast<const uint2 *>(norm_weight);
   const auto *sc_v =
-      HAS_ADALN ? reinterpret_cast<const uint2 *>(mod_scale) : nullptr;
+      HAS_ADALN
+          ? reinterpret_cast<const uint2 *>(
+                (use_b && mod_scale_b != nullptr) ? mod_scale_b : mod_scale)
+          : nullptr;
   const auto *sh_v =
-      HAS_ADALN ? reinterpret_cast<const uint2 *>(mod_shift) : nullptr;
+      HAS_ADALN
+          ? reinterpret_cast<const uint2 *>(
+                (use_b && mod_shift_b != nullptr) ? mod_shift_b : mod_shift)
+          : nullptr;
 
   float sq_sum = 0.0F;
   for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
@@ -1102,7 +1257,10 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
     const __nv_bfloat16 *__restrict__ prev_gate,
     const __nv_bfloat16 *__restrict__ norm_weight,
     const __nv_bfloat16 *__restrict__ mod_scale,
-    const __nv_bfloat16 *__restrict__ mod_shift,
+    const __nv_bfloat16 *__restrict__ mod_shift, int split_row,
+    const __nv_bfloat16 *__restrict__ prev_gate_b,
+    const __nv_bfloat16 *__restrict__ mod_scale_b,
+    const __nv_bfloat16 *__restrict__ mod_shift_b,
     void *__restrict__ out_nv4_data,
     std::uint8_t *__restrict__ out_nv4_block_scales,
     float *__restrict__ out_nv4_row_scales, void *__restrict__ out_fp8_data,
@@ -1117,15 +1275,22 @@ __global__ void fused_rmsnorm_adaln_quant_dual_kernel(
 
   const int vec_cols = hidden_dim >> 2;
   const std::size_t row = blockIdx.x;
+  const bool use_b =
+      (split_row >= 0) && (static_cast<int>(row) >= split_row);
   auto *x_v = reinterpret_cast<uint2 *>(x) + row * vec_cols;
   const auto *res_v =
       HAS_RESIDUAL ? (reinterpret_cast<const uint2 *>(residual) + row * vec_cols)
                    : nullptr;
   const auto *pg_v =
-      HAS_RESIDUAL ? reinterpret_cast<const uint2 *>(prev_gate) : nullptr;
+      HAS_RESIDUAL
+          ? reinterpret_cast<const uint2 *>(
+                (use_b && prev_gate_b != nullptr) ? prev_gate_b : prev_gate)
+          : nullptr;
   const auto *w_v = reinterpret_cast<const uint2 *>(norm_weight);
-  const auto *sc_v = reinterpret_cast<const uint2 *>(mod_scale);
-  const auto *sh_v = reinterpret_cast<const uint2 *>(mod_shift);
+  const auto *sc_v = reinterpret_cast<const uint2 *>(
+      (use_b && mod_scale_b != nullptr) ? mod_scale_b : mod_scale);
+  const auto *sh_v = reinterpret_cast<const uint2 *>(
+      (use_b && mod_shift_b != nullptr) ? mod_shift_b : mod_shift);
 
   float sq_sum = 0.0F;
   for (int col4 = threadIdx.x; col4 < vec_cols; col4 += THREADS) {
@@ -2109,7 +2274,9 @@ void fused_residual_rmsnorm_adaln_quant(
     const __nv_bfloat16 *residual, const __nv_bfloat16 *prev_gate,
     const __nv_bfloat16 *norm_weight, const __nv_bfloat16 *mod_scale,
     const __nv_bfloat16 *mod_shift, QuantizedActView out_act, int rows,
-    int hidden_dim, float eps) {
+    int hidden_dim, float eps, int split_row,
+    const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *mod_scale_b,
+    const __nv_bfloat16 *mod_shift_b) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *blk = static_cast<std::uint8_t *>(out_act.block_scales);
@@ -2121,22 +2288,26 @@ void fused_residual_rmsnorm_adaln_quant(
       fused_rmsnorm_adaln_quant_kernel<F, true, true>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, residual, prev_gate, norm_weight, mod_scale, mod_shift,
-              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps);
+              split_row, prev_gate_b, mod_scale_b, mod_shift_b, out_act.data,
+              blk, out_act.row_scales, rows, hidden_dim, eps);
     } else if (!has_res && has_adaln) {
       fused_rmsnorm_adaln_quant_kernel<F, false, true>
           <<<rows, THREADS, smem_bytes, stream>>>(
-              x, nullptr, nullptr, norm_weight, mod_scale, mod_shift,
-              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps);
+              x, nullptr, nullptr, norm_weight, mod_scale, mod_shift, split_row,
+              nullptr, mod_scale_b, mod_shift_b, out_act.data, blk,
+              out_act.row_scales, rows, hidden_dim, eps);
     } else if (has_res && !has_adaln) {
       fused_rmsnorm_adaln_quant_kernel<F, true, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
-              x, residual, prev_gate, norm_weight, nullptr, nullptr,
-              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps);
+              x, residual, prev_gate, norm_weight, nullptr, nullptr, split_row,
+              prev_gate_b, nullptr, nullptr, out_act.data, blk,
+              out_act.row_scales, rows, hidden_dim, eps);
     } else {
       fused_rmsnorm_adaln_quant_kernel<F, false, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
-              x, nullptr, nullptr, norm_weight, nullptr, nullptr, out_act.data,
-              blk, out_act.row_scales, rows, hidden_dim, eps);
+              x, nullptr, nullptr, norm_weight, nullptr, nullptr, -1, nullptr,
+              nullptr, nullptr, out_act.data, blk, out_act.row_scales, rows,
+              hidden_dim, eps);
     }
   };
 
@@ -2168,7 +2339,9 @@ void fused_residual_rmsnorm_adaln_quant_dual(
     const __nv_bfloat16 *prev_gate, const __nv_bfloat16 *norm_weight,
     const __nv_bfloat16 *mod_scale, const __nv_bfloat16 *mod_shift,
     QuantizedActView out_nvfp4, QuantizedActView out_fp8, int rows,
-    int hidden_dim, float eps) {
+    int hidden_dim, float eps, int split_row,
+    const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *mod_scale_b,
+    const __nv_bfloat16 *mod_shift_b) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *nv4_blk = static_cast<std::uint8_t *>(out_nvfp4.block_scales);
@@ -2176,13 +2349,15 @@ void fused_residual_rmsnorm_adaln_quant_dual(
     fused_rmsnorm_adaln_quant_dual_kernel<true>
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, residual, prev_gate, norm_weight, mod_scale, mod_shift,
-            out_nvfp4.data, nv4_blk, out_nvfp4.row_scales, out_fp8.data,
-            out_fp8.row_scales, rows, hidden_dim, eps);
+            split_row, prev_gate_b, mod_scale_b, mod_shift_b, out_nvfp4.data,
+            nv4_blk, out_nvfp4.row_scales, out_fp8.data, out_fp8.row_scales,
+            rows, hidden_dim, eps);
   } else {
     fused_rmsnorm_adaln_quant_dual_kernel<false>
         <<<rows, THREADS, smem_bytes, stream>>>(
-            x, nullptr, nullptr, norm_weight, mod_scale, mod_shift,
-            out_nvfp4.data, nv4_blk, out_nvfp4.row_scales, out_fp8.data,
+            x, nullptr, nullptr, norm_weight, mod_scale, mod_shift, split_row,
+            nullptr, mod_scale_b, mod_shift_b, out_nvfp4.data, nv4_blk,
+            out_nvfp4.row_scales, out_fp8.data,
             out_fp8.row_scales, rows, hidden_dim, eps);
   }
   check_cuda(cudaPeekAtLastError(),
@@ -2418,19 +2593,23 @@ void layernorm_adaln_spans_bf16(
     const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
     const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
     const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
-    __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps) {
+    __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps,
+    int split_row2, const __nv_bfloat16 *prev_gate_c,
+    const __nv_bfloat16 *scale_c, const __nv_bfloat16 *shift_c) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   if (residual != nullptr) {
     layernorm_adaln_spans_bf16_kernel<true>
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a, split_row,
-            scale_b, shift_b, out_bf16, hidden_dim, eps);
+            scale_b, shift_b, split_row2, prev_gate_c, scale_c, shift_c,
+            out_bf16, hidden_dim, eps);
   } else {
     layernorm_adaln_spans_bf16_kernel<false>
         <<<rows, THREADS, smem_bytes, stream>>>(
             x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row, scale_b,
-            shift_b, out_bf16, hidden_dim, eps);
+            shift_b, split_row2, nullptr, scale_c, shift_c, out_bf16,
+            hidden_dim, eps);
   }
   check_cuda(cudaPeekAtLastError(), "Launch layernorm_adaln_spans_bf16_kernel");
 }
@@ -2441,7 +2620,9 @@ void fused_layernorm_adaln_quant_spans(
     const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *scale_a,
     const __nv_bfloat16 *shift_a, int split_row, const __nv_bfloat16 *scale_b,
     const __nv_bfloat16 *shift_b, QuantizedActView out_act, int rows,
-    int hidden_dim, float eps) {
+    int hidden_dim, float eps, int split_row2,
+    const __nv_bfloat16 *prev_gate_c, const __nv_bfloat16 *scale_c,
+    const __nv_bfloat16 *shift_c) {
   const std::size_t smem_bytes =
       static_cast<std::size_t>(hidden_dim) * sizeof(__nv_bfloat16);
   auto *blk = static_cast<std::uint8_t *>(out_act.block_scales);
@@ -2451,14 +2632,15 @@ void fused_layernorm_adaln_quant_spans(
       fused_layernorm_adaln_quant_spans_kernel<F, true>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, residual, prev_gate_a, prev_gate_b, scale_a, shift_a,
-              split_row, scale_b, shift_b, out_act.data, blk,
-              out_act.row_scales, rows, hidden_dim, eps);
+              split_row, scale_b, shift_b, split_row2, prev_gate_c, scale_c,
+              shift_c, out_act.data, blk, out_act.row_scales, rows, hidden_dim,
+              eps);
     } else {
       fused_layernorm_adaln_quant_spans_kernel<F, false>
           <<<rows, THREADS, smem_bytes, stream>>>(
               x, nullptr, nullptr, nullptr, scale_a, shift_a, split_row,
-              scale_b, shift_b, out_act.data, blk, out_act.row_scales, rows,
-              hidden_dim, eps);
+              scale_b, shift_b, split_row2, nullptr, scale_c, shift_c,
+              out_act.data, blk, out_act.row_scales, rows, hidden_dim, eps);
     }
   };
   if (format == ActFormat::NVFP4) {
@@ -2504,6 +2686,80 @@ void build_flux3_rope_tables(cudaStream_t stream, float *cos_out,
   build_flux3_rope_tables_kernel<<<grid, THREADS, 0, stream>>>(
       cos_out, sin_out, lat_h, lat_w, text_len, theta, image_rope_scale);
   check_cuda(cudaPeekAtLastError(), "Launch build_flux3_rope_tables_kernel");
+}
+
+void build_flux3_rope_image_segment(cudaStream_t stream, float *cos_out,
+                                    float *sin_out, int lat_h, int lat_w,
+                                    float l_index, float theta,
+                                    float image_rope_scale) {
+  const int total = lat_h * lat_w * 64;
+  if (total <= 0) {
+    return;
+  }
+  const int grid = (total + THREADS - 1) / THREADS;
+  build_flux3_rope_image_segment_kernel<<<grid, THREADS, 0, stream>>>(
+      cos_out, sin_out, lat_h, lat_w, l_index, theta, image_rope_scale);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch build_flux3_rope_image_segment_kernel");
+}
+
+void build_flux3_rope_text_segment(cudaStream_t stream, float *cos_out,
+                                   float *sin_out, int text_len, float theta) {
+  const int total = text_len * 64;
+  if (total <= 0) {
+    return;
+  }
+  const int grid = (total + THREADS - 1) / THREADS;
+  build_flux3_rope_text_segment_kernel<<<grid, THREADS, 0, stream>>>(
+      cos_out, sin_out, text_len, theta);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch build_flux3_rope_text_segment_kernel");
+}
+
+void build_krea2_rope_image_segment(cudaStream_t stream, float *cos_out,
+                                    float *sin_out, int h_patches,
+                                    int w_patches, float index, float theta) {
+  const int total = h_patches * w_patches * 64;
+  if (total <= 0) {
+    return;
+  }
+  const int grid = (total + THREADS - 1) / THREADS;
+  build_krea2_rope_image_segment_kernel<<<grid, THREADS, 0, stream>>>(
+      cos_out, sin_out, h_patches, w_patches, index, theta);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch build_krea2_rope_image_segment_kernel");
+}
+
+void build_krea2_rope_text_segment(cudaStream_t stream, float *cos_out,
+                                   float *sin_out, int txt_len) {
+  const int total = txt_len * 64;
+  if (total <= 0) {
+    return;
+  }
+  const int grid = (total + THREADS - 1) / THREADS;
+  build_krea2_rope_text_segment_kernel<<<grid, THREADS, 0, stream>>>(
+      cos_out, sin_out, txt_len);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch build_krea2_rope_text_segment_kernel");
+}
+
+void flow_init_sdedit_f32(cudaStream_t stream, float *latent,
+                          const float *noise, std::size_t count, float sigma) {
+  const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
+  flow_init_sdedit_f32_kernel<<<grid, THREADS, 0, stream>>>(latent, noise,
+                                                            count, sigma);
+  check_cuda(cudaPeekAtLastError(), "Launch flow_init_sdedit_f32_kernel");
+}
+
+void flow_euler_cfg_step_ptr_f32(cudaStream_t stream, float *x,
+                                 const float *v_cond, const float *v_uncond,
+                                 std::size_t count, float cfg_scale,
+                                 const float *d_dt_f32) {
+  const int grid = static_cast<int>((count + THREADS - 1) / THREADS);
+  flow_euler_cfg_step_ptr_f32_kernel<<<grid, THREADS, 0, stream>>>(
+      x, v_cond, v_uncond, count, cfg_scale, d_dt_f32);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch flow_euler_cfg_step_ptr_f32_kernel");
 }
 
 void build_1d_rope_tables_padded(cudaStream_t stream, float *cos_out,

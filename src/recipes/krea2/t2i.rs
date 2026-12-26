@@ -1,6 +1,6 @@
-use crate::ffi::krea2_t2i::{ffi as krea2_ffi, ProgressEvent, ProgressSink, SendKrea2Handle};
+use crate::ffi::krea2::{ffi as krea2_ffi, ProgressEvent, ProgressSink, SendKrea2Handle};
 use crate::recipes::{
-    arch_precision_labels, parse_residency_i32, FieldSpec, GeneratedOutput,
+    arch_precision_labels, parse_residency_i32, FieldSpec, GenerateContext, GeneratedOutput,
     LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
     SelectOption,
 };
@@ -706,6 +706,7 @@ impl LoadedRecipe for Krea2T2ILoaded {
         &self,
         request_id: &str,
         params_val: &Value,
+        _ctx: &GenerateContext,
         cancel: Arc<AtomicBool>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<GeneratedOutput> {

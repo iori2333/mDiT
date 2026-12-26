@@ -21,7 +21,8 @@ class Wan21VAE {
 public:
   Wan21VAE(DeviceId dev, cudaStream_t stream,
            const std::string &safetensors_path,
-           std::optional<gpu::HalfDType> dtype_override = std::nullopt);
+           std::optional<gpu::HalfDType> dtype_override = std::nullopt,
+           bool load_encoder = false);
   ~Wan21VAE() = default;
 
   Wan21VAE(const Wan21VAE &) = delete;
@@ -34,7 +35,17 @@ public:
       int lat_h, int lat_w, int tile_size = 64, int overlap = 8,
       const std::function<bool()> &is_cancelled = nullptr) const;
 
+  // Encode host RGB uint8 [height, width, 3] (divisible by 8) to normalized
+  // Wan2.1 latent [16, height/8, width/8] FP32 on GPU using tiled 2D NHWC encode.
+  // Requires `load_encoder = true` at construction time.
+  gpu::DeviceBuffer<float> encode_tiled_from_rgb_u8(
+      cublasHandle_t blas, cudaStream_t stream,
+      const std::uint8_t *host_rgb_u8, int height, int width,
+      int tile_size = 128, int overlap = 8,
+      const std::function<bool()> &is_cancelled = nullptr) const;
+
   gpu::HalfDType dtype() const noexcept { return dtype_; }
+  bool has_encoder() const noexcept { return has_encoder_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 
 private:
@@ -77,8 +88,21 @@ private:
       int lat_h, int lat_w, int tile_size, int overlap,
       const std::function<bool()> &is_cancelled) const;
 
+  template <typename HalfT>
+  void encode_tile(cublasHandle_t blas, cudaStream_t stream,
+                   const HalfT *tile_rgb_nhwc, int th, int tw, HalfT *buf_a,
+                   HalfT *buf_b, HalfT *buf_c, HalfT *attn_scores,
+                   HalfT *tile_mu_out) const;
+
+  template <typename HalfT>
+  gpu::DeviceBuffer<float> encode_tiled_impl(
+      cublasHandle_t blas, cudaStream_t stream,
+      const std::uint8_t *host_rgb_u8, int height, int width, int tile_size,
+      int overlap, const std::function<bool()> &is_cancelled) const;
+
   DeviceId dev_;
   gpu::HalfDType dtype_ = gpu::HalfDType::BF16;
+  bool has_encoder_ = false;
   Conv2dWeights conv2_;         // 1x1: 16 -> 16
   Conv2dWeights decoder_conv1_; // 3x3: 16 -> 384
   ResBlockWeights mid0_;        // 384 -> 384
@@ -95,6 +119,22 @@ private:
 
   gpu::DeviceBuffer<std::uint16_t> head_gamma_; // 96
   Conv2dWeights head_conv_;                     // 3x3: 96 -> 3
+
+  // Optional encoder weights (loaded when load_encoder == true):
+  // downsamples[0..10]:
+  // 0,1: Res(96->96); 2: Down2x(96->96);
+  // 3: Res(96->192 w/ shortcut), 4: Res(192->192); 5: Down2x(192->192);
+  // 6: Res(192->384 w/ shortcut), 7: Res(384->384); 8: Down2x(384->384);
+  // 9,10: Res(384->384).
+  Conv2dWeights enc_conv1_; // 3x3: 3 -> 96
+  std::array<ResBlockWeights, 8> enc_down_res_;
+  std::array<Conv2dWeights, 3> enc_down_conv_;
+  ResBlockWeights enc_mid0_; // 384 -> 384
+  MidAttnWeights enc_mid1_;  // 384 attn
+  ResBlockWeights enc_mid2_; // 384 -> 384
+  gpu::DeviceBuffer<std::uint16_t> enc_head_gamma_; // 384
+  Conv2dWeights enc_head_conv_;                     // 3x3: 384 -> 32
+  Conv2dWeights conv1_;                             // 1x1: 32 -> 32
 
   std::size_t total_weight_bytes_ = 0;
 };

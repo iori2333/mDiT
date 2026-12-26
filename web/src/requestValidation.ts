@@ -140,11 +140,30 @@ function validateParamField(
     return;
   }
 
-  if (field.widget === "textarea" || field.widget === "text") {
+  if (field.widget === "textarea" || field.widget === "text" || field.widget === "image") {
     if (typeof v !== "string") {
       errors.push(`params.${field.key} 必须为字符串`);
     } else if (field.required && !v.trim()) {
       errors.push(`params.${field.key} 不能为空`);
+    }
+    return;
+  }
+
+  if (field.widget === "image_list") {
+    if (!Array.isArray(v)) {
+      errors.push(`params.${field.key} 必须为图像数组`);
+      return;
+    }
+    const validItems = v.filter((x) => typeof x === "string" && x.trim().length > 0);
+    if (validItems.length !== v.length) {
+      errors.push(`params.${field.key} 中每一项必须为非空图像字符串`);
+    }
+    const minCount = field.min ?? (field.required ? 1 : 0);
+    if (validItems.length < minCount) {
+      errors.push(`params.${field.key} 至少需要 ${minCount} 张图像`);
+    }
+    if (field.max !== undefined && validItems.length > field.max) {
+      errors.push(`params.${field.key} 最多支持 ${field.max} 张图像`);
     }
     return;
   }

@@ -1,11 +1,13 @@
 import { useState } from "react";
-import type { FieldSpec, RecipeEntry, SseProgressEvent } from "../api";
+import type { FieldSpec, OutputItem, RecipeEntry, SseProgressEvent } from "../api";
+import { resolveApiUrl } from "../api";
 import { IconDice, IconSliders, IconSpark, IconSwap } from "./Icons";
 
 export const STAGE_LABELS: Record<string, string> = {
   accepted: "请求已接收",
   queued: "排队等待 GPU",
   started: "初始化推理",
+  vae_encode: "VAE 编码",
   text_encode: "文本编码",
   prepare_cond: "预处理条件特征",
   denoise: "扩散去噪",
@@ -13,10 +15,59 @@ export const STAGE_LABELS: Record<string, string> = {
   image_encode: "编码并保存图像",
 };
 
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("读取图像失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function previewSrcForImageSpec(spec: string, baseUrl: string): string | null {
+  const s = spec.trim();
+  if (!s) return null;
+  if (s.startsWith("data:image/")) return s;
+  if (s.startsWith("output:")) {
+    const fname = s.slice("output:".length).trim();
+    if (!fname) return null;
+    return resolveApiUrl(baseUrl, `/v1/outputs/${encodeURIComponent(fname)}`);
+  }
+  return null;
+}
+
+function labelForImageSpec(spec: string): string {
+  const s = spec.trim();
+  if (s.startsWith("data:image/")) return "本地上传图像";
+  if (s.startsWith("output:")) return s.slice("output:".length);
+  return s;
+}
+
+function alignTo16(v: number): number {
+  return Math.max(256, Math.min(4096, Math.round(v / 16) * 16));
+}
+
+function probeImageDimensions(src: string): Promise<{ width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        resolve({ width: img.naturalWidth, height: img.naturalHeight });
+      } else {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 interface ParamPanelProps {
   recipe: RecipeEntry | null;
   params: Record<string, unknown>;
   onChangeParams: (next: Record<string, unknown>) => void;
+  baseUrl?: string;
+  outputs?: OutputItem[];
   isLoaded: boolean;
   isLoadingRecipe: boolean;
   isGenerating: boolean;
@@ -36,6 +87,8 @@ export function ParamPanel({
   recipe,
   params,
   onChangeParams,
+  baseUrl = "",
+  outputs = [],
   isLoaded,
   isLoadingRecipe,
   isGenerating,
@@ -69,12 +122,182 @@ export function ParamPanel({
       return Number(params[wk]) > 0 && Number(params[hk]) > 0;
     }
     const v = params[f.key];
+    if (f.widget === "image_list") {
+      const list = Array.isArray(v)
+        ? v.filter((x) => typeof x === "string" && x.trim().length > 0)
+        : [];
+      return list.length >= (f.min ?? 1);
+    }
     if (typeof v === "string") return v.trim().length > 0;
     return v !== undefined && v !== null;
   });
 
   const renderField = (field: FieldSpec) => {
     const val = params[field.key] ?? field.default;
+
+    if (field.widget === "image" || field.widget === "image_list") {
+      const isMulti = field.widget === "image_list";
+      const maxCount = isMulti ? Math.max(1, Number(field.max ?? 10)) : 1;
+      const items: string[] = isMulti
+        ? Array.isArray(val)
+          ? val.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : []
+        : typeof val === "string" && val.trim().length > 0
+          ? [val]
+          : [];
+
+      const commitItems = (next: string[]) => {
+        if (isMulti) {
+          setField(field.key, next.slice(0, maxCount));
+        } else {
+          setField(field.key, next[0] ?? "");
+        }
+      };
+
+      const addFiles = async (fileList: FileList | File[]) => {
+        const files = Array.from(fileList).filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(f.name));
+        if (files.length === 0) return;
+        const urls = await Promise.all(files.map(readFileAsDataUrl));
+        if (isMulti) {
+          commitItems([...items, ...urls]);
+        } else {
+          commitItems([urls[0]]);
+        }
+      };
+
+      const applyImageSize = async (spec: string) => {
+        const wk = field.width_key;
+        const hk = field.height_key;
+        if (!wk || !hk) return;
+        const src = previewSrcForImageSpec(spec, baseUrl);
+        if (!src) return;
+        const dims = await probeImageDimensions(src);
+        if (dims) {
+          onChangeParams({
+            ...params,
+            [wk]: alignTo16(dims.width),
+            [hk]: alignTo16(dims.height),
+          });
+        }
+      };
+
+      return (
+        <div key={field.key} className="panel-section img-field">
+          <div className="panel-section__head">
+            <label className="field__label" htmlFor={`f-${field.key}`}>
+              {field.label}
+            </label>
+            {field.description && <span className="hint-tag">{field.description}</span>}
+          </div>
+
+          {items.length > 0 && (
+            <div className={`img-thumb-grid ${isMulti ? "img-thumb-grid--multi" : ""}`}>
+              {items.map((spec, idx) => {
+                const src = previewSrcForImageSpec(spec, baseUrl);
+                return (
+                  <div key={`${idx}-${spec.slice(0, 24)}`} className="img-thumb-card">
+                    {src ? (
+                      <img src={src} alt={labelForImageSpec(spec)} className="img-thumb-card__img" />
+                    ) : (
+                      <div className="img-thumb-card__placeholder">{labelForImageSpec(spec)}</div>
+                    )}
+                    {isMulti && (
+                      <span className="img-thumb-card__badge">{`<ref_image_${idx}>`}</span>
+                    )}
+                    <div className="img-thumb-card__bar">
+                      {field.width_key && field.height_key && src && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--xs"
+                          onClick={() => void applyImageSize(spec)}
+                          title="将输出分辨率匹配到此参考图尺寸（按 16 对齐）"
+                        >
+                          匹配尺寸
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--xs"
+                        onClick={() => commitItems(items.filter((_, i) => i !== idx))}
+                        aria-label={`移除图像 ${idx + 1}`}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {(isMulti ? items.length < maxCount : true) && (
+            <div
+              className="img-dropzone"
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer.files?.length) {
+                  void addFiles(e.dataTransfer.files);
+                }
+              }}
+            >
+              <label className="img-dropzone__label" htmlFor={`f-${field.key}`}>
+                <span>
+                  {items.length === 0
+                    ? field.placeholder || "点击或拖拽上传图像 (PNG / JPEG / WebP)"
+                    : isMulti
+                      ? `+ 添加参考图 (${items.length}/${maxCount})`
+                      : "点击或拖拽替换输入图"}
+                </span>
+                <input
+                  id={`f-${field.key}`}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple={isMulti}
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      void addFiles(e.target.files);
+                    }
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+
+              {outputs.length > 0 && (
+                <select
+                  className="input img-dropzone__gallery"
+                  aria-label="从生成图库选择"
+                  value=""
+                  onChange={(e) => {
+                    const fname = e.target.value;
+                    if (!fname) return;
+                    const ref = `output:${fname}`;
+                    if (isMulti) {
+                      commitItems([...items, ref]);
+                    } else {
+                      commitItems([ref]);
+                    }
+                  }}
+                >
+                  <option value="">或从右侧输出图库选取...</option>
+                  {outputs.slice(0, 30).map((o) => (
+                    <option key={o.filename} value={o.filename}>
+                      {o.filename}
+                      {o.width && o.height ? ` (${o.width}×${o.height})` : ""}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
 
     if (field.widget === "textarea") {
       return (

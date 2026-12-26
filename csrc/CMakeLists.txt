@@ -84,14 +84,16 @@ endfunction()
 add_library(mdit_core STATIC ${MDIT_CORE_SOURCES})
 mdit_configure_target(mdit_core)
 
-add_library(mdit_recipe_krea2_t2i STATIC
+add_library(mdit_recipe_krea2 STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/krea2/t2i.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/krea2/i2i.cpp"
 )
-mdit_configure_target(mdit_recipe_krea2_t2i)
-target_link_libraries(mdit_recipe_krea2_t2i PUBLIC mdit_core)
+mdit_configure_target(mdit_recipe_krea2)
+target_link_libraries(mdit_recipe_krea2 PUBLIC mdit_core)
 
-add_library(mdit_recipe_flux3_klein_t2i STATIC
+add_library(mdit_recipe_flux3_klein STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/flux3_klein/t2i.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/flux3_klein/i2i.cpp"
 )
-mdit_configure_target(mdit_recipe_flux3_klein_t2i)
-target_link_libraries(mdit_recipe_flux3_klein_t2i PUBLIC mdit_core)
+mdit_configure_target(mdit_recipe_flux3_klein)
+target_link_libraries(mdit_recipe_flux3_klein PUBLIC mdit_core)

@@ -1,5 +1,6 @@
 mod export;
 mod ffi;
+mod image_input;
 mod image_meta;
 mod recipes;
 mod request;
@@ -8,7 +9,7 @@ mod tokenizer;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use recipes::{arch_precision_labels, is_cancelled_err, RecipeRegistry};
+use recipes::{arch_precision_labels, is_cancelled_err, GenerateContext, RecipeRegistry};
 use request::{default_models_dir, LoadRecipeRequest, MditRequestFile};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -221,7 +222,16 @@ async fn cmd_generate(
         let models_json = loaded.models_json();
         let residency = loaded.residency().to_string();
         let recipe_id = loaded.id().to_string();
-        let out = loaded.generate("cli", &params, cancel, emit)?;
+        let out = loaded.generate(
+            "cli",
+            &params,
+            &GenerateContext {
+                output_dir: None,
+                allow_local_image_paths: true,
+            },
+            cancel,
+            emit,
+        )?;
         Ok::<_, anyhow::Error>((out, recipe_id, residency, models_json))
     })
     .await?;
@@ -280,30 +290,60 @@ async fn cmd_generate(
 
     let tm = &out.timings;
     let total_ms = tm["total_ms"].as_f64().unwrap_or(0.0);
-    println!(
-        "[mdit] saved {} ({:.2} MB, {}x{}, seed={})\n  \
-         Stage 1 (Text):   load={:.2}s, encode={:.1}ms\n  \
-         Stage 2 (DiT):    load+lora={:.2}s, cond={:.1}ms, graph_cap={:.1}ms, denoise={:.2}s\n  \
-         Stage 3 (VAE):    load={:.2}s, decode={:.2}s\n  \
-         Image save:       {:.2}s\n  \
-         TOTAL (engine):   {:.2}s  (with save: {:.2}s)",
-        output.display(),
-        img_bytes.len() as f64 / 1e6,
-        out.width,
-        out.height,
-        out.seed,
-        tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
-        tm["encode_text_ms"].as_f64().unwrap_or(0.0),
-        tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,
-        tm["prepare_cond_ms"].as_f64().unwrap_or(0.0),
-        tm["graph_capture_ms"].as_f64().unwrap_or(0.0),
-        tm["denoise_ms"].as_f64().unwrap_or(0.0) / 1e3,
-        tm["load_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,
-        tm["vae_decode_ms"].as_f64().unwrap_or(0.0) / 1e3,
-        save_ms / 1e3,
-        total_ms / 1e3,
-        (total_ms + save_ms) / 1e3,
-    );
+    let vae_enc_ms = tm["vae_encode_ms"].as_f64().unwrap_or(0.0);
+    if vae_enc_ms > 0.0 {
+        println!(
+            "[mdit] saved {} ({:.2} MB, {}x{}, seed={})\n  \
+             Stage 0 (VAE Enc): encode={:.1}ms\n  \
+             Stage 1 (Text):    load={:.2}s, encode={:.1}ms\n  \
+             Stage 2 (DiT):     load+lora={:.2}s, cond={:.1}ms, graph_cap={:.1}ms, denoise={:.2}s\n  \
+             Stage 3 (VAE Dec): load={:.2}s, decode={:.2}s\n  \
+             Image save:        {:.2}s\n  \
+             TOTAL (engine):    {:.2}s  (with save: {:.2}s)",
+            output.display(),
+            img_bytes.len() as f64 / 1e6,
+            out.width,
+            out.height,
+            out.seed,
+            vae_enc_ms,
+            tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["encode_text_ms"].as_f64().unwrap_or(0.0),
+            tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["prepare_cond_ms"].as_f64().unwrap_or(0.0),
+            tm["graph_capture_ms"].as_f64().unwrap_or(0.0),
+            tm["denoise_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["load_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["vae_decode_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            save_ms / 1e3,
+            total_ms / 1e3,
+            (total_ms + save_ms) / 1e3,
+        );
+    } else {
+        println!(
+            "[mdit] saved {} ({:.2} MB, {}x{}, seed={})\n  \
+             Stage 1 (Text):   load={:.2}s, encode={:.1}ms\n  \
+             Stage 2 (DiT):    load+lora={:.2}s, cond={:.1}ms, graph_cap={:.1}ms, denoise={:.2}s\n  \
+             Stage 3 (VAE):    load={:.2}s, decode={:.2}s\n  \
+             Image save:       {:.2}s\n  \
+             TOTAL (engine):   {:.2}s  (with save: {:.2}s)",
+            output.display(),
+            img_bytes.len() as f64 / 1e6,
+            out.width,
+            out.height,
+            out.seed,
+            tm["load_text_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["encode_text_ms"].as_f64().unwrap_or(0.0),
+            tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["prepare_cond_ms"].as_f64().unwrap_or(0.0),
+            tm["graph_capture_ms"].as_f64().unwrap_or(0.0),
+            tm["denoise_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["load_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            tm["vae_decode_ms"].as_f64().unwrap_or(0.0) / 1e3,
+            save_ms / 1e3,
+            total_ms / 1e3,
+            (total_ms + save_ms) / 1e3,
+        );
+    }
     Ok(())
 }
 

@@ -38,7 +38,7 @@ struct T2IRequest {
   std::uint64_t seed = 42ULL;
 
   int vae_tile_size = 128;
-  int vae_tile_overlap = 8;
+  int vae_tile_overlap = 16;
   bool use_cuda_graph = true;
 };
 

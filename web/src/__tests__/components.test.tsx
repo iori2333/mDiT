@@ -18,6 +18,7 @@ const CUSTOM_RECIPE: RecipeEntry = {
     { key: "loras", label: "LoRA 列表", kind: "lora_list", category: "loras", required: false },
   ],
   request_schema: [
+    { key: "reference_images", label: "参考图像", group: "primary", widget: "image_list", default: [], required: true, min: 1, max: 4 },
     { key: "instruction", label: "编辑指令", group: "primary", widget: "textarea", default: "", required: true },
     { key: "denoise_strength", label: "重绘强度", group: "sampling", widget: "number", default: 0.65, min: 0, max: 1, step: 0.05 },
     { key: "seed", label: "随机种子", group: "sampling", widget: "seed", default: null },
@@ -29,6 +30,7 @@ const CUSTOM_RECIPE: RecipeEntry = {
     models: { dit: "diffusion_models/custom.safetensors", loras: [] },
   },
   default_params: {
+    reference_images: ["output:demo.png"],
     instruction: "make it snow",
     denoise_strength: 0.65,
     seed: null,

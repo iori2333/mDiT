@@ -89,4 +89,16 @@ void flash_attention_d128_arch(
     GateMode gate_mode, bool causal, bool prequantized_kv,
     cudaStream_t stream);
 
+// SM86 fused non-causal D=128 DiT self-attention (interleaved RoPE, kv >= 256):
+// Fuses K RMSNorm+RoPE into SageAttention KV-stats (eliminating separate K RoPE
+// + global K re-read) and fuses Q RMSNorm+RoPE into SageAttention Q prolog
+// (eliminating separate Q RoPE + global Q write & re-read).
+void flash_attention_d128_rope_sm86(
+    const __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16,
+    const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *q_norm,
+    const __nv_bfloat16 *k_norm, const float *rope_cos, const float *rope_sin,
+    float norm_eps, const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
+    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
+    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
+
 } // namespace mdit::gpu

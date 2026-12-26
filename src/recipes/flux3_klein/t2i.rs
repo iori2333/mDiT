@@ -1,8 +1,8 @@
-use crate::ffi::flux3_klein_t2i::{
+use crate::ffi::flux3_klein::{
     ffi as flux3_ffi, ProgressEvent, ProgressSink, SendFlux3KleinHandle,
 };
 use crate::recipes::{
-    arch_precision_labels, parse_residency_i32, FieldSpec, GeneratedOutput,
+    arch_precision_labels, parse_residency_i32, FieldSpec, GenerateContext, GeneratedOutput,
     LoadedRecipe, ModelFieldSpec, RecipeDescriptorJson, RegisteredRecipe, ResolutionPreset,
     SelectOption,
 };
@@ -71,7 +71,7 @@ fn default_vae_tile_size() -> i32 {
     128
 }
 fn default_vae_tile_overlap() -> i32 {
-    8
+    16
 }
 fn default_true() -> bool {
     true
@@ -96,7 +96,7 @@ impl Default for Flux3KleinT2IParams {
             seed: None,
             alpha: 16.0,
             vae_tile_size: 128,
-            vae_tile_overlap: 8,
+            vae_tile_overlap: 16,
             use_cuda_graph: true,
             image_format: "png".to_string(),
             png_compress: 1,
@@ -366,7 +366,7 @@ impl Flux3KleinT2IRegistered {
                 label: "VAE 分块重叠",
                 group: "advanced",
                 widget: "integer",
-                default: json!(8),
+                default: json!(16),
                 required: false,
                 placeholder: None,
                 description: None,
@@ -658,6 +658,7 @@ impl LoadedRecipe for Flux3KleinT2ILoaded {
         &self,
         request_id: &str,
         params_val: &Value,
+        _ctx: &GenerateContext,
         cancel: Arc<AtomicBool>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<GeneratedOutput> {

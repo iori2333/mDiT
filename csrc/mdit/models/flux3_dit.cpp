@@ -117,6 +117,20 @@ Flux3DiT::Flux3DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
         scratch));
   }
 
+  if (cfg_.load_image_cond) {
+    emb_in_image_cond_ = load_b("emb_in.image_cond.weight");
+    early_mod_cond_lin_ =
+        load_b("early_stream_modulations.image_cond.lin.weight");
+    single_mod_cond_lin_ =
+        load_b("single_stream_modulations.image_cond.lin.weight");
+    img_cond_early_blocks_.reserve(static_cast<std::size_t>(cfg_.depth));
+    for (int i = 0; i < cfg_.depth; ++i) {
+      img_cond_early_blocks_.push_back(load_block(
+          blas, stream, st,
+          "content_mode_blocks.image_cond." + std::to_string(i), scratch));
+    }
+  }
+
   txt_early_blocks_.reserve(static_cast<std::size_t>(cfg_.depth));
   for (int i = 0; i < cfg_.depth; ++i) {
     txt_early_blocks_.push_back(load_block(
@@ -133,10 +147,11 @@ Flux3DiT::Flux3DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
 }
 
 Flux3DiTWorkspace Flux3DiT::allocate_workspace(int max_txt_len, int lat_h,
-                                               int lat_w) const {
+                                               int lat_w,
+                                               int max_ref_tokens) const {
   Flux3DiTWorkspace ws;
   const int img_tokens = lat_h * lat_w;
-  const int total_tokens = img_tokens + max_txt_len;
+  const int total_tokens = img_tokens + max_ref_tokens + max_txt_len;
   const int H = cfg_.hidden_size;
   const int M = cfg_.mlp_hidden_dim;
 
@@ -212,8 +227,10 @@ Flux3DiTWorkspace Flux3DiT::allocate_workspace(int max_txt_len, int lat_h,
   ws.vec_target = gpu::DeviceBuffer<__nv_bfloat16>(dev_, H);
   ws.vec_silu = gpu::DeviceBuffer<__nv_bfloat16>(dev_, H);
   ws.early_mod_img = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
+  ws.early_mod_cond = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
   ws.early_mod_txt = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
   ws.single_mod_img = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
+  ws.single_mod_cond = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
   ws.single_mod_txt = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 3U * H);
   ws.final_mod_img = gpu::DeviceBuffer<__nv_bfloat16>(dev_, 2U * H);
 
@@ -226,22 +243,34 @@ Flux3DiTWorkspace Flux3DiT::allocate_workspace(int max_txt_len, int lat_h,
                    ws.t_emb.bytes() + ws.t_hidden.bytes() + ws.vec_img.bytes() +
                    ws.vec_zero.bytes() + ws.vec_target.bytes() +
                    ws.vec_silu.bytes() + ws.early_mod_img.bytes() +
-                   ws.early_mod_txt.bytes() + ws.single_mod_img.bytes() +
+                   ws.early_mod_cond.bytes() + ws.early_mod_txt.bytes() +
+                   ws.single_mod_img.bytes() + ws.single_mod_cond.bytes() +
                    ws.single_mod_txt.bytes() + ws.final_mod_img.bytes();
   return ws;
 }
 
-Flux3Conditioning Flux3DiT::prepare_conditioning(cublasHandle_t blas,
-                                                 cudaStream_t stream,
-                                                 const __nv_bfloat16 *qwen_taps,
-                                                 int txt_len, int lat_h,
-                                                 int lat_w) const {
+Flux3Conditioning Flux3DiT::prepare_conditioning(
+    cublasHandle_t blas, cudaStream_t stream, const __nv_bfloat16 *qwen_taps,
+    int txt_len, int lat_h, int lat_w,
+    const std::vector<Flux3RefLatentView> &refs) const {
   Flux3Conditioning cond;
   cond.txt_len = txt_len;
   cond.lat_h = lat_h;
   cond.lat_w = lat_w;
 
-  const int total_tokens = lat_h * lat_w + txt_len;
+  int ref_tokens = 0;
+  for (const auto &r : refs) {
+    ref_tokens += r.lat_h * r.lat_w;
+  }
+  cond.ref_tokens = ref_tokens;
+  if (ref_tokens > 0 && !cfg_.load_image_cond) {
+    throw std::runtime_error(
+        "Flux3DiT was constructed with load_image_cond=false but received "
+        "reference latents");
+  }
+
+  const int img_tokens = lat_h * lat_w;
+  const int total_tokens = img_tokens + ref_tokens + txt_len;
   cond.txt_emb = gpu::DeviceBuffer<__nv_bfloat16>(
       dev_, static_cast<std::size_t>(txt_len) * cfg_.hidden_size);
   cond.rope_cos = gpu::DeviceBuffer<float>(
@@ -252,9 +281,53 @@ Flux3Conditioning Flux3DiT::prepare_conditioning(cublasHandle_t blas,
   gpu::bf16_linear(blas, stream, qwen_taps, txt_in_.data(), nullptr,
                    cond.txt_emb.data(), txt_len, cfg_.txt_in_dim,
                    cfg_.hidden_size);
-  gpu::build_flux3_rope_tables(stream, cond.rope_cos.data(),
-                               cond.rope_sin.data(), lat_h, lat_w, txt_len,
-                               cfg_.rope_theta, cfg_.image_rope_scale);
+
+  if (ref_tokens == 0) {
+    gpu::build_flux3_rope_tables(stream, cond.rope_cos.data(),
+                                 cond.rope_sin.data(), lat_h, lat_w, txt_len,
+                                 cfg_.rope_theta, cfg_.image_rope_scale);
+  } else {
+    cond.ref_emb = gpu::DeviceBuffer<__nv_bfloat16>(
+        dev_, static_cast<std::size_t>(ref_tokens) * cfg_.hidden_size);
+
+    // 1. Project each reference latent via emb_in.image_cond -> cond.ref_emb
+    int max_ref_tok = 0;
+    for (const auto &r : refs) {
+      max_ref_tok = std::max(max_ref_tok, r.lat_h * r.lat_w);
+    }
+    gpu::DeviceBuffer<__nv_bfloat16> ref_nhwc(
+        dev_, static_cast<std::size_t>(max_ref_tok) * cfg_.in_channels);
+    std::size_t tok_off = 0;
+    for (const auto &r : refs) {
+      const int r_tok = r.lat_h * r.lat_w;
+      gpu::nchw_f32_to_nhwc_bf16(stream, r.data_nchw_f32, ref_nhwc.data(),
+                                 cfg_.in_channels, r.lat_h, r.lat_w);
+      gpu::bf16_linear(blas, stream, ref_nhwc.data(), emb_in_image_cond_.data(),
+                       nullptr,
+                       cond.ref_emb.data() + tok_off * cfg_.hidden_size, r_tok,
+                       cfg_.in_channels, cfg_.hidden_size);
+      tok_off += static_cast<std::size_t>(r_tok);
+    }
+
+    // 2. Build 4D RoPE segments: [image (l=0), ref_0 (l=-1), ref_1 (l=-2)..., txt]
+    gpu::build_flux3_rope_image_segment(
+        stream, cond.rope_cos.data(), cond.rope_sin.data(), lat_h, lat_w, 0.0F,
+        cfg_.rope_theta, cfg_.image_rope_scale);
+    std::size_t rope_tok_off = static_cast<std::size_t>(img_tokens);
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+      const auto &r = refs[i];
+      const int r_tok = r.lat_h * r.lat_w;
+      gpu::build_flux3_rope_image_segment(
+          stream, cond.rope_cos.data() + rope_tok_off * 64U,
+          cond.rope_sin.data() + rope_tok_off * 64U, r.lat_h, r.lat_w,
+          static_cast<float>(-1 - static_cast<int>(i)), cfg_.rope_theta,
+          cfg_.image_rope_scale);
+      rope_tok_off += static_cast<std::size_t>(r_tok);
+    }
+    gpu::build_flux3_rope_text_segment(
+        stream, cond.rope_cos.data() + rope_tok_off * 64U,
+        cond.rope_sin.data() + rope_tok_off * 64U, txt_len, cfg_.rope_theta);
+  }
 
   gpu::check_cuda(cudaStreamSynchronize(stream),
                   "Sync Flux3DiT prepare_conditioning");
@@ -268,17 +341,18 @@ void Flux3DiT::run_block(
     const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
     const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
     const float *rope_cos, const float *rope_sin, int rows,
-    Flux3DiTWorkspace &ws) const {
+    Flux3DiTWorkspace &ws, int split_row2, const __nv_bfloat16 *prev_gate_c,
+    const __nv_bfloat16 *scale_c, const __nv_bfloat16 *shift_c) const {
   const int H = cfg_.hidden_size;
   const int M = cfg_.mlp_hidden_dim;
   const gpu::AttentionWorkspace attn_ws = ws.attn_ws();
 
   auto run_attention = [&]() {
-    gpu::per_head_rmsnorm_rope_inplace(
-        stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-        cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-        gpu::RopeLayout::INTERLEAVED);
     if (policy_.has_fp8_tc) {
+      gpu::per_head_rmsnorm_rope_inplace(
+          stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
+          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+          gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_to_fp8_k(
           stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
           ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
@@ -288,7 +362,17 @@ void Flux3DiT::run_block(
           ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(), attn_ws,
           1, rows, rows, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
           /*causal=*/false, /*prequantized_kv=*/true, stream);
+    } else if (arch_ == gpu::GpuArch::SM86 && rows >= 256) {
+      gpu::flash_attention_d128_rope_sm86(
+          ws.q_buf, ws.k_buf, ws.v_buf, blk.q_norm.data(), blk.k_norm.data(),
+          rope_cos, rope_sin, cfg_.norm_eps, nullptr, ws.attn_out_bf16.data(),
+          attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
+          gpu::GateMode::NONE, stream);
     } else {
+      gpu::per_head_rmsnorm_rope_inplace(
+          stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
+          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+          gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_inplace(
           stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, rows,
           cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
@@ -303,10 +387,10 @@ void Flux3DiT::run_block(
 
   if (!blk.is_nvfp4) {
     // Native BF16 block (first image block, all 5 text blocks, last 4 single blocks)
-    gpu::layernorm_adaln_spans_bf16(stream, x, prev_res, prev_gate_a,
-                                    prev_gate_b, scale_a, shift_a, split_row,
-                                    scale_b, shift_b, ws.x_mod_bf16.data(),
-                                    rows, H, cfg_.norm_eps);
+    gpu::layernorm_adaln_spans_bf16(
+        stream, x, prev_res, prev_gate_a, prev_gate_b, scale_a, shift_a,
+        split_row, scale_b, shift_b, ws.x_mod_bf16.data(), rows, H,
+        cfg_.norm_eps, split_row2, prev_gate_c, scale_c, shift_c);
 
     gpu::bf16_linear(blas, stream, ws.x_mod_bf16.data(), blk.bf16_q.data(),
                      nullptr, ws.q_buf, rows, H, H);
@@ -340,7 +424,7 @@ void Flux3DiT::run_block(
   gpu::fused_layernorm_adaln_quant_spans(
       stream, main_fmt, x, prev_res, prev_gate_a, prev_gate_b, scale_a, shift_a,
       split_row, scale_b, shift_b, ws.act_hidden.view(), rows, H,
-      cfg_.norm_eps);
+      cfg_.norm_eps, split_row2, prev_gate_c, scale_c, shift_c);
 
   const gpu::QuantizedActView x_act = ws.act_hidden.view();
 
@@ -387,11 +471,16 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                                 float *velocity_out_f32) const {
   const int H = cfg_.hidden_size;
   const int img_tokens = cond.lat_h * cond.lat_w;
+  const int ref_tokens = cond.ref_tokens;
   const int txt_len = cond.txt_len;
-  const int total_tokens = img_tokens + txt_len;
+  const int total_tokens = img_tokens + ref_tokens + txt_len;
 
   if (total_tokens > ws.max_total_tokens || img_tokens > ws.max_img_tokens) {
     throw std::invalid_argument("Flux3DiTWorkspace too small for sequence");
+  }
+  if (ref_tokens > 0 && img_cond_early_blocks_.empty()) {
+    throw std::runtime_error(
+        "Flux3DiT missing image_cond weights for I2I forward pass");
   }
 
   // 1. Timestep & flow-map embeddings (d_step_params: [sigma*1000, target*1000, 0.0]).
@@ -442,10 +531,22 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
                    nullptr, ws.early_mod_txt.data(), 1, H, 3 * H);
   gpu::bf16_linear(blas, stream, ws.vec_silu.data(), single_mod_txt_lin_.data(),
                    nullptr, ws.single_mod_txt.data(), 1, H, 3 * H);
+  if (ref_tokens > 0) {
+    gpu::bf16_linear(blas, stream, ws.vec_silu.data(),
+                     early_mod_cond_lin_.data(), nullptr,
+                     ws.early_mod_cond.data(), 1, H, 3 * H);
+    gpu::bf16_linear(blas, stream, ws.vec_silu.data(),
+                     single_mod_cond_lin_.data(), nullptr,
+                     ws.single_mod_cond.data(), 1, H, 3 * H);
+  }
 
   const __nv_bfloat16 *e_img_shift = ws.early_mod_img.data();
   const __nv_bfloat16 *e_img_scale = ws.early_mod_img.data() + H;
   const __nv_bfloat16 *e_img_gate = ws.early_mod_img.data() + 2 * H;
+
+  const __nv_bfloat16 *e_cond_shift = ws.early_mod_cond.data();
+  const __nv_bfloat16 *e_cond_scale = ws.early_mod_cond.data() + H;
+  const __nv_bfloat16 *e_cond_gate = ws.early_mod_cond.data() + 2 * H;
 
   const __nv_bfloat16 *e_txt_shift = ws.early_mod_txt.data();
   const __nv_bfloat16 *e_txt_scale = ws.early_mod_txt.data() + H;
@@ -455,21 +556,34 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   const __nv_bfloat16 *s_img_scale = ws.single_mod_img.data() + H;
   const __nv_bfloat16 *s_img_gate = ws.single_mod_img.data() + 2 * H;
 
+  const __nv_bfloat16 *s_cond_shift = ws.single_mod_cond.data();
+  const __nv_bfloat16 *s_cond_scale = ws.single_mod_cond.data() + H;
+  const __nv_bfloat16 *s_cond_gate = ws.single_mod_cond.data() + 2 * H;
+
   const __nv_bfloat16 *s_txt_shift = ws.single_mod_txt.data();
   const __nv_bfloat16 *s_txt_scale = ws.single_mod_txt.data() + H;
   const __nv_bfloat16 *s_txt_gate = ws.single_mod_txt.data() + 2 * H;
 
+  // Joint sequence layout: [image (0..img_tokens), image_cond (..+ref_tokens), txt (..total)]
   __nv_bfloat16 *img_ptr = ws.joint.data();
-  __nv_bfloat16 *txt_ptr =
+  __nv_bfloat16 *ref_ptr =
       ws.joint.data() + static_cast<std::size_t>(img_tokens) * H;
+  __nv_bfloat16 *txt_ptr =
+      ws.joint.data() + static_cast<std::size_t>(img_tokens + ref_tokens) * H;
   const float *img_rope_cos = cond.rope_cos.data();
   const float *img_rope_sin = cond.rope_sin.data();
-  const float *txt_rope_cos =
+  const float *ref_rope_cos =
       cond.rope_cos.data() + static_cast<std::size_t>(img_tokens) * 64U;
-  const float *txt_rope_sin =
+  const float *ref_rope_sin =
       cond.rope_sin.data() + static_cast<std::size_t>(img_tokens) * 64U;
+  const float *txt_rope_cos =
+      cond.rope_cos.data() +
+      static_cast<std::size_t>(img_tokens + ref_tokens) * 64U;
+  const float *txt_rope_sin =
+      cond.rope_sin.data() +
+      static_cast<std::size_t>(img_tokens + ref_tokens) * 64U;
 
-  // 2. Text early stream (5 BF16 blocks) written directly into joint[img_tokens..total].
+  // 2. Text early stream (5 BF16 blocks) into joint[img+ref .. total].
   gpu::check_cuda(
       cudaMemcpyAsync(txt_ptr, cond.txt_emb.data(),
                       static_cast<std::size_t>(txt_len) * H *
@@ -486,7 +600,27 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   gpu::gated_residual_add_bf16(stream, txt_ptr, ws.out_buf.data(), e_txt_gate,
                                txt_len, H);
 
-  // 3. Image input projection + early stream (5 blocks) written directly into joint[0..img_tokens].
+  // 2b. Reference image_cond early stream (5 NVFP4 blocks) into joint[img .. img+ref].
+  if (ref_tokens > 0) {
+    gpu::check_cuda(
+        cudaMemcpyAsync(ref_ptr, cond.ref_emb.data(),
+                        static_cast<std::size_t>(ref_tokens) * H *
+                            sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream),
+        "Seed image_cond early stream");
+    for (int i = 0; i < cfg_.depth; ++i) {
+      run_block(blas, stream,
+                img_cond_early_blocks_[static_cast<std::size_t>(i)], ref_ptr,
+                (i > 0) ? ws.out_buf.data() : nullptr,
+                (i > 0) ? e_cond_gate : nullptr, nullptr, e_cond_scale,
+                e_cond_shift, ref_tokens, nullptr, nullptr, ref_rope_cos,
+                ref_rope_sin, ref_tokens, ws);
+    }
+    gpu::gated_residual_add_bf16(stream, ref_ptr, ws.out_buf.data(),
+                                 e_cond_gate, ref_tokens, H);
+  }
+
+  // 3. Image input projection + early stream (5 blocks) into joint[0..img_tokens].
   gpu::nchw_f32_to_nhwc_bf16(stream, latent_in_f32, ws.lat_io.data(),
                              cfg_.in_channels, cond.lat_h, cond.lat_w);
   gpu::bf16_linear(blas, stream, ws.lat_io.data(), emb_in_image_.data(),
@@ -501,13 +635,26 @@ void Flux3DiT::forward_step_ptr(cublasHandle_t blas, cudaStream_t stream,
   gpu::gated_residual_add_bf16(stream, img_ptr, ws.out_buf.data(), e_img_gate,
                                img_tokens, H);
 
-  // 4. Joint single-stream blocks (28 blocks over [image, text]).
-  for (int i = 0; i < cfg_.depth_single_blocks; ++i) {
-    run_block(blas, stream, single_blocks_[static_cast<std::size_t>(i)],
-              ws.joint.data(), (i > 0) ? ws.out_buf.data() : nullptr,
-              (i > 0) ? s_img_gate : nullptr, (i > 0) ? s_txt_gate : nullptr,
-              s_img_scale, s_img_shift, img_tokens, s_txt_scale, s_txt_shift,
-              cond.rope_cos.data(), cond.rope_sin.data(), total_tokens, ws);
+  // 4. Joint single-stream blocks (28 blocks over [image, (image_cond), text]).
+  if (ref_tokens > 0) {
+    const int split2 = img_tokens + ref_tokens;
+    for (int i = 0; i < cfg_.depth_single_blocks; ++i) {
+      run_block(blas, stream, single_blocks_[static_cast<std::size_t>(i)],
+                ws.joint.data(), (i > 0) ? ws.out_buf.data() : nullptr,
+                (i > 0) ? s_img_gate : nullptr, (i > 0) ? s_cond_gate : nullptr,
+                s_img_scale, s_img_shift, img_tokens, s_cond_scale,
+                s_cond_shift, cond.rope_cos.data(), cond.rope_sin.data(),
+                total_tokens, ws, split2, (i > 0) ? s_txt_gate : nullptr,
+                s_txt_scale, s_txt_shift);
+    }
+  } else {
+    for (int i = 0; i < cfg_.depth_single_blocks; ++i) {
+      run_block(blas, stream, single_blocks_[static_cast<std::size_t>(i)],
+                ws.joint.data(), (i > 0) ? ws.out_buf.data() : nullptr,
+                (i > 0) ? s_img_gate : nullptr, (i > 0) ? s_txt_gate : nullptr,
+                s_img_scale, s_img_shift, img_tokens, s_txt_scale, s_txt_shift,
+                cond.rope_cos.data(), cond.rope_sin.data(), total_tokens, ws);
+    }
   }
   // Only image tokens are consumed by final_layer.image.
   gpu::gated_residual_add_bf16(stream, img_ptr, ws.out_buf.data(), s_img_gate,

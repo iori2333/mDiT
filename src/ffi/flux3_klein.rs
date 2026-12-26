@@ -55,23 +55,22 @@ fn extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
     dst.extend_from_slice(src);
 }
 
-#[cxx::bridge(namespace = "mdit::ffi::krea2")]
+#[cxx::bridge(namespace = "mdit::ffi::flux3_klein")]
 pub mod ffi {
-    pub struct LoraSpecFfi {
-        pub path: String,
-        pub strength: f32,
+    #[derive(Clone, Debug, Default)]
+    pub struct ImageInputFfi {
+        pub width: i32,
+        pub height: i32,
+        pub rgb_u8: Vec<u8>,
     }
 
     pub struct T2IRequestFfi {
-        pub positive_token_ids: Vec<i32>,
-        pub positive_strip_prefix: i32,
-        pub negative_token_ids: Vec<i32>,
-        pub negative_strip_prefix: i32,
+        pub token_ids: Vec<i32>,
+        pub valid_len: i32,
         pub width: i32,
         pub height: i32,
         pub steps: i32,
-        pub cfg_scale: f32,
-        pub shift: f32,
+        pub alpha: f32,
         pub seed: u64,
         pub vae_tile_size: i32,
         pub vae_tile_overlap: i32,
@@ -98,6 +97,44 @@ pub mod ffi {
         pub timings: T2ITimingsFfi,
     }
 
+    pub struct I2IRequestFfi {
+        pub token_ids: Vec<i32>,
+        pub valid_len: i32,
+        pub ref_images: Vec<ImageInputFfi>,
+        pub init_image: ImageInputFfi,
+        pub reuse_first_ref_as_init: bool,
+        pub width: i32,
+        pub height: i32,
+        pub steps: i32,
+        pub alpha: f32,
+        pub denoise: f32,
+        pub seed: u64,
+        pub vae_tile_size: i32,
+        pub vae_tile_overlap: i32,
+        pub use_cuda_graph: bool,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct I2ITimingsFfi {
+        pub load_vae_ms: f64,
+        pub vae_encode_ms: f64,
+        pub load_text_ms: f64,
+        pub encode_text_ms: f64,
+        pub load_dit_ms: f64,
+        pub prepare_cond_ms: f64,
+        pub graph_capture_ms: f64,
+        pub denoise_ms: f64,
+        pub vae_decode_ms: f64,
+        pub total_ms: f64,
+    }
+
+    pub struct I2IResultFfi {
+        pub width: i32,
+        pub height: i32,
+        pub rgb_u8: Vec<u8>,
+        pub timings: I2ITimingsFfi,
+    }
+
     extern "Rust" {
         type ProgressSink;
 
@@ -117,29 +154,49 @@ pub mod ffi {
     }
 
     unsafe extern "C++" {
-        include!("mdit-recipes/krea2/t2i_bridge.hpp");
+        include!("mdit-recipes/flux3_klein/bridge.hpp");
 
-        type Krea2T2IHandle;
+        type Flux3KleinT2IHandle;
+        type Flux3KleinI2IHandle;
 
-        fn create_krea2_t2i(
+        fn create_flux3_klein_t2i(
             device_id: i32,
             qwen3vl_path: &str,
             dit_path: &str,
             vae_path: &str,
-            loras: &[LoraSpecFfi],
             residency: i32,
-        ) -> Result<UniquePtr<Krea2T2IHandle>>;
+        ) -> Result<UniquePtr<Flux3KleinT2IHandle>>;
 
-        fn startup_load_ms(self: &Krea2T2IHandle) -> f64;
+        fn startup_load_ms(self: &Flux3KleinT2IHandle) -> f64;
 
         fn generate(
-            self: Pin<&mut Krea2T2IHandle>,
+            self: Pin<&mut Flux3KleinT2IHandle>,
             req: &T2IRequestFfi,
             sink: &mut ProgressSink,
         ) -> Result<T2IResultFfi>;
+
+        fn create_flux3_klein_i2i(
+            device_id: i32,
+            qwen3vl_path: &str,
+            dit_path: &str,
+            vae_path: &str,
+            residency: i32,
+        ) -> Result<UniquePtr<Flux3KleinI2IHandle>>;
+
+        fn startup_load_ms(self: &Flux3KleinI2IHandle) -> f64;
+
+        fn generate(
+            self: Pin<&mut Flux3KleinI2IHandle>,
+            req: &I2IRequestFfi,
+            sink: &mut ProgressSink,
+        ) -> Result<I2IResultFfi>;
     }
 }
 
-/// Safe Send wrapper around the opaque C++ Krea2T2IHandle.
-pub struct SendKrea2Handle(pub cxx::UniquePtr<ffi::Krea2T2IHandle>);
-unsafe impl Send for SendKrea2Handle {}
+/// Safe Send wrapper around the opaque C++ Flux3KleinT2IHandle.
+pub struct SendFlux3KleinHandle(pub cxx::UniquePtr<ffi::Flux3KleinT2IHandle>);
+unsafe impl Send for SendFlux3KleinHandle {}
+
+/// Safe Send wrapper around the opaque C++ Flux3KleinI2IHandle.
+pub struct SendFlux3KleinI2IHandle(pub cxx::UniquePtr<ffi::Flux3KleinI2IHandle>);
+unsafe impl Send for SendFlux3KleinI2IHandle {}

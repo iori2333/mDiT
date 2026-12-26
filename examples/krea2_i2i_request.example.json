@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "recipe": "krea2/i2i",
+  "residency": "stage_partitioned",
+  "models": {
+    "text_encoder": "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+    "dit": "diffusion_models/krea2_turbo_nvfp4.safetensors",
+    "vae": "vae/qwen_image_vae.safetensors",
+    "loras": []
+  },
+  "params": {
+    "input_image": "output/krea2.png",
+    "mode": "sdedit",
+    "prompt": "Reimagine the scene as a richly textured oil painting at golden hour, dramatic warm light, crisp brushwork, high detail",
+    "negative_prompt": "",
+    "width": 1024,
+    "height": 1024,
+    "steps": 8,
+    "denoise": 0.75,
+    "seed": 42,
+    "cfg_scale": 1.0,
+    "shift": 1.15,
+    "ref_megapixels": 1.0,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 8,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

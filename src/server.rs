@@ -1,8 +1,8 @@
-use crate::recipes::{is_cancelled_err, LoadedRecipe, RecipeRegistry};
+use crate::recipes::{is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegistry};
 use crate::request::{scan_models_dir, LoadRecipeRequest, MditRequestFile};
 
 use anyhow::{bail, Result};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -579,12 +579,16 @@ impl ServerState {
 
         let req_id_c = request_id.clone();
         let params_c = body.params.clone();
+        let gen_ctx = GenerateContext {
+            output_dir: self.output_dir.clone(),
+            allow_local_image_paths: false,
+        };
         let cancel_c = Arc::clone(&cancel);
         let emit_c = Arc::clone(&emit);
         let loaded_c = Arc::clone(&loaded);
 
         let gen_out = tokio::task::spawn_blocking(move || {
-            loaded_c.generate(&req_id_c, &params_c, cancel_c, emit_c)
+            loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_c)
         })
         .await??;
 
@@ -1052,7 +1056,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/recipes", get(handle_recipes))
         .route("/v1/recipes/load", post(handle_load_recipe))
         .route("/v1/recipes/unload", post(handle_unload_recipe))
-        .route("/v1/generate", post(handle_generate))
+        .route(
+            "/v1/generate",
+            post(handle_generate).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/v1/generate/{request_id}/cancel", post(handle_cancel_job))
         .route("/v1/cancel_all", post(handle_cancel_all))
         .route("/v1/outputs", get(handle_list_outputs))

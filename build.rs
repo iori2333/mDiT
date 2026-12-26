@@ -259,22 +259,22 @@ fn main() {
     let status = bld.status().expect("Failed to invoke cmake build");
     assert!(status.success(), "CMake build failed");
 
-    // 2. Compile cxx bridges (core + all static recipes)
+    // 2. Compile cxx bridges (core + per-family recipe bridges)
     let bridge_rs_files = vec![
         "src/ffi/core.rs",
-        "src/ffi/krea2_t2i.rs",
-        "src/ffi/flux3_klein_t2i.rs",
+        "src/ffi/krea2.rs",
+        "src/ffi/flux3_klein.rs",
     ];
     let bridge_cpp_files = vec![
         csrc_dir.join("mdit").join("bridge_core.cpp"),
         csrc_dir
             .join("mdit-recipes")
             .join("krea2")
-            .join("t2i_bridge.cpp"),
+            .join("bridge.cpp"),
         csrc_dir
             .join("mdit-recipes")
             .join("flux3_klein")
-            .join("t2i_bridge.cpp"),
+            .join("bridge.cpp"),
     ];
 
     let mut cxx_b = cxx_build::bridges(bridge_rs_files);
@@ -299,7 +299,11 @@ fn main() {
             .define("NOMINMAX", None)
             .define("WIN32_LEAN_AND_MEAN", None);
     } else {
-        cxx_b.flag("-std=c++20");
+        cxx_b
+            .flag("-std=c++20")
+            // Silence known upstream cxx + GCC false positive in generated
+            // rust::Vec<T>::Vec() passing uninitialized `this` to `const*`.
+            .flag_if_supported("-Wno-maybe-uninitialized");
     }
     cxx_b.compile("mdit-cxx-bridge");
 
@@ -315,8 +319,8 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", cuda_stubs.display());
     }
 
-    println!("cargo:rustc-link-lib=static=mdit_recipe_krea2_t2i");
-    println!("cargo:rustc-link-lib=static=mdit_recipe_flux3_klein_t2i");
+    println!("cargo:rustc-link-lib=static=mdit_recipe_krea2");
+    println!("cargo:rustc-link-lib=static=mdit_recipe_flux3_klein");
     println!("cargo:rustc-link-lib=static=mdit_core");
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dylib=cublas");

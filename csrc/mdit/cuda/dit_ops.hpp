@@ -78,7 +78,10 @@ void fused_residual_rmsnorm_adaln_quant(
     const __nv_bfloat16 *residual, const __nv_bfloat16 *prev_gate,
     const __nv_bfloat16 *norm_weight, const __nv_bfloat16 *mod_scale,
     const __nv_bfloat16 *mod_shift, QuantizedActView out_act, int rows,
-    int hidden_dim, float eps);
+    int hidden_dim, float eps, int split_row = -1,
+    const __nv_bfloat16 *prev_gate_b = nullptr,
+    const __nv_bfloat16 *mod_scale_b = nullptr,
+    const __nv_bfloat16 *mod_shift_b = nullptr);
 
 // Single-pass residual + RMSNorm + AdaLN writing BOTH NVFP4 (for W4A4 layers)
 // and FP8 (for W4A8 sensitive/LoRA layers) from shared memory.
@@ -87,7 +90,10 @@ void fused_residual_rmsnorm_adaln_quant_dual(
     const __nv_bfloat16 *prev_gate, const __nv_bfloat16 *norm_weight,
     const __nv_bfloat16 *mod_scale, const __nv_bfloat16 *mod_shift,
     QuantizedActView out_nvfp4, QuantizedActView out_fp8, int rows,
-    int hidden_dim, float eps);
+    int hidden_dim, float eps, int split_row = -1,
+    const __nv_bfloat16 *prev_gate_b = nullptr,
+    const __nv_bfloat16 *mod_scale_b = nullptr,
+    const __nv_bfloat16 *mod_shift_b = nullptr);
 
 // Weighted RMSNorm + dynamic activation quantization (for Qwen3-VL / TextFusion).
 void fused_rmsnorm_quant(cudaStream_t stream, ActFormat format,
@@ -196,30 +202,70 @@ void nhwc_bf16_to_nchw_f32(cudaStream_t stream, const __nv_bfloat16 *in_nhwc,
                            float *out_nchw, int channels, int h, int w);
 
 // Unweighted LayerNorm + AdaLN ((1 + scale) * LN(x) + shift) -> BF16 with
-// optional 2-span modulation (`row < split_row` uses scale_a/shift_a, else scale_b/shift_b)
-// and optional fused previous-block gated residual add (`x += residual * prev_gate`).
+// optional 2- or 3-span modulation:
+//   row < split_row                   -> span A (scale_a, shift_a, prev_gate_a)
+//   split_row <= row < split_row2     -> span B (scale_b, shift_b, prev_gate_b)
+//   row >= split_row2 (if scale_c!=0) -> span C (scale_c, shift_c, prev_gate_c)
 void layernorm_adaln_spans_bf16(
     cudaStream_t stream, __nv_bfloat16 *x, const __nv_bfloat16 *residual,
     const __nv_bfloat16 *prev_gate_a, const __nv_bfloat16 *prev_gate_b,
     const __nv_bfloat16 *scale_a, const __nv_bfloat16 *shift_a, int split_row,
     const __nv_bfloat16 *scale_b, const __nv_bfloat16 *shift_b,
-    __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps);
+    __nv_bfloat16 *out_bf16, int rows, int hidden_dim, float eps,
+    int split_row2 = -1, const __nv_bfloat16 *prev_gate_c = nullptr,
+    const __nv_bfloat16 *scale_c = nullptr,
+    const __nv_bfloat16 *shift_c = nullptr);
 
 // Same as `layernorm_adaln_spans_bf16`, fused directly into dynamic activation
-// quantization (`ActFormat::NVFP4` or `ActFormat::FP8`).
+// quantization (`ActFormat::NVFP4`, `ActFormat::FP8`, or `ActFormat::INT8`).
 void fused_layernorm_adaln_quant_spans(
     cudaStream_t stream, ActFormat format, __nv_bfloat16 *x,
     const __nv_bfloat16 *residual, const __nv_bfloat16 *prev_gate_a,
     const __nv_bfloat16 *prev_gate_b, const __nv_bfloat16 *scale_a,
     const __nv_bfloat16 *shift_a, int split_row, const __nv_bfloat16 *scale_b,
     const __nv_bfloat16 *shift_b, QuantizedActView out_act, int rows,
-    int hidden_dim, float eps);
+    int hidden_dim, float eps, int split_row2 = -1,
+    const __nv_bfloat16 *prev_gate_c = nullptr,
+    const __nv_bfloat16 *scale_c = nullptr,
+    const __nv_bfloat16 *shift_c = nullptr);
 
 // Precompute FLUX.3 4D RoPE (cos, sin) [lat_h * lat_w + text_len, 64] FP32
 // on GPU (axes [32,32,32,32], image first with row/col*image_rope_scale, then text on axis 3).
 void build_flux3_rope_tables(cudaStream_t stream, float *cos_out,
                              float *sin_out, int lat_h, int lat_w, int text_len,
                              float theta, float image_rope_scale);
+
+// Fill one 2D image/reference grid segment of FLUX.3 4D RoPE tables at offset:
+//   coords = (0, row * image_rope_scale, col * image_rope_scale, l_index)
+void build_flux3_rope_image_segment(cudaStream_t stream, float *cos_out,
+                                    float *sin_out, int lat_h, int lat_w,
+                                    float l_index, float theta,
+                                    float image_rope_scale);
+
+// Fill text segment of FLUX.3 4D RoPE tables: coords = (0, 0, 0, tok_idx).
+void build_flux3_rope_text_segment(cudaStream_t stream, float *cos_out,
+                                   float *sin_out, int text_len, float theta);
+
+// Fill one 2D image/reference grid segment of Krea 2 3-axis RoPE tables:
+//   coords = (index, row, col), axes [32, 48, 48].
+void build_krea2_rope_image_segment(cudaStream_t stream, float *cos_out,
+                                    float *sin_out, int h_patches,
+                                    int w_patches, float index, float theta);
+
+// Fill text segment of Krea 2 3-axis RoPE tables: coords = (0, 0, 0) -> cos=1, sin=0.
+void build_krea2_rope_text_segment(cudaStream_t stream, float *cos_out,
+                                   float *sin_out, int txt_len);
+
+// Rectified Flow SDEdit initialization (ComfyUI CONST::noise_scaling):
+//   latent[i] = sigma * noise[i] + (1.0F - sigma) * latent[i]
+void flow_init_sdedit_f32(cudaStream_t stream, float *latent,
+                          const float *noise, std::size_t count, float sigma);
+
+// Device-parameterized flow-matching CFG Euler step reading `dt` from `d_dt_f32[0]`.
+void flow_euler_cfg_step_ptr_f32(cudaStream_t stream, float *x,
+                                 const float *v_cond, const float *v_uncond,
+                                 std::size_t count, float cfg_scale,
+                                 const float *d_dt_f32);
 
 // Precompute 1D RoPE (cos, sin) [seq_len, head_dim/2] FP32 with right-padding
 // mapped to position 1 for `tok >= valid_len` (Flux3 Qwen3-VL convention).

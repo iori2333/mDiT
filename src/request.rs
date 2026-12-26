@@ -186,14 +186,19 @@ mod tests {
 
     #[test]
     fn parses_example_request_json() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("examples")
-            .join("krea2_request.example.json");
-        let req = MditRequestFile::from_file(&path).expect("parse example request");
-        assert_eq!(req.recipe, "krea2/t2i");
-        assert_eq!(req.residency, "dit_resident");
-        assert!(req.params.is_object());
-        assert!(req.models.is_object());
+        let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        for (file, expected_recipe) in [
+            ("krea2_t2i_request.example.json", "krea2/t2i"),
+            ("krea2_i2i_request.example.json", "krea2/i2i"),
+            ("flux3_klein_t2i_request.example.json", "flux3_klein/t2i"),
+            ("flux3_klein_i2i_request.example.json", "flux3_klein/i2i"),
+        ] {
+            let req = MditRequestFile::from_file(&examples_dir.join(file))
+                .unwrap_or_else(|e| panic!("parse {file}: {e}"));
+            assert_eq!(req.recipe, expected_recipe);
+            assert!(req.params.is_object());
+            assert!(req.models.is_object());
+        }
     }
 
     #[test]

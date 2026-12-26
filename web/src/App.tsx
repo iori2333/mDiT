@@ -579,6 +579,8 @@ export function App() {
             if (!selectedRecipe) return;
             setParamsByRecipe((prev) => ({ ...prev, [selectedRecipe.id]: next }));
           }}
+          baseUrl={backendUrl}
+          outputs={outputs}
           isLoaded={isSelectedLoaded}
           isLoadingRecipe={isLoadingRecipe}
           isGenerating={isGenerating}
