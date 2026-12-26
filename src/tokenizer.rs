@@ -6,10 +6,23 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
 
-const VOCAB_JSON_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/vocab.json.gz"));
-const MERGES_TXT_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/merges.txt.gz"));
-const TOKENIZER_CONFIG_JSON_GZ: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/tokenizer_config.json.gz"));
+const QWEN3_VOCAB_JSON_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/vocab.json.gz"));
+const QWEN3_MERGES_TXT_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qwen_tokenizer/merges.txt.gz"));
+const QWEN3_TOKENIZER_CONFIG_JSON_GZ: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/qwen_tokenizer/tokenizer_config.json.gz"
+));
+
+const QWEN35_VOCAB_JSON_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qwen35_tokenizer/vocab.json.gz"));
+const QWEN35_MERGES_TXT_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qwen35_tokenizer/merges.txt.gz"));
+const QWEN35_TOKENIZER_CONFIG_JSON_GZ: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/qwen35_tokenizer/tokenizer_config.json.gz"
+));
 
 fn gunzip_to_string(gz: &[u8]) -> Result<String> {
     let mut dec = GzDecoder::new(gz);
@@ -28,6 +41,9 @@ const IM_START_ID: i32 = 151644;
 const USER_TOKEN_ID: i32 = 872;
 const NEWLINE_TOKEN_ID: i32 = 198;
 const QWEN_PAD_ID: i32 = 151643;
+
+const QWEN2_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN35_SPLIT_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Deserialize)]
 struct TokenizerConfig {
@@ -81,7 +97,7 @@ fn escape_regex_literal(s: &str) -> String {
     out
 }
 
-pub struct Krea2Tokenizer {
+struct BpeTokenizer {
     encoder: HashMap<String, i32>,
     bpe_ranks: HashMap<(String, String), usize>,
     special: HashMap<String, i32>,
@@ -91,17 +107,22 @@ pub struct Krea2Tokenizer {
     bpe_cache: Mutex<HashMap<String, Vec<String>>>,
 }
 
-impl Krea2Tokenizer {
-    pub fn from_embedded() -> Result<Self> {
-        let vocab_json = gunzip_to_string(VOCAB_JSON_GZ).context("decompress vocab.json.gz")?;
-        let merges_txt = gunzip_to_string(MERGES_TXT_GZ).context("decompress merges.txt.gz")?;
-        let cfg_json = gunzip_to_string(TOKENIZER_CONFIG_JSON_GZ)
-            .context("decompress tokenizer_config.json.gz")?;
+impl BpeTokenizer {
+    fn from_gzipped(
+        vocab_gz: &[u8],
+        merges_gz: &[u8],
+        cfg_gz: &[u8],
+        split_pat: &str,
+    ) -> Result<Self> {
+        let vocab_json = gunzip_to_string(vocab_gz).context("decompress vocab.json.gz")?;
+        let merges_txt = gunzip_to_string(merges_gz).context("decompress merges.txt.gz")?;
+        let cfg_json =
+            gunzip_to_string(cfg_gz).context("decompress tokenizer_config.json.gz")?;
 
         let encoder: HashMap<String, i32> =
             serde_json::from_str(&vocab_json).context("parse embedded vocab.json")?;
 
-        let mut bpe_ranks = HashMap::with_capacity(160_000);
+        let mut bpe_ranks = HashMap::with_capacity(encoder.len());
         let mut rank = 0usize;
         for line in merges_txt.lines() {
             let line = line.trim_end_matches('\r');
@@ -131,9 +152,7 @@ impl Krea2Tokenizer {
             .collect::<Vec<_>>()
             .join("|");
         let special_re = Regex::new(&special_pat).context("compile special token regex")?;
-
-        let split_pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        let split_re = Regex::new(split_pat).context("compile Qwen2 split regex")?;
+        let split_re = Regex::new(split_pat).context("compile BPE split regex")?;
 
         Ok(Self {
             encoder,
@@ -202,7 +221,7 @@ impl Krea2Tokenizer {
         word
     }
 
-    pub fn encode(&self, text: &str) -> Vec<i32> {
+    fn encode(&self, text: &str) -> Vec<i32> {
         let mut ids = Vec::new();
         let mut cursor = 0usize;
         for m in self.special_re.find_iter(text).flatten() {
@@ -234,6 +253,23 @@ impl Krea2Tokenizer {
             }
         }
     }
+}
+
+pub struct Krea2Tokenizer {
+    inner: BpeTokenizer,
+}
+
+impl Krea2Tokenizer {
+    pub fn from_embedded() -> Result<Self> {
+        Ok(Self {
+            inner: BpeTokenizer::from_gzipped(
+                QWEN3_VOCAB_JSON_GZ,
+                QWEN3_MERGES_TXT_GZ,
+                QWEN3_TOKENIZER_CONFIG_JSON_GZ,
+                QWEN2_SPLIT_PAT,
+            )?,
+        })
+    }
 
     pub fn encode_krea2(&self, prompt: &str) -> (Vec<i32>, i32) {
         let mut formatted =
@@ -242,7 +278,7 @@ impl Krea2Tokenizer {
         formatted.push_str(prompt);
         formatted.push_str(KREA2_SUFFIX);
 
-        let ids = self.encode(&formatted);
+        let ids = self.inner.encode(&formatted);
         let mut count_im_start = 0;
         let mut template_end = 0usize;
         for (i, &tid) in ids.iter().enumerate() {
@@ -273,13 +309,45 @@ impl Krea2Tokenizer {
             formatted.push_str(prompt);
             formatted.push_str("<|im_end|>\n<|im_start|>assistant\n");
         }
-        let mut ids = self.encode(&formatted);
+        let mut ids = self.inner.encode(&formatted);
         let valid_len = ids.len() as i32;
         let rem = ids.len() % 80;
         if rem != 0 {
             ids.resize(ids.len() + (80 - rem), QWEN_PAD_ID);
         }
         (ids, valid_len)
+    }
+}
+
+pub struct Qwen35Tokenizer {
+    inner: BpeTokenizer,
+}
+
+impl Qwen35Tokenizer {
+    pub fn from_embedded() -> Result<Self> {
+        Ok(Self {
+            inner: BpeTokenizer::from_gzipped(
+                QWEN35_VOCAB_JSON_GZ,
+                QWEN35_MERGES_TXT_GZ,
+                QWEN35_TOKENIZER_CONFIG_JSON_GZ,
+                QWEN35_SPLIT_PAT,
+            )?,
+        })
+    }
+
+    /// Exact MOSS-Image Qwen3.5 chat template (`enable_thinking=True`):
+    ///   `<|im_start|>user\n{prompt.trim()}<|im_end|>\n<|im_start|>assistant\n<think>\n`
+    /// No padding is added (variable-length unpadded sequence).
+    pub fn encode_moss_image(&self, prompt: &str) -> Vec<i32> {
+        let mut formatted = String::with_capacity(prompt.len() + 72);
+        if prompt.starts_with("<|im_start|>") {
+            formatted.push_str(prompt);
+        } else {
+            formatted.push_str("<|im_start|>user\n");
+            formatted.push_str(prompt.trim());
+            formatted.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        }
+        self.inner.encode(&formatted)
     }
 }
 
@@ -295,13 +363,11 @@ mod tests {
         assert!(strip > 10, "expected template strip prefix > 10, got {strip}");
         assert!(ids.len() > strip as usize + 4);
         assert_eq!(ids[0], IM_START_ID);
-        // Right before user tokens should be `<|im_start|>`, `user`, `\n`
         let s = strip as usize;
         assert_eq!(ids[s - 3], IM_START_ID);
         assert_eq!(ids[s - 2], USER_TOKEN_ID);
         assert_eq!(ids[s - 1], NEWLINE_TOKEN_ID);
 
-        // BPE cache must return identical tokens on repeat call
         let (ids2, strip2) = tok.encode_krea2("A serene alpine observatory 夕阳下的天文台");
         assert_eq!(ids, ids2);
         assert_eq!(strip, strip2);
@@ -319,5 +385,20 @@ mod tests {
         assert_eq!(ids[1], USER_TOKEN_ID);
         assert_eq!(ids[2], NEWLINE_TOKEN_ID);
         assert!(ids[valid_len as usize..].iter().all(|&t| t == QWEN_PAD_ID));
+    }
+
+    #[test]
+    fn embedded_qwen35_tokenizer_encodes_moss_image_template() {
+        let tok = Qwen35Tokenizer::from_embedded().expect("load embedded Qwen3.5 tokenizer");
+        let ids = tok.encode_moss_image("  Marquee spelling \"MOSS\" 霓虹招牌  ");
+        assert!(ids.len() > 14);
+        assert_eq!(ids[0], 248045, "first token must be <|im_start|>");
+        assert_eq!(ids[ids.len() - 2], 248068, "penultimate token must be <think>");
+        assert!(ids.contains(&248046), "must contain <|im_end|>");
+
+        let empty_ids = tok.encode_moss_image("");
+        assert_eq!(empty_ids[0], 248045);
+        assert!(empty_ids.contains(&248046));
+        assert_eq!(empty_ids[empty_ids.len() - 2], 248068);
     }
 }

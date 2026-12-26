@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "recipe": "moss_image/t2i",
+  "residency": "dit_resident",
+  "models": {},
+  "params": {
+    "prompt": "Cinematic night street photograph: a model in an exaggerated balloon-sleeve white wool coat walking toward camera under a huge illuminated theatre marquee, the marquee bulbs spelling \"MOSS\" in tall capital letters, wet asphalt with long reflections, warm tungsten glow against cold blue night, 35mm film grain, low angle",
+    "negative_prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+    "width": 1024,
+    "height": 1024,
+    "steps": 25,
+    "cfg_scale": 2.5,
+    "shift": 5.0,
+    "sampler": "er_sde",
+    "slg_layer": -1,
+    "slg_start_percent": 0.0,
+    "slg_end_percent": 0.5,
+    "seed": 42,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 16,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

@@ -291,12 +291,18 @@ async fn cmd_generate(
     let tm = &out.timings;
     let total_ms = tm["total_ms"].as_f64().unwrap_or(0.0);
     let vae_enc_ms = tm["vae_encode_ms"].as_f64().unwrap_or(0.0);
+    let ref_kv_ms = tm["preprocess_refs_ms"].as_f64().unwrap_or(0.0);
     if vae_enc_ms > 0.0 {
+        let ref_kv_part = if ref_kv_ms > 0.0 {
+            format!(", ref_kv={ref_kv_ms:.1}ms")
+        } else {
+            String::new()
+        };
         println!(
             "[mdit] saved {} ({:.2} MB, {}x{}, seed={})\n  \
              Stage 0 (VAE Enc): encode={:.1}ms\n  \
              Stage 1 (Text):    load={:.2}s, encode={:.1}ms\n  \
-             Stage 2 (DiT):     load+lora={:.2}s, cond={:.1}ms, graph_cap={:.1}ms, denoise={:.2}s\n  \
+             Stage 2 (DiT):     load+lora={:.2}s, cond={:.1}ms{}, graph_cap={:.1}ms, denoise={:.2}s\n  \
              Stage 3 (VAE Dec): load={:.2}s, decode={:.2}s\n  \
              Image save:        {:.2}s\n  \
              TOTAL (engine):    {:.2}s  (with save: {:.2}s)",
@@ -310,6 +316,7 @@ async fn cmd_generate(
             tm["encode_text_ms"].as_f64().unwrap_or(0.0),
             tm["load_dit_ms"].as_f64().unwrap_or(0.0) / 1e3,
             tm["prepare_cond_ms"].as_f64().unwrap_or(0.0),
+            ref_kv_part,
             tm["graph_capture_ms"].as_f64().unwrap_or(0.0),
             tm["denoise_ms"].as_f64().unwrap_or(0.0) / 1e3,
             tm["load_vae_ms"].as_f64().unwrap_or(0.0) / 1e3,

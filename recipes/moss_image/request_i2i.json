@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "recipe": "moss_image/i2i",
+  "residency": "dit_resident",
+  "models": {},
+  "params": {
+    "reference_images": [],
+    "mode": "edit",
+    "prompt": "Change only the white wool coat to a tailored crimson red leather trench coat. Keep the model, face, hair, pose, background and composition unchanged.",
+    "negative_prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+    "width": 0,
+    "height": 0,
+    "steps": 30,
+    "denoise": 1.0,
+    "cfg_scale": 4.0,
+    "shift": 5.0,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "slg_layer": 22,
+    "slg_start_percent": 0.0,
+    "slg_end_percent": 1.0,
+    "ref_megapixels": 1.0,
+    "seed": 42,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 16,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

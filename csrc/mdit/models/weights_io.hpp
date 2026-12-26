@@ -57,6 +57,9 @@ public:
   const TensorMeta &meta(const std::string &name) const;
   std::span<const std::byte> data(const std::string &name) const;
   std::vector<std::string> keys() const;
+  const std::unordered_map<std::string, std::string> &metadata() const {
+    return metadata_;
+  }
 
   float read_scalar_f32(const std::string &name) const;
 
@@ -75,6 +78,7 @@ private:
   int fd_ = -1;
 #endif
   std::unordered_map<std::string, TensorMeta> tensors_;
+  std::unordered_map<std::string, std::string> metadata_;
 };
 
 struct LoraSpec {

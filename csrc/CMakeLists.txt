@@ -97,3 +97,10 @@ add_library(mdit_recipe_flux3_klein STATIC
 )
 mdit_configure_target(mdit_recipe_flux3_klein)
 target_link_libraries(mdit_recipe_flux3_klein PUBLIC mdit_core)
+
+add_library(mdit_recipe_moss_image STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/moss_image/t2i.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mdit-recipes/moss_image/i2i.cpp"
+)
+mdit_configure_target(mdit_recipe_moss_image)
+target_link_libraries(mdit_recipe_moss_image PUBLIC mdit_core)

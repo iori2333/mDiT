@@ -1,5 +1,6 @@
 pub mod flux3_klein;
 pub mod krea2;
+pub mod moss_image;
 
 use crate::request::LoadRecipeRequest;
 use anyhow::{bail, Result};
@@ -147,6 +148,7 @@ impl RecipeRegistry {
         };
         krea2::register(&mut reg);
         flux3_klein::register(&mut reg);
+        moss_image::register(&mut reg);
         reg
     }
 

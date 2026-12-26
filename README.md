@@ -18,6 +18,8 @@ A single-binary static C++20/CUDA + Rust text-to-image and image-to-image infere
 | **`krea2/i2i`** | Wan2.1 2D Tiled VAE Encoder/Decoder + Qwen3-VL-4B + Krea 2 DiT (`sdedit` Rectified Flow repaint & native `index_timestep_zero` reference mode, single parameterized CUDA Graph) | `1024×1024`, 8 steps (`denoise=0.75`) | [`recipes/krea2/`](recipes/krea2/README.md) |
 | **`flux3_klein/t2i`** | Qwen3-VL-4B (8-tap right-pad, SM89/120 W8A8 FP8 · SM86 W8A16) + FLUX.3 Klein Flow-Map DiT (SM120 Hybrid W4A4/W4A8-FP8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + SageAttn + official BF16 blocks) + FLUX.2 512ch VAE | `1024×1024`, 16 steps (no CFG) | [`recipes/flux3_klein/`](recipes/flux3_klein/README.md) |
 | **`flux3_klein/i2i`** | FLUX.2 512ch Tiled VAE Encoder/Decoder + Qwen3-VL-4B + FLUX.3 Klein native multi-reference DiT (1–10 `<ref_image_N>` refs via `image_cond` early blocks + 3-span joint blocks + 4D RoPE, single CUDA Graph) | `1024×1024`, 16 steps (no CFG) | [`recipes/flux3_klein/`](recipes/flux3_klein/README.md) |
+| **`moss_image/t2i`** | Qwen3.5-9B (`asym_w4a8_int8` ConvRot256, 24 GatedDeltaNet + 8 GatedAttn D=256) + MOSS-Image 5B DiT (42-layer W8A8-INT8 ConvRot256 + SiTU + 4D centered split-half RoPE + ER-SDE/Euler + optional SLG + CUDA Graph) + FLUX.2 512ch VAE | `1024×1024`, 25 steps (`er_sde`, CFG 2.5) | [`recipes/moss_image/`](recipes/moss_image/README.md) |
+| **`moss_image/i2i`** | FLUX.2 512ch Tiled VAE Encoder/Decoder + Qwen3.5-9B + MOSS-Image 5B DiT (load-time ConvRot256 Edit LoRA merge + one-shot `t=0` Ref-KV cache for 1–4 refs + `euler`/`normal` + SLG=22, plus zero-LoRA `sdedit` mode) | `1024×1024` (auto-match), 30 steps (`euler`, CFG 4.0) | [`recipes/moss_image/`](recipes/moss_image/README.md) |
 
 ## Supported GPU Architectures & Unified Precision Policy
 
@@ -50,7 +52,8 @@ cargo build --release --no-default-features --features sm86
 Optional build-time environment variables:
 
 - `HF_ENDPOINT` — Hugging Face mirror endpoint (default: `https://huggingface.co`)
-- `MDIT_QWEN_TOKENIZER_DIR` — Local directory with `vocab.json`, `merges.txt`, `tokenizer_config.json` for offline builds
+- `MDIT_QWEN_TOKENIZER_DIR` — Local directory with Qwen3-VL `vocab.json`, `merges.txt`, `tokenizer_config.json` for offline builds
+- `MDIT_QWEN35_TOKENIZER_DIR` — Local directory with Qwen3.5 `vocab.json`, `merges.txt`, `tokenizer_config.json` for offline builds
 - `MDIT_CUDA_ARCHS` — Override `CMAKE_CUDA_ARCHITECTURES` (e.g. `86-real;89-real;120a-real`)
 
 ## Usage
@@ -63,6 +66,7 @@ Browse [`recipes/README.md`](recipes/README.md) for per-model weight downloaders
 # Download official shared weights into ./models (covers both T2I and I2I per model)
 ./recipes/krea2/download.sh
 ./recipes/flux3_klein/download.sh
+./recipes/moss_image/download.sh --with-edit-lora
 
 # Run one-shot CLI generation directly (T2I or I2I)
 ./recipes/krea2/generate_t2i.sh
@@ -70,6 +74,9 @@ INPUT_IMAGE=output/krea2_t2i.png ./recipes/krea2/generate_i2i.sh
 
 ./recipes/flux3_klein/generate_t2i.sh
 REF_IMAGES=output/flux3_klein_t2i.png ./recipes/flux3_klein/generate_i2i.sh
+
+./recipes/moss_image/generate_t2i.sh
+REF_IMAGES=output/moss_image_t2i.png ./recipes/moss_image/generate_i2i.sh
 ```
 
 ### 1. Start the Server & Embedded Web UI Directly
@@ -117,6 +124,8 @@ Requests bind a registered `recipe`, its `residency` policy (`stage_partitioned`
 - [examples/flux3_klein_i2i_request.example.json](examples/flux3_klein_i2i_request.example.json)
 - [examples/krea2_t2i_request.example.json](examples/krea2_t2i_request.example.json)
 - [examples/krea2_i2i_request.example.json](examples/krea2_i2i_request.example.json)
+- [examples/moss_image_t2i_request.example.json](examples/moss_image_t2i_request.example.json)
+- [examples/moss_image_i2i_request.example.json](examples/moss_image_i2i_request.example.json)
 
 ## HTTP / SSE API
 
@@ -139,6 +148,8 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 - [Workflow: `krea2/i2i`](docs/design/workflows/krea2-i2i.md) — Krea 2 Turbo Image-to-Image (Wan2.1 VAE Encoder, SDEdit & `index_timestep_zero`, SM86 benchmarks)
 - [Workflow: `flux3_klein/t2i`](docs/design/workflows/flux3-klein-t2i.md) — FLUX.3 Klein Flow-Map pipeline, precision ablation, static parameterized CUDA Graph, and SM120/SM86 benchmarks
 - [Workflow: `flux3_klein/i2i`](docs/design/workflows/flux3-klein-i2i.md) — FLUX.3 Klein native multi-reference editing (`FLUX.2` VAE Encoder, `image_cond` 3-span DiT, 4D RoPE, `nsys` optimizations & SM86 benchmarks)
+- [Workflow: `moss_image/t2i`](docs/design/workflows/moss-image-t2i.md) — MOSS-Image SFT (`Qwen3.5-9B` W4A8-GPTQ GatedDeltaNet+GatedAttn, `MOSSImageDiT` W8A8-INT8 ConvRot256 + SiTU, ER-SDE/Euler + SLG & SM86 benchmarks)
+- [Workflow: `moss_image/i2i`](docs/design/workflows/moss-image-i2i.md) — MOSS-Image Edit & SDEdit (ConvRot256 load-time Edit LoRA merge, one-shot `t=0` Ref-KV cache for 1–4 refs, `normal` scheduler + SLG=22 & SM86 benchmarks)
 - [Recipe Scripts](recipes/README.md) — Per-model `download.sh`, `generate_t2i.sh`, `generate_i2i.sh`, and default `request_*.json`
 
 ## Repository Layout
@@ -147,7 +158,7 @@ Design docs are split by core module and workflow under [`docs/design/`](docs/de
 ├── Cargo.toml / build.rs   # Feature-gated static CMake + cxx build and asset embedding
 ├── csrc/
 │   ├── mdit/               # Reusable CUDA kernels, arch dispatch, and model components
-│   └── mdit-recipes/       # Per-family static recipes (krea2, flux3_klein) and cxx bridges
+│   └── mdit-recipes/       # Per-family static recipes (krea2, flux3_klein, moss_image) and cxx bridges
 ├── src/                    # Rust CLI, Axum HTTP/SSE server, recipe registry, exporter, tokenizer
 ├── web/                    # Schema-driven React + TypeScript + Sass frontend
 ├── recipes/                # Per-model download & T2I/I2I CLI generation scripts + manifests

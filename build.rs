@@ -103,35 +103,34 @@ fn emit_rerun_tree(dir: &Path) {
     }
 }
 
-fn fetch_and_compress_qwen_tokenizer(manifest_dir: &Path, out_dir: &Path) {
+fn fetch_and_compress_tokenizer(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    subdir: &str,
+    default_repo: &str,
+    repo_env: &str,
+    dir_env: &str,
+) {
     let files = ["vocab.json", "merges.txt", "tokenizer_config.json"];
     let endpoint = env::var("HF_ENDPOINT")
         .unwrap_or_else(|_| "https://huggingface.co".to_string())
         .trim_end_matches('/')
         .to_string();
-    let repo = env::var("MDIT_QWEN_TOKENIZER_REPO")
-        .unwrap_or_else(|_| "Qwen/Qwen3-VL-4B-Instruct".to_string());
+    let repo = env::var(repo_env).unwrap_or_else(|_| default_repo.to_string());
 
-    let local_override = env::var_os("MDIT_QWEN_TOKENIZER_DIR").map(PathBuf::from);
-    let cache_dir = manifest_dir
-        .join("target")
-        .join("hf_cache")
-        .join("qwen_tokenizer");
-    let gz_dir = out_dir.join("qwen_tokenizer");
-    fs::create_dir_all(&gz_dir).expect("create OUT_DIR/qwen_tokenizer");
+    let local_override = env::var_os(dir_env).map(PathBuf::from);
+    let cache_dir = manifest_dir.join("target").join("hf_cache").join(subdir);
+    let gz_dir = out_dir.join(subdir);
+    fs::create_dir_all(&gz_dir).expect("create OUT_DIR tokenizer dir");
 
     for fname in files {
         let src_path = if let Some(ref dir) = local_override {
             let p = dir.join(fname);
-            assert!(
-                p.is_file(),
-                "MDIT_QWEN_TOKENIZER_DIR missing file: {}",
-                p.display()
-            );
+            assert!(p.is_file(), "{dir_env} missing file: {}", p.display());
             println!("cargo:rerun-if-changed={}", p.display());
             p
         } else {
-            fs::create_dir_all(&cache_dir).expect("create target/hf_cache/qwen_tokenizer");
+            fs::create_dir_all(&cache_dir).expect("create target/hf_cache tokenizer dir");
             let cached = cache_dir.join(fname);
             if !cached.is_file() || fs::metadata(&cached).map(|m| m.len()).unwrap_or(0) == 0 {
                 let url = format!("{endpoint}/{repo}/resolve/main/{fname}");
@@ -151,7 +150,7 @@ fn fetch_and_compress_qwen_tokenizer(manifest_dir: &Path, out_dir: &Path) {
                     });
                 assert!(
                     status.success(),
-                    "Failed to download {url} from Hugging Face (you can set HF_ENDPOINT or MDIT_QWEN_TOKENIZER_DIR)"
+                    "Failed to download {url} from Hugging Face (you can set HF_ENDPOINT or {dir_env})"
                 );
                 let _ = fs::remove_file(&cached);
                 fs::rename(&tmp, &cached).expect("move downloaded tokenizer file into cache");
@@ -217,8 +216,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HF_ENDPOINT");
     println!("cargo:rerun-if-env-changed=MDIT_QWEN_TOKENIZER_REPO");
     println!("cargo:rerun-if-env-changed=MDIT_QWEN_TOKENIZER_DIR");
+    println!("cargo:rerun-if-env-changed=MDIT_QWEN35_TOKENIZER_REPO");
+    println!("cargo:rerun-if-env-changed=MDIT_QWEN35_TOKENIZER_DIR");
 
-    fetch_and_compress_qwen_tokenizer(&manifest_dir, &out_dir);
+    fetch_and_compress_tokenizer(
+        &manifest_dir,
+        &out_dir,
+        "qwen_tokenizer",
+        "Qwen/Qwen3-VL-4B-Instruct",
+        "MDIT_QWEN_TOKENIZER_REPO",
+        "MDIT_QWEN_TOKENIZER_DIR",
+    );
+    fetch_and_compress_tokenizer(
+        &manifest_dir,
+        &out_dir,
+        "qwen35_tokenizer",
+        "Qwen/Qwen3.5-9B",
+        "MDIT_QWEN35_TOKENIZER_REPO",
+        "MDIT_QWEN35_TOKENIZER_DIR",
+    );
     let cuda_archs = collect_cuda_archs();
     let cuda_root = find_cuda_root();
     let cuda_include = cuda_root.join("include");
@@ -264,6 +280,7 @@ fn main() {
         "src/ffi/core.rs",
         "src/ffi/krea2.rs",
         "src/ffi/flux3_klein.rs",
+        "src/ffi/moss_image.rs",
     ];
     let bridge_cpp_files = vec![
         csrc_dir.join("mdit").join("bridge_core.cpp"),
@@ -274,6 +291,10 @@ fn main() {
         csrc_dir
             .join("mdit-recipes")
             .join("flux3_klein")
+            .join("bridge.cpp"),
+        csrc_dir
+            .join("mdit-recipes")
+            .join("moss_image")
             .join("bridge.cpp"),
     ];
 
@@ -321,6 +342,7 @@ fn main() {
 
     println!("cargo:rustc-link-lib=static=mdit_recipe_krea2");
     println!("cargo:rustc-link-lib=static=mdit_recipe_flux3_klein");
+    println!("cargo:rustc-link-lib=static=mdit_recipe_moss_image");
     println!("cargo:rustc-link-lib=static=mdit_core");
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dylib=cublas");

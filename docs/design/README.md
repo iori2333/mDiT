@@ -15,6 +15,8 @@
 | **工作流** | [workflows/krea2-i2i.md](./workflows/krea2-i2i.md) | `krea2/i2i`：Wan2.1 2D VAE 编解码 + Krea 2 SDEdit / `index_timestep_zero` 参考模式与 SM86 实测优化 |
 | **工作流** | [workflows/flux3-klein-t2i.md](./workflows/flux3-klein-t2i.md) | `flux3_klein/t2i`：Qwen3-VL-4B (8-tap right-pad) + FLUX.3 Klein DiT (SM120 Hybrid W4A4/W4A8 · SM89 W4A8-FP8 · SM86 W4A8-INT8 + 原生 BF16) + FLUX.2 512ch VAE（SM120 / SM86 实测与精度消融） |
 | **工作流** | [workflows/flux3-klein-i2i.md](./workflows/flux3-klein-i2i.md) | `flux3_klein/i2i`：FLUX.2 512ch VAE 编解码 + 原生多参考图 `image_cond` 3-span DiT + 4D RoPE 与 `nsys` 剖析优化 |
+| **工作流** | [workflows/moss-image-t2i.md](./workflows/moss-image-t2i.md) | `moss_image/t2i`：Qwen3.5-9B (W4A8-GPTQ ConvRot256, 24 GatedDeltaNet + 8 GatedAttn) + MOSS-Image 5B DiT (W8A8-INT8 ConvRot256 + SiTU + ER-SDE/Euler/SLG) + FLUX.2 VAE 与 SM86 实测剖析 |
+| **工作流** | [workflows/moss-image-i2i.md](./workflows/moss-image-i2i.md) | `moss_image/i2i`：FLUX.2 VAE 编解码 + ConvRot256 加载期 Edit LoRA 融合 + 一次性 `t=0` Ref-KV 缓存（1–4 参考图）+ 零 LoRA SDEdit 与 SM86 实测 |
 
 ---
 
@@ -36,9 +38,9 @@ flowchart TD
     end
 
     subgraph CPP["csrc/ — 静态 C++20 / CUDA 推理引擎"]
-        REC["Layer 3: Workflow 特化静态 Recipes\ncsrc/mdit-recipes/{krea2,flux3_klein}/"]
-        MOD["Layer 2: 可复用单模型组件\ncsrc/mdit/models/{weights_io,qwen3vl,krea2_dit,flux3_dit,wan_vae,flux2_vae}"]
-        OPS["Layer 1: 编译期架构分派 CUDA 算子库\ncsrc/mdit/cuda/{arch/sm120,arch/sm89,arch/sm86,dit_ops,vae_ops,attention,nvfp4_linear}"]
+        REC["Layer 3: Workflow 特化静态 Recipes\ncsrc/mdit-recipes/{krea2,flux3_klein,moss_image}/"]
+        MOD["Layer 2: 可复用单模型组件\ncsrc/mdit/models/{weights_io,qwen3vl,qwen35,krea2_dit,flux3_dit,moss_dit,wan_vae,flux2_vae}"]
+        OPS["Layer 1: 编译期架构分派 CUDA 算子库\ncsrc/mdit/cuda/{arch/sm120,arch/sm89,arch/sm86,dit_ops,vae_ops,attention,nvfp4_linear,int8_convrot,qwen35_ops}"]
     end
 
     SPA <-->|"/v1/* HTTP + SSE"| SRV
@@ -87,12 +89,15 @@ mdit/
 ├── docs/design/                       # 模块化设计文档（本目录）
 ├── recipes/                           # 按模型族组织的下载脚本、T2I/I2I CLI 生成脚本与默认 Request JSON
 │   ├── krea2/                         # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
-│   └── flux3_klein/                   # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
+│   ├── flux3_klein/                   # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
+│   └── moss_image/                    # download.sh / generate_{t2i,i2i}.sh / request_{t2i,i2i}.json
 ├── examples/
 │   ├── krea2_t2i_request.example.json       # krea2/t2i 请求示例
 │   ├── krea2_i2i_request.example.json       # krea2/i2i 请求示例
 │   ├── flux3_klein_t2i_request.example.json # flux3_klein/t2i 请求示例
-│   └── flux3_klein_i2i_request.example.json # flux3_klein/i2i 请求示例
+│   ├── flux3_klein_i2i_request.example.json # flux3_klein/i2i 请求示例
+│   ├── moss_image_t2i_request.example.json  # moss_image/t2i 请求示例
+│   └── moss_image_i2i_request.example.json  # moss_image/i2i 请求示例
 ├── csrc/
 │   ├── CMakeLists.txt                 # 静态库 mdit_core 与全部 mdit_recipe_*（按架构门控 CUDA 内核）
 │   ├── mdit/
@@ -105,7 +110,9 @@ mdit/
 │   │   │   ├── nvfp4.hpp / .cu        # ComfyUI 128x4 scale 与 nibble 编解码、LoRA 辅助
 │   │   │   ├── nvfp4_linear.hpp / .cpp# Nvfp4PreparedWeight 与 Nvfp4ArchOps<ARCH>
 │   │   │   ├── attention.hpp / .cpp   # FP8 FA2 / INT8 SageAttention / BF16 FA2 统一接口与 KV 工作区
-│   │   │   ├── dit_ops.hpp / .cu      # RMSNorm/LayerNorm+AdaLN+Quant、RoPE、SwiGLU+Quant、Euler/CFG、Philox
+│   │   │   ├── dit_ops.hpp / .cu      # RMSNorm/LayerNorm+AdaLN+Quant、RoPE、SwiGLU+Quant、Euler/CFG/ER-SDE、Philox
+│   │   │   ├── int8_convrot.hpp / .cu # ConvRot256 (H_256) 融合量化、asym_w4a8 解包、W8A8-INT8 TC GEMM
+│   │   │   ├── qwen35_ops.hpp / .cu   # Qwen3.5 零中心 RMSNorm、因果 Conv1d、确定性 GatedDeltaNet、D=256 GatedAttn
 │   │   │   ├── vae_ops.hpp / .cu      # 2D NHWC Implicit-GEMM Conv、GroupNorm32、Wan RMSNorm、Unpatchify、Tile 羽化
 │   │   │   └── arch/
 │   │   │       ├── sm120/             # Blackwell SM120a (W4A4/W4A8-FP8/W8A8 GEMM + FP8 FA2)
@@ -114,13 +121,16 @@ mdit/
 │   │   └── models/
 │   │       ├── weights_io.hpp / .cpp  # SafeTensors mmap、Pinned DMA 上传、LoRA 倒排索引
 │   │       ├── qwen3vl.hpp / .cpp     # Qwen3-VL-4B 文本编码器（可配置 tap 层与右填充掩码）
+│   │       ├── qwen35.hpp / .cpp      # Qwen3.5-9B 混合文本编码器（W4A8-GPTQ ConvRot256 + CPU-mmap embed）
 │   │       ├── krea2_dit.hpp / .cpp   # Krea 2 SingleStreamDiT
 │   │       ├── flux3_dit.hpp / .cpp   # FLUX.3 Klein DiT (Flow-Map + Hybrid W4A4/W4A8 + BF16)
+│   │       ├── moss_dit.hpp / .cpp    # MOSS-Image 5B DiT (W8A8-INT8 ConvRot256 + SiTU + 4D RoPE)
 │   │       ├── wan_vae.hpp / .cpp     # Wan2.1 2D 折叠分块 VAE
 │   │       └── flux2_vae.hpp / .cpp   # FLUX.2 512ch ComfyUI LDM 分块 VAE
 │   └── mdit-recipes/
 │       ├── krea2/                     # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
-│       └── flux3_klein/               # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
+│       ├── flux3_klein/               # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
+│       └── moss_image/                # {t2i,i2i}.{hpp,cpp} + bridge.{hpp,cpp}
 ├── src/
 │   ├── main.rs                        # CLI 入口（info / export / generate / serve / bench-gemm）
 │   ├── server.rs                      # Axum HTTP/SSE 服务、64MB I2I 请求体、队列调度、协作取消、路径安全
@@ -129,7 +139,7 @@ mdit/
 │   ├── image_meta.rs                  # PNG tEXt/iTXt 与 JPEG COM/EXIF 元数据读写
 │   ├── export.rs                      # GPU 加速 ComfyUI NVFP4 SafeTensors 导出器
 │   ├── tokenizer.rs                   # 内嵌 Gzip Qwen ByteLevel BPE（支持 Krea2 与 FLUX.3 模板）
-│   ├── ffi/                           # cxx 桥接声明（core / krea2 / flux3_klein）
+│   ├── ffi/                           # cxx 桥接声明（core / krea2 / flux3_klein / moss_image）
 │   └── recipes/                       # RegisteredRecipe / LoadedRecipe 注册与各 Recipe Schema
 └── web/                               # Schema 驱动 React + TypeScript + Sass 前端（Vitest 单测）
 ```

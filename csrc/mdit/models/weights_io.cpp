@@ -364,7 +364,8 @@ SafeTensorsFile::SafeTensorsFile(SafeTensorsFile &&other) noexcept
 #else
       fd_(other.fd_),
 #endif
-      tensors_(std::move(other.tensors_)) {
+      tensors_(std::move(other.tensors_)),
+      metadata_(std::move(other.metadata_)) {
   other.mapped_ = nullptr;
   other.file_size_ = 0;
   other.data_base_ = 0;
@@ -393,6 +394,7 @@ SafeTensorsFile &SafeTensorsFile::operator=(SafeTensorsFile &&other) noexcept {
     other.fd_ = -1;
 #endif
     tensors_ = std::move(other.tensors_);
+    metadata_ = std::move(other.metadata_);
     other.mapped_ = nullptr;
     other.file_size_ = 0;
     other.data_base_ = 0;
@@ -436,7 +438,28 @@ void SafeTensorsFile::parse_header(const char *json, std::size_t len) {
     std::string key = cur.read_string();
     cur.expect(':');
     if (key == "__metadata__") {
-      cur.skip_value();
+      if (cur.peek() == '{') {
+        cur.expect('{');
+        if (cur.peek() != '}') {
+          while (true) {
+            std::string mk = cur.read_string();
+            cur.expect(':');
+            if (cur.peek() == '"') {
+              metadata_.emplace(std::move(mk), cur.read_string());
+            } else {
+              cur.skip_value();
+            }
+            if (cur.peek() == ',') {
+              cur.expect(',');
+            } else {
+              break;
+            }
+          }
+        }
+        cur.expect('}');
+      } else {
+        cur.skip_value();
+      }
     } else {
       TensorMeta tm;
       cur.expect('{');

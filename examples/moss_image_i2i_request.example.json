@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "recipe": "moss_image/i2i",
+  "residency": "dit_resident",
+  "models": {
+    "text_encoder": "qwen3.5_9b_w4a8_gptq.safetensors",
+    "dit": "moss_image_sft_int8_convrot.safetensors",
+    "vae": "flux2_vae_full.safetensors",
+    "loras": [
+      {
+        "path": "loras/moss_image_edit_lora_rank_64_bf16.safetensors",
+        "strength": 1.0
+      }
+    ]
+  },
+  "params": {
+    "reference_images": [
+      "output/moss_image_t2i.png"
+    ],
+    "mode": "edit",
+    "prompt": "Change only the white wool coat to a tailored crimson red leather trench coat. Keep the model, face, hair, pose, illuminated theatre marquee, wet street and composition unchanged.",
+    "negative_prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+    "width": 0,
+    "height": 0,
+    "steps": 30,
+    "denoise": 1.0,
+    "cfg_scale": 4.0,
+    "shift": 5.0,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "slg_layer": 22,
+    "slg_start_percent": 0.0,
+    "slg_end_percent": 1.0,
+    "ref_megapixels": 1.0,
+    "seed": 42,
+    "vae_tile_size": 128,
+    "vae_tile_overlap": 16,
+    "use_cuda_graph": true,
+    "image_format": "png",
+    "png_compress": 1
+  }
+}

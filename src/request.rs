@@ -192,6 +192,8 @@ mod tests {
             ("krea2_i2i_request.example.json", "krea2/i2i"),
             ("flux3_klein_t2i_request.example.json", "flux3_klein/t2i"),
             ("flux3_klein_i2i_request.example.json", "flux3_klein/i2i"),
+            ("moss_image_t2i_request.example.json", "moss_image/t2i"),
+            ("moss_image_i2i_request.example.json", "moss_image/i2i"),
         ] {
             let req = MditRequestFile::from_file(&examples_dir.join(file))
                 .unwrap_or_else(|e| panic!("parse {file}: {e}"));
