@@ -400,18 +400,30 @@ void Krea2DiT::run_txtfusion_block(
       nullptr, act_2560, rows, D, cfg_.rms_norm_eps);
 
   // SwiGLU MLP (W4A8) + lora_gu + lora_down -> residual add
-  linear_w4a8(act_2560, blk.w_gate_mlp, mlp_gate_buf, D, MLP);
-  linear_w4a8(act_2560, blk.w_up_mlp, mlp_up_buf, D, MLP);
-  if (!blk.lora_gu.empty()) {
-    const int R = blk.lora_gu.padded_rank;
-    linear_w4a8(act_2560, blk.lora_gu.a_fused, lora_h_bf16, D, 2 * R);
-    gpu::split_quantize_rows_w4a8(stream, w4a8_fmt, lora_h_bf16, lora_h_fp8,
-                                  lora_h_scales, rows, 2, 0, 2, R);
-    if (blk.lora_gu.active[0]) linear_w4a8_add(h_view(0, R), blk.lora_gu.b[0], mlp_gate_buf, R, MLP);
-    if (blk.lora_gu.active[1]) linear_w4a8_add(h_view(1, R), blk.lora_gu.b[1], mlp_up_buf, R, MLP);
+  bool fused_txt_mlp = false;
+  if (blk.lora_gu.empty() && w4a8_fmt == gpu::ActFormat::FP8) {
+    gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
+      fused_txt_mlp = gpu::Nvfp4ArchOps<ARCH>::linear_prequantized_swiglu_split(
+          stream, W4A8, act_2560, blk.w_gate_mlp, blk.w_up_mlp, mlp_gate_buf,
+          act_6912.row_scales, rows, D, MLP);
+    });
   }
-  gpu::fused_swiglu_quant_split(stream, w4a8_fmt, mlp_gate_buf, mlp_up_buf,
-                                act_6912, rows, MLP);
+  if (fused_txt_mlp) {
+    gpu::quantize_rows_fp8_prescaled(stream, mlp_gate_buf, act_6912, rows, MLP);
+  } else {
+    linear_w4a8(act_2560, blk.w_gate_mlp, mlp_gate_buf, D, MLP);
+    linear_w4a8(act_2560, blk.w_up_mlp, mlp_up_buf, D, MLP);
+    if (!blk.lora_gu.empty()) {
+      const int R = blk.lora_gu.padded_rank;
+      linear_w4a8(act_2560, blk.lora_gu.a_fused, lora_h_bf16, D, 2 * R);
+      gpu::split_quantize_rows_w4a8(stream, w4a8_fmt, lora_h_bf16, lora_h_fp8,
+                                    lora_h_scales, rows, 2, 0, 2, R);
+      if (blk.lora_gu.active[0]) linear_w4a8_add(h_view(0, R), blk.lora_gu.b[0], mlp_gate_buf, R, MLP);
+      if (blk.lora_gu.active[1]) linear_w4a8_add(h_view(1, R), blk.lora_gu.b[1], mlp_up_buf, R, MLP);
+    }
+    gpu::fused_swiglu_quant_split(stream, w4a8_fmt, mlp_gate_buf, mlp_up_buf,
+                                  act_6912, rows, MLP);
+  }
   linear_w4a8(act_6912, blk.w_down, out_buf, MLP, D);
   if (!blk.lora_down.empty()) {
     const int R = blk.lora_down.padded_rank;
@@ -969,10 +981,6 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
 
     // 4c. Per-head QK-norm + 3-axis Interleaved RoPE + 4:1 GQA gated attention
     if (policy_.has_fp8_tc) {
-      gpu::per_head_rmsnorm_rope_inplace(
-          stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
-          cond.rope_sin.data(), total_tokens, cfg_.heads, cfg_.headdim,
-          cfg_.rms_norm_eps, gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_to_fp8_k(
           stream, ws.k_buf, blk.knorm.data(), cond.rope_cos.data(),
           cond.rope_sin.data(), attn_ws.k_fp8, attn_ws.k_sc, total_tokens,
@@ -980,11 +988,23 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
           gpu::RopeLayout::INTERLEAVED);
       gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, total_tokens, cfg_.kvheads,
                           stream);
-      gpu::flash_attention_d128_bf16(
-          ws.q_buf, nullptr, nullptr, ws.gate_buf, ws.out_buf.data(), attn_ws,
-          1, total_tokens, total_tokens, cfg_.heads, cfg_.kvheads,
-          gpu::GateMode::PER_ELEMENT, /*causal=*/false,
-          /*prequantized_kv=*/true, stream);
+      if (arch_ == gpu::GpuArch::SM89) {
+        gpu::flash_attention_d128_rope_sm89(
+            ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
+            cond.rope_sin.data(), cfg_.rms_norm_eps, ws.gate_buf,
+            ws.out_buf.data(), attn_ws, 1, total_tokens, total_tokens,
+            cfg_.heads, cfg_.kvheads, gpu::GateMode::PER_ELEMENT, stream);
+      } else {
+        gpu::per_head_rmsnorm_rope_inplace(
+            stream, ws.q_buf, blk.qnorm.data(), cond.rope_cos.data(),
+            cond.rope_sin.data(), total_tokens, cfg_.heads, cfg_.headdim,
+            cfg_.rms_norm_eps, gpu::RopeLayout::INTERLEAVED);
+        gpu::flash_attention_d128_bf16(
+            ws.q_buf, nullptr, nullptr, ws.gate_buf, ws.out_buf.data(), attn_ws,
+            1, total_tokens, total_tokens, cfg_.heads, cfg_.kvheads,
+            gpu::GateMode::PER_ELEMENT, /*causal=*/false,
+            /*prequantized_kv=*/true, stream);
+      }
     } else if (arch_ == gpu::GpuArch::SM86 && total_tokens >= 256) {
       gpu::flash_attention_d128_rope_sm86(
           ws.q_buf, ws.k_buf, ws.v_buf, blk.qnorm.data(), blk.knorm.data(),
@@ -1056,6 +1076,7 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
         }
       }
 
+      bool fused_mlp = false;
       if (policy_.has_fp4_tc) {
         if (!blk.lora_gu.empty()) {
           gpu::fused_residual_rmsnorm_adaln_quant_dual(
@@ -1128,16 +1149,32 @@ void Krea2DiT::run_forward_core(cublasHandle_t blas, cudaStream_t stream,
                         chunk, H, MLP);
           }
         } else {
-          linear_w4a8(ws.act_hidden_fp8.view(), blk.w_gate_mlp, ws.mlp_buf_gate,
-                      chunk, H, MLP);
-          linear_w4a8(ws.act_hidden_fp8.view(), blk.w_up_mlp, ws.mlp_buf_up,
-                      chunk, H, MLP);
+          if (w4a8_fmt == gpu::ActFormat::FP8) {
+            gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
+              fused_mlp =
+                  gpu::Nvfp4ArchOps<ARCH>::linear_prequantized_swiglu_split(
+                      stream, W4A8, ws.act_hidden_fp8.view(), blk.w_gate_mlp,
+                      blk.w_up_mlp, ws.mlp_buf_gate,
+                      ws.act_mlp_fp8.view().row_scales, chunk, H, MLP);
+            });
+          }
+          if (!fused_mlp) {
+            linear_w4a8(ws.act_hidden_fp8.view(), blk.w_gate_mlp,
+                        ws.mlp_buf_gate, chunk, H, MLP);
+            linear_w4a8(ws.act_hidden_fp8.view(), blk.w_up_mlp, ws.mlp_buf_up,
+                        chunk, H, MLP);
+          }
         }
       }
 
-      gpu::fused_swiglu_quant_split(stream, w4a8_fmt, ws.mlp_buf_gate,
-                                    ws.mlp_buf_up, ws.act_mlp_fp8.view(), chunk,
-                                    MLP);
+      if (fused_mlp) {
+        gpu::quantize_rows_fp8_prescaled(stream, ws.mlp_buf_gate,
+                                         ws.act_mlp_fp8.view(), chunk, MLP);
+      } else {
+        gpu::fused_swiglu_quant_split(stream, w4a8_fmt, ws.mlp_buf_gate,
+                                      ws.mlp_buf_up, ws.act_mlp_fp8.view(),
+                                      chunk, MLP);
+      }
       if (!blk.lora_down.empty()) {
         const int R = blk.lora_down.padded_rank;
         linear_w4a8(ws.act_mlp_fp8.view(), blk.lora_down.a,

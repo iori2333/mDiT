@@ -93,6 +93,7 @@ void flash_attention_d128_arch(
 // Fuses K RMSNorm+RoPE into SageAttention KV-stats (eliminating separate K RoPE
 // + global K re-read) and fuses Q RMSNorm+RoPE into SageAttention Q prolog
 // (eliminating separate Q RoPE + global Q write & re-read).
+#if defined(MDIT_HAS_SM86) && MDIT_HAS_SM86
 void flash_attention_d128_rope_sm86(
     const __nv_bfloat16 *q_bf16, __nv_bfloat16 *k_bf16,
     const __nv_bfloat16 *v_bf16, const __nv_bfloat16 *q_norm,
@@ -100,5 +101,30 @@ void flash_attention_d128_rope_sm86(
     float norm_eps, const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
     const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
     int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
+#else
+inline void flash_attention_d128_rope_sm86(
+    const __nv_bfloat16 *, __nv_bfloat16 *, const __nv_bfloat16 *,
+    const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *,
+    float, const __nv_bfloat16 *, __nv_bfloat16 *, const AttentionWorkspace &,
+    int, int, int, int, int, GateMode, cudaStream_t) {}
+#endif
+
+// SM89 fused non-causal D=128 DiT self-attention (interleaved RoPE, prequantized KV):
+// Fuses per-head Q RMSNorm + Interleaved RoPE directly into the SM89 FA2 Q prolog,
+// eliminating the standalone `per_head_rmsnorm_rope_128_kernel` launch and global
+// BF16 Q write/re-read round-trip.
+#if defined(MDIT_HAS_SM89) && MDIT_HAS_SM89
+void flash_attention_d128_rope_sm89(
+    const __nv_bfloat16 *q_bf16, const __nv_bfloat16 *q_norm,
+    const float *rope_cos, const float *rope_sin, float norm_eps,
+    const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
+    const AttentionWorkspace &ws, int batch, int q_tokens, int kv_tokens,
+    int num_heads, int num_kv_heads, GateMode gate_mode, cudaStream_t stream);
+#else
+inline void flash_attention_d128_rope_sm89(
+    const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *,
+    float, const __nv_bfloat16 *, __nv_bfloat16 *, const AttentionWorkspace &,
+    int, int, int, int, int, GateMode, cudaStream_t) {}
+#endif
 
 } // namespace mdit::gpu

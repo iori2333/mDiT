@@ -349,19 +349,27 @@ void Flux3DiT::run_block(
 
   auto run_attention = [&]() {
     if (policy_.has_fp8_tc) {
-      gpu::per_head_rmsnorm_rope_inplace(
-          stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
-          cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
-          gpu::RopeLayout::INTERLEAVED);
       gpu::per_head_rmsnorm_rope_to_fp8_k(
           stream, ws.k_buf, blk.k_norm.data(), rope_cos, rope_sin, ws.k_fp8,
           ws.k_sc, rows, cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
           gpu::RopeLayout::INTERLEAVED);
       gpu::prequant_v_fp8(ws.v_buf, attn_ws, 1, rows, cfg_.num_heads, stream);
-      gpu::flash_attention_d128_bf16(
-          ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(), attn_ws,
-          1, rows, rows, cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE,
-          /*causal=*/false, /*prequantized_kv=*/true, stream);
+      if (arch_ == gpu::GpuArch::SM89) {
+        gpu::flash_attention_d128_rope_sm89(
+            ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, cfg_.norm_eps,
+            nullptr, ws.attn_out_bf16.data(), attn_ws, 1, rows, rows,
+            cfg_.num_heads, cfg_.num_heads, gpu::GateMode::NONE, stream);
+      } else {
+        gpu::per_head_rmsnorm_rope_inplace(
+            stream, ws.q_buf, blk.q_norm.data(), rope_cos, rope_sin, rows,
+            cfg_.num_heads, cfg_.head_dim, cfg_.norm_eps,
+            gpu::RopeLayout::INTERLEAVED);
+        gpu::flash_attention_d128_bf16(
+            ws.q_buf, nullptr, nullptr, nullptr, ws.attn_out_bf16.data(),
+            attn_ws, 1, rows, rows, cfg_.num_heads, cfg_.num_heads,
+            gpu::GateMode::NONE, /*causal=*/false, /*prequantized_kv=*/true,
+            stream);
+      }
     } else if (arch_ == gpu::GpuArch::SM86 && rows >= 256) {
       gpu::flash_attention_d128_rope_sm86(
           ws.q_buf, ws.k_buf, ws.v_buf, blk.q_norm.data(), blk.k_norm.data(),
@@ -444,17 +452,30 @@ void Flux3DiT::run_block(
   gpu::quantize_rows_bf16(stream, out_fmt, ws.attn_out_bf16.data(), attn_act,
                           rows, H);
 
+  bool fused_mlp = false;
   gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
     using Ops = gpu::Nvfp4ArchOps<ARCH>;
     Ops::linear_prequantized(stream, out_mode, attn_act, blk.w_attn_out,
                              nullptr, ws.out_buf.data(), rows, H, H);
     // Attention scratch is now dead; run parallel SwiGLU MLP and fold sum into out_buf.
-    Ops::linear_prequantized(stream, main_mode, x_act, blk.w_mlp_in, nullptr,
-                             ws.mlp_in_bf16, rows, H, 2 * M);
+    if (out_fmt == gpu::ActFormat::FP8 &&
+        Ops::linear_prequantized_swiglu(
+            stream, main_mode, x_act, blk.w_mlp_in, ws.mlp_act_bf16,
+            ws.act_out_mlp.view().row_scales, rows, H, M)) {
+      fused_mlp = true;
+    } else {
+      Ops::linear_prequantized(stream, main_mode, x_act, blk.w_mlp_in, nullptr,
+                               ws.mlp_in_bf16, rows, H, 2 * M);
+    }
   });
 
-  gpu::fused_swiglu_quant(stream, out_fmt, ws.mlp_in_bf16,
-                          ws.act_out_mlp.view(), rows, M);
+  if (fused_mlp) {
+    gpu::quantize_rows_fp8_prescaled(stream, ws.mlp_act_bf16,
+                                     ws.act_out_mlp.view(), rows, M);
+  } else {
+    gpu::fused_swiglu_quant(stream, out_fmt, ws.mlp_in_bf16,
+                            ws.act_out_mlp.view(), rows, M);
+  }
 
   gpu::dispatch_gpu_arch(arch_, [&]<gpu::GpuArch ARCH>() {
     using Ops = gpu::Nvfp4ArchOps<ARCH>;
