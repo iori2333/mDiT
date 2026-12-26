@@ -23,7 +23,7 @@ All architectures consume the exact same checkpoint files and select their execu
 | GPU Architecture | 28 NVFP4 DiT Blocks | 10 Official BF16 Blocks | Text Encoder | Attention (`D=128`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **SM120 (Blackwell)** | Hybrid `W4A4` / `W4A8-FP8` | Native BF16 (cuBLASLt) | `W8A8-FP8` | FP8→FP16 FA2 |
-| **SM89 (Ada Lovelace)** | `W4A8-FP8` | Native BF16 (cuBLASLt) | `W8A8-FP8` | FP8→FP16 FA2 |
+| **SM89 (Ada Lovelace)** | `W4A8-FP8` (`BK=128` zero-SMEM-B) | Native BF16 (cuBLASLt) | `W8A8-FP8` | FP8→FP16 FA2 (fused Q-RoPE) |
 | **SM86 (Ampere)** | `W4A8-INT8` (`BK=128`) | Native BF16 (cuBLASLt) | `W8A16` (FP8→BF16 TC) | Full-INT8 SageAttention (`kv≥256`, `br128` for `kv≤65536` / FP32-acc `d128` for `kv>65536`) / BF16 FA2 (`kv<256`) |
 
 1K (`1024×1024`) peak VRAM by residency policy:
@@ -151,7 +151,7 @@ curl -N http://127.0.0.1:8080/v1/generate \
 
 ## Measured Reference Performance
 
-Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, `vae_tile_size=128`, `use_cuda_graph=true`) and **RTX 5060 Ti 16 GB (`SM120`)**:
+Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, `vae_tile_size=128`, `use_cuda_graph=true`), **NVIDIA L4 24 GB (`SM89`, 72 W TDP)**, and **RTX 5060 Ti 16 GB (`SM120`)**:
 
 | GPU & Recipe | Workload | VAE Enc | Denoise | VAE Dec | Engine Total |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -160,5 +160,9 @@ Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, 
 | **RTX 3080 (`SM86`) · `flux3_klein/t2i`** | `4096×4096` (`T=66,048`), 16 steps | — | **`261.54 s`** (`16.35 s/it`) | `3.54 s` | **`266.69 s`** |
 | **RTX 3080 (`SM86`) · `flux3_klein/i2i`** | `1024×1024`, 1 ref, 16 steps | `0.14 s` | **`10.56 s`** (`0.66 s/it`) | `0.15 s` | **`12.45 s`** |
 | **RTX 3080 (`SM86`) · `flux3_klein/i2i`** | `2048×2048`, 1 ref, 16 steps | `0.14 s` | **`36.47 s`** (`2.28 s/it`) | `1.27 s` | **`39.54 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `flux3_klein/t2i`** | `1024×1024`, 16 steps (`dit_resident`) | — | **`8.09 s`** (`0.51 s/it`) | `0.28 s` | **`11.61 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `flux3_klein/t2i`** | `3840×2160` (4K 16:9), 16 steps | — | **`116.95 s`** (`7.31 s/it`) | `4.34 s` | **`129.19 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `flux3_klein/i2i`** | `1024×1024`, 1 ref, 16 steps (`dit_resident`) | `0.25 s` | **`17.86 s`** (`1.12 s/it`) | `0.29 s` | **`21.52 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `flux3_klein/i2i`** | `2048×1152` (2K), 1 ref, 16 steps | `0.25 s` | **`32.88–34.69 s`** (`2.06–2.17 s/it`) | `1.70 s` | **`43.86–45.69 s`** |
 | **RTX 5060 Ti (`SM120`) · `flux3_klein/t2i`** | `1024×1024`, 16 steps (`all_resident`) | — | **`5.48 s`** (`0.34 s/it`) | `0.38 s` | **`5.99 s`** |
 | **RTX 5060 Ti (`SM120`) · `flux3_klein/t2i`** | `2048×1152` (2K), 16 steps | — | **`14.06 s`** (`0.88 s/it`) | `2.02 s` | **`19.88 s`** |

@@ -19,7 +19,7 @@ All architectures consume the exact same checkpoint files and select their execu
 | GPU Architecture | DiT Precision | Text Encoder | Attention (`D=128`) |
 | :--- | :--- | :--- | :--- |
 | **SM120 (Blackwell)** | Hybrid `W4A4` / `W4A8-FP8` | `W8A8-FP8` | FP8→FP16 FA2 |
-| **SM89 (Ada Lovelace)** | `W4A8-FP8` | `W8A8-FP8` | FP8→FP16 FA2 |
+| **SM89 (Ada Lovelace)** | `W4A8-FP8` (`BK=128` zero-SMEM-B) | `W8A8-FP8` | FP8→FP16 FA2 (fused Q-RoPE) |
 | **SM86 (Ampere)** | `W4A8-INT8` (`BK=128`) | `W8A16` (FP8→BF16 TC) | Full-INT8 SageAttention (`kv≥256`, `br128` for `kv≤65536` / FP32-acc `d128` for `kv>65536`) / BF16 FA2 (`kv<256`) |
 
 4K (`3840×2160`) peak VRAM by residency policy:
@@ -57,11 +57,11 @@ Launch `mdit serve` directly and select or switch between `krea2/t2i` and `krea2
 ### 3. One-Shot CLI Generation
 
 ```bash
-# Text-to-Image: default native 4K (3840x2160, 8 steps)
+# Text-to-Image: default 1024x1024 (8 steps)
 ./recipes/krea2/generate_t2i.sh
 
-# Text-to-Image: custom resolution and prompt
-WIDTH=1024 HEIGHT=1024 PROMPT="A neon-lit Tokyo alley in autumn rain" OUTPUT=output/tokyo_1k.png \
+# Text-to-Image: native 4K with custom prompt
+WIDTH=3840 HEIGHT=2160 PROMPT="A neon-lit Tokyo alley in autumn rain" OUTPUT=output/tokyo_4k.png \
   ./recipes/krea2/generate_t2i.sh
 
 # Image-to-Image: default SDEdit (1024x1024, 8 steps, denoise=0.75)
@@ -87,7 +87,7 @@ INPUT_IMAGE=output/krea2_t2i.png ./recipes/krea2/generate_i2i.sh --dry-run
 | `DEVICE` / `MODELS_DIR` / `RESIDENCY` | `0` / `./models` / `stage_partitioned` | Runtime overrides |
 | `OUTPUT` | `./output/krea2_t2i.png` | Output image path (`.png` / `.jpg` / `.webp`) |
 | `PROMPT` / `NEGATIVE_PROMPT` | from `request_t2i.json` | Prompt overrides (`--set`) |
-| `WIDTH` / `HEIGHT` / `STEPS` / `SEED` | `3840` / `2160` / `8` / `42` | Generation parameter overrides (`--set`) |
+| `WIDTH` / `HEIGHT` / `STEPS` / `SEED` | `1024` / `1024` / `8` / `42` | Generation parameter overrides (`--set`) |
 | `CFG_SCALE` / `SHIFT` / `USE_CUDA_GRAPH` | `1.0` / `1.15` / `true` | Sampling and CUDA Graph overrides (`--set`) |
 | `VAE_TILE_SIZE` / `VAE_TILE_OVERLAP` | `128` / `8` | Tiled Wan2.1 VAE controls (`--set`) |
 
@@ -144,7 +144,7 @@ curl -N http://127.0.0.1:8080/v1/generate \
 
 ## Measured Reference Performance
 
-Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, `vae_tile_size=128`, `use_cuda_graph=true`) and **RTX 5060 Ti 16 GB (`SM120`)**:
+Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, `vae_tile_size=128`, `use_cuda_graph=true`), **NVIDIA L4 24 GB (`SM89`, 72 W TDP)**, and **RTX 5060 Ti 16 GB (`SM120`)**:
 
 | GPU & Recipe | Resolution & Steps | VAE Enc | Denoise | VAE Dec | Engine Total |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -155,4 +155,9 @@ Measured on **RTX 3080 20 GB (`SM86`)** (`stage_partitioned` cold unless noted, 
 | **RTX 3080 (`SM86`) · `krea2/i2i`** | `1024×1024`, 4 steps (`sdedit`) | `0.12 s` | **`3.02 s`** (`0.76 s/it`) | `0.08 s` | **`5.40 s`** |
 | **RTX 3080 (`SM86`) · `krea2/i2i`** | `2048×2048`, 8 steps (`sdedit`) | `0.46 s` | **`31.17 s`** (`3.90 s/it`) | `0.67 s` | **`34.54 s`** |
 | **RTX 3080 (`SM86`) · `krea2/i2i`** | `4096×4096` (`T>65536`), 4 steps (`sdedit`) | `1.17 s` | **`131.95 s`** (`32.99 s/it`) | `1.84 s` | **`137.26 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `krea2/t2i`** | `1024×1024`, 8 steps (`dit_resident`) | — | **`10.37 s`** (`1.30 s/it`) | `0.15 s` | **`13.93 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `krea2/t2i`** | `3840×2160` (4K 16:9), 8 steps | — | **`130.92 s`** (`16.37 s/it`) | `1.74 s` | **`144.66 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `krea2/i2i`** | `1024×1024`, 8 steps (`sdedit`, `dit_resident`) | `0.21 s` | **`10.36 s`** (`1.30 s/it`) | `0.15 s` | **`13.89 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `krea2/i2i`** | `1024×1024`, 8 steps (`reference`, `dit_resident`) | `0.21 s` | **`22.72 s`** (`2.84 s/it`) | `0.16 s` | **`26.50 s`** |
+| **NVIDIA L4 (`SM89`, 72W) · `krea2/i2i`** | `3840×2160` (4K 16:9), 4 steps (`sdedit`) | `1.26 s` | **`64.87 s`** (`16.22 s/it`) | `1.79 s` | **`79.22 s`** |
 | **RTX 5060 Ti (`SM120`) · `krea2/t2i`** | `3840×2160` (4K 16:9), 8 steps | — | **`80.98 s`** (`10.12 s/it`) | `1.50 s` | **`92.10 s`** |

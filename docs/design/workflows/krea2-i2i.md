@@ -45,16 +45,24 @@ flowchart LR
   - `compute_kv_stats_split_sm86_kernel<true>`（`SPLIT_T=8`，192 CTAs 满载 68 SMs，零原子操作、复用空闲 `ws.k_fp8` 零额外显存）将 K 的 per-head RMSNorm + Interleaved RoPE 直接融入 KV 统计，并由 `gated_sage_attention_br128_sm86_kernel<..., FUSED_Q_ROPE=true>` 在 Q Prolog 寄存器内直接完成 Q RMSNorm + RoPE + INT8 量化（`LOCAL:0, STACK:0`）。
   - 消除全部 56 次/步 `per_head_rmsnorm_rope_128_kernel` 发射，28 层 K/V 预处理耗时从 `7.00 ms/step` 降至 **`2.11 ms/step`**（**3.32×**）。
 
+### 2.3 SM89 DiT 优化（`BK=128` 零 SMEM-B W4A8-FP8 + 8-Warp 无冲突分离式 SwiGLU + 融合 Q-RoPE FA2）
+- 主干 28 层 NVFP4 线性层与融合 LoRA-B 全面升级为 **`BK=128` 零 SMEM-B 3-Stage `W4A8-FP8`**（`nvfp4_w4a8_bk128_sm89_kernel` / `nvfp4_w4a8_bk128_lora_sm89_kernel`，48 KiB `s_a` 满载 2 CTAs/SM，`REG:119–128, STACK:0, LOCAL:0`，Krea2 `DOWN` `ncu` 锁频 TC SOL 由 `77.0%` 提升至 **`81.3%`**、提速 **+11.4%**，L2 命中率 **`93.4%–98.0%`**）。
+- `mlp.gate` + `mlp.up`（及 `txtfusion`）走分离式 `BK=128` 融合 SwiGLU 内核（`nvfp4_w4a8_bk128_swiglu_sm89_kernel`，`REG:119, STACK:0`，8-Warp 无冲突 `s_xchg[2][64][36]` Epilogue，`ncu` TC SOL 达 **`81.4%`**）+ 单遍 `uint4` 预缩放 FP8 量化（`quantize_rows_fp8_prescaled_vec8`，`REG:22, STACK:0`）；辅以 `91.6%` DRAM `prequant_kv_fp8`、无 SMEM 寄存器驻留 `per_head_rmsnorm_rope_to_fp8_k`（`88.3%` DRAM）与单次 HBM 读 `quantize_rows_fp8_vec8_smem`。
+- `flash_attention_d128_rope_sm89`（`FUSED_Q_ROPE=true`）将 Q 的 per-head RMSNorm + 3-Axis Interleaved RoPE 融进 FP8 FA2 Q Prolog，同时保持精确 FP32 在线 Softmax 累加器（2-CTA/SM `BC=64`，`90.3%` SM 管线利用率），在 8 步中消除全部 224 次 Q 侧独立 `per_head_rmsnorm_rope_128_kernel` 发射，在原生 4K（`L=32,427`）长序列下保持零下溢、零伪影。
+
 ---
 
-## 3. RTX 3080 20 GB (SM86) 多尺度实测性能
+## 3. RTX 3080 20 GB (SM86) 与 NVIDIA L4 24 GB (SM89) 多尺度实测性能
 
-环境：NVIDIA GeForce RTX 3080 20 GB (SM86)，`use_cuda_graph: true`，`vae_tile_size: 128`（SM86 Roofline 3-stage `BN={96,128}` Conv3×3 + `PRMT` W4A8-INT8 + 重叠 SageAttention 优化后）。
+环境：NVIDIA GeForce RTX 3080 20 GB (SM86)（SM86 Roofline 3-stage `BN={96,128}` Conv3×3 + `PRMT` W4A8-INT8 + 重叠 SageAttention 优化后）与 NVIDIA L4 24 GB (SM89, 72 W TDP)，`use_cuda_graph: true`，`vae_tile_size: 128`。
 
-| 场景 | 驻留模式 | 分辨率 | 步数 / Denoise | Stage 0 VAE Enc | Stage 2 Denoise | Stage 3 VAE Dec | 引擎总耗时 |
+| GPU & 场景 | 驻留模式 | 分辨率 | 步数 / Denoise | Stage 0 VAE Enc | Stage 2 Denoise | Stage 3 VAE Dec | 引擎总耗时 |
 | :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: |
-| `sdedit` 1K 冷态 | `stage_partitioned` | `1024×1024` | 4 (`0.75`) | `115 ms` | **3.02 s** (`0.76 s/it`) | **80 ms** | **5.40 s** |
-| `sdedit` 2K 冷态 | `stage_partitioned` | `2048×2048` | 8 (`0.75`) | `462 ms` | **31.17 s** (`3.90 s/it`) | **0.67 s** | **34.54 s** |
-| `sdedit` 4K 1:1 (`T>65536`) | `stage_partitioned` | `4096×4096` | 4 (`0.55`) | `1.17 s` | **131.95 s** (`32.99 s/it`) | **1.84 s** | **137.26 s** |
+| **RTX 3080 (`SM86`) · `sdedit` 1K 冷态** | `stage_partitioned` | `1024×1024` | 4 (`0.75`) | `115 ms` | **3.02 s** (`0.76 s/it`) | **80 ms** | **5.40 s** |
+| **RTX 3080 (`SM86`) · `sdedit` 2K 冷态** | `stage_partitioned` | `2048×2048` | 8 (`0.75`) | `462 ms` | **31.17 s** (`3.90 s/it`) | **0.67 s** | **34.54 s** |
+| **RTX 3080 (`SM86`) · `sdedit` 4K 1:1 (`T>65536`)** | `stage_partitioned` | `4096×4096` | 4 (`0.55`) | `1.17 s` | **131.95 s** (`32.99 s/it`) | **1.84 s** | **137.26 s** |
+| **NVIDIA L4 (`SM89`, 72W) · `sdedit` 1K** | `dit_resident` | `1024×1024` | 8 (`0.75`) | `207 ms` | **10.36 s** (`1.30 s/it`) | **0.15 s** | **13.89 s** |
+| **NVIDIA L4 (`SM89`, 72W) · `reference` 1K** | `dit_resident` | `1024×1024` | 8 (`ref`) | `209 ms` | **22.72 s** (`2.84 s/it`) | **0.16 s** | **26.50 s** |
+| **NVIDIA L4 (`SM89`, 72W) · `sdedit` 4K 16:9** | `stage_partitioned` | `3840×2160` | 4 (`0.75`) | `1.26 s` | **64.87 s** (`16.22 s/it`) | **1.79 s** | **79.22 s** |
 
-> 独立往返基准（`1024×1024`）：3-stage + `BN=96` 升级后，Wan2.1 VAE BF16 编解码实测 **Encode `57.89 ms` / Decode `87.01 ms`**（合计 `144.9 ms`，较早期基线 `357.6 ms` 提速 **2.47×**），往返 PSNR 严格保持 **`29.13 dB`**（MAE `5.039`，0 NaN；FP16 `29.14 dB`）。
+> 独立往返基准（`1024×1024`）：3-stage + `BN=96` 升级后，RTX 3080 上 Wan2.1 VAE BF16 编解码实测 **Encode `57.89 ms` / Decode `87.01 ms`**（合计 `144.9 ms`，较早期基线 `357.6 ms` 提速 **2.47×**），往返 PSNR 严格保持 **`29.13 dB`**（MAE `5.039`，0 NaN；FP16 `29.14 dB`）；NVIDIA L4 (SM89) 上 1K Wan2.1 VAE 解码同步受益于上游 VAE 优化，由 `0.34 s` 降至 **`0.15 s`**（**2.2×**）。

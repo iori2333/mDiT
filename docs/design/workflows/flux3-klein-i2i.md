@@ -48,14 +48,22 @@ flowchart LR
 - 38 层/步中全部 76 次 `per_head_rmsnorm_rope_128_kernel` 发射完全消除，Q/K RoPE + KV 统计耗时从 `15.54 ms/step` 降至 **`7.71 ms/step`**（**2.02×**，达到 **`681 GB/s`** ≈ 90% RTX 3080 HBM 带宽屋顶线）。
 - 其余热核均已逼近硬件屋顶线：`nvfp4_w4a8_bk128_sm86` **165 TFLOPS**、`gated_sage_attention_br128_sm86` **172 TFLOPS**、`ampere_bf16` **104 TFLOPS**、`fused_swiglu_quant` **733 GB/s**（96% HBM SOL）。
 
+### 2.3 SM89 DiT 优化（`BK=128` 零 SMEM-B W4A8-FP8 + 8-Warp 无冲突 SwiGLU + 融合 Q-RoPE FA2）
+- 28 个 NVFP4 块（含 `content_mode_blocks.image_cond.0..4`）统一升级为 **`BK=128` 零 SMEM-B 3-Stage `W4A8-FP8`**（`nvfp4_w4a8_bk128_sm89_kernel`，`BM=128, BN=128, BK=128`，3-stage `s_a` 48 KiB 满载 2 CTAs/SM，权重按 `[N/8, K/128, 32] uint4` 合并驻留 L2 并通过 `__ldg` 直读，4 个 `k32` 子步解码 100% 隐藏于 MMA 后，`REG:119–120, STACK:0, LOCAL:0`，`ncu` TC SOL 达 **`76.7%–81.3%`**）。
+- 融合 `Gate+Up -> SiLU*Up` 内核同步升级为 `nvfp4_w4a8_bk128_swiglu_sm89_kernel`（`REG:119, STACK:0`），Epilogue 采用无冲突 `s_xchg[2][64][36]`（SMEM bank 冲突下降 **13.3×**）+ 8 Warp 并行计算，`ncu` TC SOL 从 `73.4%` 跃升至 **`81.4%`**；输出经单遍 `uint4` 预缩放量化内核（`quantize_rows_fp8_prescaled_vec8`，`REG:22, STACK:0`）直出 FP8。
+- 配套非 GEMM 访存优化：`prequant_kv_fp8_sm89_kernel` 改为 `uint4` 合并加载 + `8.25 KiB` 填充 SMEM + `4×4 __byte_perm` / 4-lane `__shfl_xor_sync` 转置 + `uint4` 合并写（`REG:41/55, STACK:0`，L4 DRAM 屋顶线由 `65.6%` 跃升至 **`91.6%`**）；`per_head_rmsnorm_rope_to_fp8_k_128_kernel` 去除了 `32 KiB` SMEM（`k_reg[8][4]` 寄存器驻留，`dram__throughput` 达 **`88.3%`**）；`quantize_rows_fp8_vec8_smem` 实现单次 HBM 读行量化（-33% 访存）；`swiglu_concat_bf16_vec8_kernel` 实现 2D Grid `uint4` 向量化。
+- `flash_attention_d128_rope_sm89`（`FUSED_Q_ROPE=true`）将 Q 的 per-head RMSNorm + 4D Interleaved RoPE 融进 FP8 FA2 Q Prolog，保持 2-CTA/SM `BC=64` 与精确 FP32 在线 Softmax（`71.3% TC + 19.0% FMA = 90.3%` SM 管线利用率），在 16 步中消除全部 688 次 Q 侧独立 `per_head_rmsnorm_rope_128_kernel` 发射。
+
 ---
 
-## 3. RTX 3080 20 GB (SM86) 多尺度端到端实测
+## 3. RTX 3080 20 GB (SM86) 与 NVIDIA L4 24 GB (SM89) 多尺度端到端实测
 
-环境：NVIDIA GeForce RTX 3080 20 GB (SM86)，`stage_partitioned`（冷启动），`use_cuda_graph: true`，`vae_tile_size: 128`，`vae_tile_overlap: 16`（Roofline 优化后，独立往返 FLUX.2 VAE BF16 实测 Encode **`83.06 ms`** / Decode **`157.71 ms`**，PSNR **`35.85 dB`**，0 NaN）：
+环境：NVIDIA GeForce RTX 3080 20 GB (SM86)（`stage_partitioned` 冷启动）与 NVIDIA L4 24 GB (SM89, 72 W TDP)，`use_cuda_graph: true`，`vae_tile_size: 128`，`vae_tile_overlap: 16`（RTX 3080 Roofline 优化后独立往返 FLUX.2 VAE BF16 实测 Encode **`83.06 ms`** / Decode **`157.71 ms`**，PSNR **`35.85 dB`**，0 NaN）：
 
-| 场景 | 分辨率 | 步数 | 序列总长度 | Stage 0 VAE Enc | Stage 2 Denoise | Stage 3 VAE Dec | 引擎总耗时 |
+| GPU & 场景 | 分辨率 | 步数 | 序列总长度 | Stage 0 VAE Enc | Stage 2 Denoise | Stage 3 VAE Dec | 引擎总耗时 |
 | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| **1 参考图 1K** | `1024×1024` | 16 | `8,704` | `135 ms` | **10.56 s** (`0.66 s/it`) | **0.15 s** | **12.45 s** |
-| **1 参考图 2K** | `2048×2048` | 16 | `20,992` | `136 ms` | **36.47 s** (`2.28 s/it`) | **1.27 s** | **39.54 s** |
-| **1 参考图 4K (`T>65536`)** | `4096×4096` | 4 (压力) | `~69,700` | `138 ms` | **72.22 s** (`18.06 s/it`) | **3.54 s** | **77.66 s** |
+| **RTX 3080 (`SM86`) · 1 参考图 1K** | `1024×1024` | 16 | `8,704` | `135 ms` | **10.56 s** (`0.66 s/it`) | **0.15 s** | **12.45 s** |
+| **RTX 3080 (`SM86`) · 1 参考图 2K** | `2048×2048` | 16 | `20,992` | `136 ms` | **36.47 s** (`2.28 s/it`) | **1.27 s** | **39.54 s** |
+| **RTX 3080 (`SM86`) · 1 参考图 4K (`T>65536`)** | `4096×4096` | 4 (压力) | `~69,700` | `138 ms` | **72.22 s** (`18.06 s/it`) | **3.54 s** | **77.66 s** |
+| **NVIDIA L4 (`SM89`, 72W) · 1 参考图 1K (`dit_resident`)** | `1024×1024` | 16 | `8,704` | `247 ms` | **17.86 s** (`1.12 s/it`) | **0.29 s** | **21.52 s** |
+| **NVIDIA L4 (`SM89`, 72W) · 1 参考图 2K (`stage_partitioned`)** | `2048×1152` | 16 | `13,824` | `245 ms` | **32.88–34.69 s** (`2.06–2.17 s/it`, 72W TDP) | **1.70 s** | **43.86–45.69 s** |

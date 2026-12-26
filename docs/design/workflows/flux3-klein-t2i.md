@@ -88,3 +88,15 @@ flowchart LR
 | 4K 1:1 (`T=66,048`) | `4096×4096` | 16 | `stage_partitioned` | **`261.54 s`** (`16.35 s/it`) | **`3.54 s`** | **`266.69 s`** |
 
 > Roofline 迭代优化后（3-stage `conv2d_3x3` 达 `84.8%–86.7% TC SOL`、W4A8-INT8 达 `74.1%–75.1% TC SOL`、重叠 SageAttention 达 `73.8% TC SOL`），1K 16 步去噪由 `5.04 s` 降至 **`4.88 s`**，FLUX.2 VAE 1K 解码由 `0.21 s` 降至 **`0.15 s`**；2K/4K 均匀分块实际重叠羽化彻底消除 GroupNorm32 分块亮度接缝（0 额外分块）。
+
+### 4.3 NVIDIA L4 24 GB (SM89, 72 W TDP) 多尺度实测
+
+测试环境：SM89 默认精度（`BK=128` 零 SMEM-B `W4A8-FP8` + 8-Warp 无冲突融合 SwiGLU + 单遍预缩放 FP8 量化 + 融合 Q-RoPE FP8 FA2 + 原生 BF16），`16 steps`，`alpha=16.0`，`vae_tile_size=128`：
+
+| 场景 | 分辨率 | 步数 | 驻留模式 | DiT 去噪 | VAE Decode | 引擎总计 |
+| --- | --- | :---: | --- | ---: | ---: | ---: |
+| 1K 1:1 | `1024×1024` | 16 | `dit_resident` | **`8.09 s`** (`0.51 s/it`) | **`0.28 s`** | **`11.61 s`** |
+| 2K 宽屏 | `2048×1152` | 16 | `stage_partitioned` | **`20.46 s`** (`1.28 s/it`) | `2.09 s`（VAE 优化前） | **`31.20 s`** |
+| 原生 4K 16:9 | `3840×2160` | 16 | `stage_partitioned` | **`116.95 s`** (`7.31 s/it`) | **`4.34 s`** | **`129.19 s`** |
+
+> 相对优化前 L4 1K 基线（`denoise = 9.26 s`，`VAE Dec = 0.36 s`），`BK=128` 零 SMEM-B `W4A8-FP8`（`ncu` TC SOL `76.7%–81.4%`）、8-Warp 无冲突融合 SwiGLU、`91.6%` DRAM `prequant_kv` 与融合 Q-RoPE FA2 将 1K 去噪降至 **`8.09 s`**（**-12.6%**），原生 4K（`L=33,280`）全程保持精确 FP32 在线 Softmax 零漂移、零伪影。

@@ -23,7 +23,7 @@ flowchart LR
   - 28 层 Single-Stream Transformer：`hidden=6144`，`H_q=48 / H_kv=12`（4:1 GQA），`D=128`，`mlp_hidden=16384`，带逐元素 Attention Gate（`GateMode::PER_ELEMENT`）。
   - 采样调度：ModelSamplingFlux（默认 `shift=1.15`）+ Euler，默认 `8 steps`；`cfg_scale == 1.0` 时自动跳过负向编码与负向去噪分支。
 - **VAE（`WanVAE`）**：
-  - 加载期将 3D CausalConv 权重截取 `t = kt - 1` 折叠为 2D `3×3` `OHWI` 布局，通过 NHWC Implicit-GEMM 与分块羽化（默认 `tile_size=64, overlap=8`）在 4K 下约 `~1.5s` 完成无接缝解码。
+  - 加载期将 3D CausalConv 权重截取 `t = kt - 1` 折叠为 2D `3×3` `OHWI` 布局，通过 NHWC Implicit-GEMM 与分块羽化（默认 `tile_size=128, overlap=8`；工作流默认分辨率对齐官方模板为 `1024×1024`，最高支持原生 4K `3840×2160`）完成无接缝解码。
 
 ---
 
@@ -70,7 +70,18 @@ flowchart LR
 
 > `4096×4096` 时序列总长 `T > 65536`，`launch_sage_sm86` 自动切换至 0-spill FP32 累加器 `d128` 路径规避 INT32 溢出，1K / 2K / 4K 全尺度均无伪影、无接缝。原生 `3840×2160` 单步降至 **`9.64 s/it`**（已超越 RTX 5060 Ti SM120 的 `10.12 s/it`），Wan2.1 4K VAE 解码耗时降至 **`0.89 s`**。
 
-### 4.3 4K 三档显存驻留峰值（16 GB WDDM 可用净显存 ~13.0 GB；RTX 3080 20 GB 三档均可安全常驻）
+### 4.3 NVIDIA L4 24 GB (SM89, 72 W TDP) 多尺度实测
+
+测试配置：SM89 默认精度（`BK=128` 零 SMEM-B `W4A8-FP8` + 8-Warp 无冲突分离式融合 SwiGLU + 融合 Q-RoPE 精确 FP32-softmax FP8 FA2），`use_cuda_graph=true`：
+
+| 场景 | 分辨率 | 步数 / CFG | 驻留模式 | DiT 去噪 | VAE Decode | 引擎总计 |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| 1K 宽屏 | `1024×576` | `8s`, `cfg=1.0` | `dit_resident` | **`5.69 s`** (`0.71 s/it`) | `0.23 s` | **`9.24 s`** |
+| 1K 1:1 | `1024×1024` | `8s`, `cfg=1.0` | `dit_resident` | **`10.37 s`** (`1.30 s/it`) | **`0.15 s`** | **`13.93 s`** |
+| 2K 宽屏 | `1920×1088` | `8s`, `cfg=1.0` | `dit_resident` | **`22.02 s`** (`2.75 s/it`) | `0.59 s` | **`26.16 s`** |
+| 原生 4K 16:9 | `3840×2160` | `8s`, `cfg=1.0` | `stage_partitioned` | **`130.92 s`** (`16.37 s/it`) | **`1.74 s`** | **`144.66 s`** |
+
+### 4.4 4K 三档显存驻留峰值（16 GB WDDM 可用净显存 ~13.0 GB；RTX 3080 20 GB / L4 24 GB 三档均可安全常驻）
 
 | `residency` 模式 | 常驻组件 | 4K 峰值显存 | 说明 |
 | --- | --- | ---: | --- |

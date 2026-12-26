@@ -24,11 +24,14 @@ Guidelines for agents working on this repository.
   - Fuse memory-bound elementwise, normalization, quantization, and epilogue operations to avoid extra global memory round-trips.
   - Keep Tensor Core inner loops spill-free (`0` local memory spills) and memory accesses coalesced/vectorized.
   - Minimize peak VRAM and avoid unnecessary CPU↔GPU transfers or temporary full-size allocations.
-- **Guard accuracy alongside speed**: Quantization, fusion, and layout changes must preserve output quality. Compare numerical error (SNR / relative L2) and visual outputs against a reference before accepting a speedup; never silently trade away quality.
+- **Guard accuracy alongside speed**: Quantization, fusion, and layout changes must preserve output quality. Never silently trade away quality; verify across all three levels before accepting a speedup:
+  1. **Single-op numerical check**: Compare new/fused GEMM, LoRA, or activation/quant kernels directly against the unfused reference (`SNR`, relative L2, `max_abs`, row-scale relative error) across unaligned `rows`, multiple `K`-tiles / LoRA ranks, and independent tensor scales.
+  2. **End-to-end metrics & visual inspection**: Measure full-res + downsampled (structural) PSNR/SNR/MAE against the unoptimized baseline at fixed seed, and visually inspect generated PNGs—including a dense-text stress prompt (e.g. `flux3_klein/t2i` signage/menu) to catch glyph corruption or color drift.
+  3. **Long-sequence / 4K stress test**: Whenever touching Attention, softmax/quantization scales, or chunked MLP paths, run a native 4K (`3840×2160`, `L ≈ 32K+`, e.g. `krea2/t2i`) generation and visually inspect the output; 1K/2K runs alone do not expose FP16 accumulator drift, softmax `l`-clamping FP8 underflow, or multi-chunk (`L > 16384`) boundary bugs.
 - **Report real numbers**: Record exact hardware, resolution, step count, cold vs. warm/resident latency, and per-stage timings when evaluating performance.
 
 ## Verification
 
-- Always verify a clean release build after code or asset changes.
+- Always verify a clean release build (including default multi-arch `sm86,sm89,sm120` compilation when touching shared CUDA/model headers) and check `cuobjdump --dump-resource-usage` (`STACK:0` / `LOCAL:0`) on modified hot kernels.
 - Exercise end-to-end paths affected by your change (CLI, API/SSE streaming, dynamic recipe load/unload, cancellation, and error handling).
 - Terminate any temporary background server or test process before finishing so GPU VRAM is released.
