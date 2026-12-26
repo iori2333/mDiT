@@ -29,7 +29,7 @@ Download and CLI generation scripts for **MOSS-Image** (`Qwen3.5-9B` W4A8-GPTQ C
 | :--- | :--- | ---: | ---: | :--- |
 | `stage_partitioned` | None (loads/unloads per stage) | `~5.8 GB` peak | `~8.0 GB` peak | One-shot CLI default (`generate_*.sh`) |
 | `dit_resident` | DiT + VAE | `~5.8 GB` resident | `~5.9 GB` resident (`~8.0 GB` peak) | `mdit serve` default (`request_*.json`) |
-| `all_resident` | Qwen3.5-9B + DiT + VAE | **`9.25 GiB`** (`9,477 MiB`) | **`9.29 GiB`** (`9,517 MiB`) resident | Zero reload latency (`0.83–1.12 s` startup) |
+| `all_resident` | Qwen3.5-9B + DiT + VAE | **`9.21 GiB`** (`9,431 MiB`) | **`9.34 GiB`** (`9,563 MiB`) resident | Zero reload latency (`0.83–1.14 s` startup) |
 
 ## Quick Start
 
@@ -175,9 +175,9 @@ Measured on **NVIDIA GeForce RTX 3080 20 GB (`SM86`)** (`vae_tile_size=128`, `us
 
 | Recipe, Workload & Residency | VAE Enc | Text Load + Enc | DiT Load (+LoRA) | Cond + Ref-KV | Denoise | VAE Dec | Engine Total |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`t2i` `1024×1024` (`all_resident`, warm, 25 steps `er_sde`)** | — | `0.00 s` + **`166.5 ms`** | `0.00 s` | `~6 ms` | **`18.13 s`** (`0.72 s/it`) | `0.15 s` | **`18.46 s`** |
-| **`t2i` `1024×1024` (`stage_partitioned`, cold, 25 steps `er_sde`)** | — | `0.34 s` + **`184.7 ms`** | `0.45 s` | `6.1 ms` | **`17.85 s`** (`0.71 s/it`) | `0.15 s` | **`19.28 s`** |
-| **`t2i` `2048×1152` (`stage_partitioned`, cold, 25 steps `er_sde`)** | — | `0.34 s` + **`203.5 ms`** | `0.45 s` | `6.1 ms` | **`47.21 s`** (`1.89 s/it`) | `0.85 s` | **`49.37 s`** |
-| **`i2i` `edit` `1024×1024` (`all_resident`, warm, 30 steps `euler+normal` CFG 4 SLG 22)** | `151.2 ms` | `0.00 s` + **`103.8 ms`** | `0.00 s` | `4.7 ms` + **`353.3 ms`** | **`25.66 s`** (`0.85 s/it`) | `0.16 s` | **`26.46 s`** |
-| **`i2i` `edit` `1024×1024` (`stage_partitioned`, cold, 30 steps `euler+normal`)** | `140–172 ms` | `0.34 s` + **`100.5 ms`** | `0.71 s` | `7.8 ms` + **`346.4 ms`** | **`24.64–25.26 s`** (`0.82–0.84 s/it`) | `0.15 s` | **`26.90–27.57 s`** |
-| **`i2i` `sdedit` `1024×1024` (`stage_partitioned`, cold, 25 steps `er_sde`, 0 LoRA)** | `171.2 ms` | `0.34 s` + **`104.9 ms`** | `0.45 s` | `4.5 ms` | **`17.78 s`** (`0.71 s/it`) | `0.15 s` | **`19.83 s`** |
+| **`t2i` `1024×1024` (`all_resident`, warm, 25 steps `er_sde`)** | — | `0.00 s` + **`184.0 ms`** | `0.00 s` | `5.4 ms` | **`15.70 s`** (`0.63 s/it`) | `0.15 s` | **`16.06 s`** |
+| **`t2i` `1024×1024` (`stage_partitioned`, cold, 25 steps `er_sde`)** | — | `0.34 s` + **`181.9 ms`** | `0.45 s` | `5.9 ms` | **`15.21 s`** (`0.61 s/it`) | `0.15 s` | **`16.63 s`** |
+| **`t2i` `2048×1152` (`stage_partitioned`, cold, 25 steps `er_sde`)** | — | `0.34 s` + **`183.1 ms`** | `0.45 s` | `6.5 ms` | **`42.07 s`** (`1.68 s/it`) | `0.85 s` | **`44.22 s`** |
+| **`i2i` `edit` `1024×1024` (`all_resident`, warm, 30 steps `euler+normal` CFG 4 SLG 22)** | `74.7 ms` | `0.00 s` + **`94.3 ms`** | `0.00 s` | `2.4 ms` + **`311.5 ms`** | **`22.77 s`** (`0.76 s/it`) | `0.16 s` | **`23.43 s`** |
+| **`i2i` `edit` `1024×1024` (`stage_partitioned`, cold, 30 steps `euler+normal`)** | `141–145 ms` | `0.34 s` + **`96.5–99.4 ms`** | `0.70 s` | `6.8–7.1 ms` + **`298.3–299.1 ms`** | **`21.98–22.13 s`** (`0.73–0.74 s/it`) | `0.15 s` | **`24.18–24.35 s`** |
+| **`i2i` `sdedit` `1024×1024` (`stage_partitioned`, cold, 25 steps `er_sde`)** | `140.5 ms` | `0.34 s` + **`101.4 ms`** | `0.70 s` | `5.9 ms` | **`15.24 s`** (`0.61 s/it`) | `0.15 s` | **`17.09 s`** |
