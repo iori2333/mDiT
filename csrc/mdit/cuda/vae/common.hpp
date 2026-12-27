@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda/arch_dispatch.hpp"
 #include "cuda/dtype_dispatch.hpp"
 
 #include <cublas_v2.h>
@@ -97,5 +98,13 @@ void accumulate_rgb_tile(cudaStream_t stream, const HalfT *tile_rgb,
 void finalize_rgb_to_u8(cudaStream_t stream, const float *rgb_accum,
                             const float *weight_accum, std::uint8_t *rgb_u8,
                             int pixels);
+
+// Arch-specific fallback for 3x3 implicit-GEMM Conv on architectures without
+// SM80+ cp.async / m16n8k16 (e.g. SM75).
+template <GpuArch ARCH, typename HalfT>
+void conv2d_3x3_implicit_gemm_fallback_arch(
+    cudaStream_t stream, const HalfT *input, const HalfT *weight_ohwi,
+    const HalfT *bias, const HalfT *residual, HalfT *output, int in_height,
+    int in_width, int in_channels, int out_channels, int stride);
 
 } // namespace mdit::gpu

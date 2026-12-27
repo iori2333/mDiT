@@ -6,7 +6,8 @@ license = "Apache-2.0"
 description = "High-performance static C++/CUDA + Rust single-binary text-to-image inference engine"
 
 [features]
-default = ["sm86", "sm89", "sm120"]
+default = ["sm75", "sm86", "sm89", "sm120"]
+sm75 = []
 sm86 = []
 sm89 = []
 sm120 = []

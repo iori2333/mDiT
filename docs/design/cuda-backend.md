@@ -9,16 +9,17 @@
 `mdit` 通过 `GpuArch` + `ArchTraits<ARCH>` + `dispatch_gpu_arch` 在编译期门控不同 GPU 架构的内核特化，运行时按设备 Compute Capability（缓存查询结果）直接分派，零虚函数开销：
 
 ```cpp
-enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
+enum class GpuArch : std::uint16_t { SM75 = 75, SM86 = 86, SM89 = 89, SM120 = 120 };
 ```
 
-| 架构 | Cargo Feature / CMake 宏 | `HAS_FP8_TC` | `HAS_FP4_TC` | NVFP4 主/敏感路径 | 文本编码器 FP8 路径 | Attention (`D=128`) |
-| --- | --- | :---: | :---: | --- | --- | --- |
-| **SM120 (Blackwell)** | `sm120` / `MDIT_HAS_SM120` (`120a-real`) | ✅ | ✅ | **Hybrid `W4A4` / `W4A8-FP8`** | `W8A8` FP8 (FP32 acc) | FP8→FP16 FA2 |
-| **SM89 (Ada Lovelace)** | `sm89` / `MDIT_HAS_SM89` (`89-real`) | ✅ | ❌ | 全 **`W4A8-FP8`** | `W8A8` FP8 (FP32 acc) | FP8→FP16 FA2 |
-| **SM86 (Ampere)** | `sm86` / `MDIT_HAS_SM86` (`86-real`) | ❌ | ❌ | 全 **`W4A8-INT8`**（零 SMEM-B 重排 INT8 TC） | **`W8A16`**（bit-exact FP8→BF16 解包 × BF16 TC） | Full-INT8 SageAttention (`kv≥256`) + BF16→FP32 FA2 (`kv<256`) |
+| 架构 | Cargo Feature / CMake 宏 | `HAS_SM80_MMA` | `HAS_BF16_TC` | `HAS_FP8_TC` | `HAS_FP4_TC` | NVFP4 主/敏感路径 | 文本编码器 FP8 路径 | Attention (`D=128`) | VAE 精度 |
+| --- | --- | :---: | :---: | :---: | :---: | --- | --- | --- | :---: |
+| **SM120 (Blackwell)** | `sm120` / `MDIT_HAS_SM120` (`120a-real`) | ✅ | ✅ | ✅ | ✅ | **Hybrid `W4A4` / `W4A8-FP8`** | `W8A8` FP8 (FP32 acc) | FP8→FP16 FA2 | BF16 |
+| **SM89 (Ada Lovelace)** | `sm89` / `MDIT_HAS_SM89` (`89-real`) | ✅ | ✅ | ✅ | ❌ | 全 **`W4A8-FP8`** | `W8A8` FP8 (FP32 acc) | FP8→FP16 FA2 | BF16 |
+| **SM86 (Ampere)** | `sm86` / `MDIT_HAS_SM86` (`86-real`) | ✅ | ✅ | ❌ | ❌ | 全 **`W4A8-INT8`**（零 SMEM-B 重排 INT8 TC） | **`W8A16`**（bit-exact FP8→BF16 解包 × BF16 TC） | Full-INT8 SageAttention (`kv≥256`) + BF16→FP32 FA2 (`kv<256`) | BF16 |
+| **SM75 (Turing)** | `sm75` / `MDIT_HAS_SM75` (`75-real`) | ❌ | ❌ | ❌ | ❌ | 全 **`W4A8-INT8`**（2-stage 同步 SMEM × `m8n8k16` INT8 TC） | **`W8A16`**（bit-exact FP8→FP16 解包 × `m16n8k8` FP16 TC） | Full-INT8 SageAttention (`kv≥256`) + FP16→FP32 FA2 (`kv<256`) | **FP16** |
 
-各架构专属内核隔离在 `csrc/mdit/cuda/arch/{sm120,sm89,sm86}/`，对外统一暴露 `Nvfp4ArchOps<ARCH>`、`flash_attention_d128_arch<ARCH>` 以及不透明多层级参考缓存 `AttentionKVCache` 与打包 QKV 注意力钩子（`flash_attention_d128_qkv_arch<ARCH>` / `cache_qkv_attention_layer_d128_arch<ARCH>`）。`ArchTraits<ARCH>` 与 `arch_precision_policy(GpuArch)` 构成全仓库唯一的精度策略真相源，上层模型（`Krea2DiT`、`Flux3DiT`、`MossImageDiT`、`Qwen3VLEncoder`）与 Rust UI 均直接读取该策略，零手写架构分支。
+各架构专属内核隔离在 `csrc/mdit/cuda/arch/{sm120,sm89,sm86,sm75}/`（CMake 以独立单架构 `OBJECT` 库 `mdit_arch_sm{75,86,89,120}` 分别编译，零跨架构死代码膨胀），对外统一暴露 `Nvfp4ArchOps<ARCH>`、`flash_attention_d128_arch<ARCH>`、`AttentionKVCache` 与打包 QKV 注意力钩子（`flash_attention_d128_qkv_arch<ARCH>` / `cache_qkv_attention_layer_d128_arch<ARCH>`），并按能力特征 `HAS_BF16_TC` / `HAS_SM80_MMA` 分派 `bf16_linear`、`int8_gemm` 与 2D `3×3` VAE 卷积。`ArchTraits<ARCH>` 与 `arch_precision_policy(GpuArch)` 构成全仓库唯一的精度策略真相源，上层模型（`Krea2DiT`、`Flux3DiT`、`MossImageDiT`、`Qwen3VLEncoder`）与 Rust UI 均直接读取该策略，零手写架构分支。
 
 ---
 
@@ -43,6 +44,10 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
 - **SM86 (`arch/sm86/mma.cuh`, `arch/sm86/nvfp4_linear.cu`)**：Ampere 缺乏硬件 FP4/FP8 Tensor Core，提供三条零溢出原生内核：
   - **零 SMEM-B 重排 `W4A8-INT8`**：加载期 `repack_nvfp4_w4a8_sm86_kernel` 将每组 `k=256`（16 个 block16）的 `e4m3` scale 归一化为整数乘子 `mult_u8 ∈ [0, 21]` 与 `smax_f32`（完成后立即释放原始缓冲）；GEMM 主路径 `nvfp4_w4a8_bk128_sm86_kernel` 采用 8 warps（`1M×8N`, `128×128×128`, 3-stage `cp.async.cg` 占 48 KiB 静态 SMEM，2 CTAs/SM = 16 warps/SM），激活暂存区按 128 行对齐填充实现无分支加载；权重经 `__ldg` 直入寄存器，使用 `PRMT RZ, sel, 0xFF` 符号掩码、非均匀 R-reg 常量 `0x03020100` 与 `__byte_perm` 乘子提取（热循环消除 22 条冗余 `IMAD` 指令，缩减至 `523` 条 SASS）解码 4 个带符号 INT8 并驱动 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`（每 `k=128` 原地提升至 FP32）；`!ACCUMULATE` 尾声复用已释放的 48 KiB `s_a`（`s_out[128][136]` 无 bank 冲突填充）合并写出 16B `STG.E.128`；生产 `ncu` 实测 Tensor Core SOL 达 **`74.06%–75.12%`**（`0 / 0` spill），小网格或非 128 对齐形状自动回落至 `128×64×64` 变体。
   - **Bit-exact `W8A16`（`fp8_w8a16_sm86_kernel`）**：`64×128×64` 8-warp tile（32 KiB SMEM，111 regs，0 spill），寄存器内将 `F8_E4M3` 逐字节无损解码为 `BF16`（乘 `2^8` 规避 subnormal 损失，epilogue 回乘 `scale * 2^-8`），驱动 `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`。
+- **SM75 (`arch/sm75/mma.cuh`, `arch/sm75/nvfp4_linear.cu`, `arch/sm75/compat_ops.cu`)**：Turing 缺乏 `cp.async`、硬件 BF16/FP8/FP4 Tensor Core 与 `m16n8k32`/`m16n8k16` MMA（且单 SM SMEM 上限为 `64 KiB`），通过原生 `m8n8k16` INT8 TC（4× 组合为同布局 `m16n8k32`）与 `m16n8k8` FP16→FP32 TC（2× 组合为同布局 `m16n8k16`）全量覆盖所有算子，同时保持 DiT / Text Encoder 主存仍为 BF16（避免 FP16 `±65504` 溢出）、VAE 原生采用 FP16：
+  - **零 SMEM-B 重排 `W4A8-INT8`（`nvfp4_w4a8_bk128_kernel`）**：2-stage 同步 `s_a`（`32 KiB` SMEM → 2 CTAs/SM，`REG:128, STACK:0, LOCAL:0`），epilogue 采用两半 64 行 `s_out[64][136]` 合并 `STG.E.128`（仅占 `17.9 KiB <= 32 KiB`）；Tesla T4（70W）实测 `bench-gemm` 达 **`52.7–53.1 TFLOPS`**（相对反量化基准 SNR **`33.8–34.6 dB`**）。
+  - **Bit-exact `W8A16`（`fp8_w8a16_kernel`）**：`64×128×64` 2-stage 同步 SMEM（`32 KiB`, `REG:105, STACK:0, LOCAL:0`），A 路径加载时饱和转换 `BF16 → FP16`，B 路径寄存器内通过 `decode_e4m3_pair_to_f16x2_x2m8` 无损解码 `FP8 E4M3 → FP16 × 2^-8`（单算子 SNR **`55.60 dB`**）。
+  - **SM75 兼容核心（`compat_ops.cu`）**：`bf16_linear_sm75`（`128×128×32` / `16×64×32` / GEMV，`32 KiB`, `0 / 0` spill，动态 `BF16→FP16` 走 `m16n8k8` TC，SNR `55.3–55.8 dB`）、`int8_gemm_sm75`（`128×128×64` `32 KiB` `REG:122` / `32×128×64` `20 KiB` `REG:106`，全部 `0 / 0` spill，SNR `54.6–55.5 dB`）、2-stage FP16/BF16 `conv2d_3x3_implicit_gemm_sm75`（`BN ∈ {96, 128}`、`stride ∈ {1, 2}`，`28/32 KiB`, 全部 `0 / 0` spill，FP16 SNR **`73.6–73.7 dB`**），以及加载期 BF16 LoRA 合并的 FP32 cuBLAS 回落。
 
 ### 2.3 K-loop 融合多 LoRA（`linear_prequantized_with_lora`）
 针对微调 LoRA 幅值远小于主权重（单层仅 `0.25%–3.24%`）导致离线合并重定量会损失 `72%–81%` 增量的问题：
@@ -69,6 +74,10 @@ enum class GpuArch : std::uint16_t { SM86 = 86, SM89 = 89, SM120 = 120 };
   - 仿照 `Nvfp4PreparedWeight` 采用不透明 RAII 句柄封装各架构参考 KV 缓存，模型层（如 `MossImageDiT`）零架构分支、零双存储布局，暂存区大小由 `flash_attention_d128_qkv_scratch_bytes` 统一分派。
   - **SM89 / SM120**：私有存储预定量 FP8 `Fp8AttentionKVCache`（较 BF16 显存减半，1K 42 层 `2.11 GB → 1.06 GB`）；`prequant_qkv_split_half_fp8_kernel`（`REG:62, STACK:0, LOCAL:0`，L4 `ncu` 实测 `89.66%` DRAM SOL）直接从 `[tokens, 3*H]` 寄存器内完成 K RMSNorm + Split-Half RoPE + FP8 量化与 V 转置；`flash_attention_fp8_d128_kernel`（`Q_ROPE_MODE=2`, `HAS_REF_KV`）在 Q prolog 内完成 Split-Half RoPE，并通过两段单循环 + 36B SMEM 段描述符顺序流式消费 `ref` 与 `cur` FP8 tile，段间以 `ref_V_sc` 初始化 `cur_V_sc`（保证 `0 < ref_V_sc / cur_V_sc <= 1.0`，SM120 FP16 累加零溢出）并藏入 `cur[0]` 的 `cp.async` 预取中，彻底消除每步 BF16 `q/k/v` 物化与 `ref_kv` D2D 拷贝（SM89 全部 14/14 变体 `STACK:0, LOCAL:0`，L4 `ncu` 实测 TC Active **`72.42%`**、L2 命中 **`95.64%`**；SM120 `HAS_REF_KV` 仅 +36B SMEM 维持 `33,836 B` / 3 CTAs/SM）。
   - **SM86**：私有封装 BF16 `Bf16AttentionKVCache` 与内置 `split_qkv_rmsnorm_rope_128_kernel`（`REG:26, STACK:0, LOCAL:0`），在 `preprocess_refs` 阶段直写缓存跳过额外 D2D 拷贝，复用成熟 SageAttention / 短序列 BF16 FA2 路径。
+  - **SM75（`arch/sm75/flash_attention.cu`）**：
+    - 长序列（`kv_tokens >= 256`）运行全 INT8 SageAttention（`m8n8k16.s8.s8` + `m8n8k16.u8.s8`）：`gated_sage_attention_br128_kernel` 将量化 `sQ`（16 KiB）驻留 SMEM、复用 `union { sK, sV }`（8 KiB）与 `s_q_sc/s_m/s_l`（1.5 KiB，共 `25.5 KiB`，2 CTAs/SM），彻底释放 16 个 `q_reg` 寄存器，全部 8/8 变体严格 **`STACK:0, LOCAL:0`**；`gated_sage_attention_d128_kernel`（`BR=64`, `16.3 KiB`, 3 CTAs/SM, FP32 累加器，用于因果与 `kv_tokens > 65536` 超长上下文）全部 10/10 变体严格 **`STACK:0, LOCAL:0`**（`REG:158–162`）；单算子 SNR **`40.8–42.2 dB`**。
+    - 短序列（`kv_tokens < 256`）运行 `gated_flash_attention_d128_f16_kernel`（加载时饱和转 FP16 驱动 `m16n8k8` FP16→FP32 TC，`32 KiB`, 2 CTAs/SM, 全部 3/3 变体 **`STACK:0, LOCAL:0`**, SNR **`55.5–56.6 dB`**）；打包 QKV 与 MOSS 参考缓存复用 `Bf16AttentionKVCache`。
+    - Tesla T4（15 GiB，70W，`stage_partitioned` + CUDA Graph）全管线实测：`flux3_klein/t2i` 1K 16 步 DiT **25.34s**（`1.58 s/step`）+ FP16 VAE **0.99s**，原生 **4K（3840×2160, 32,400 tokens）** 8 步 DiT **190.39s**（`23.8 s/step`）+ VAE **13.10s**；`krea2/t2i` 1K 8 步 Qwen3-VL **255 ms** + DiT **31.06s** + Wan2.1 FP16 VAE **0.59s**；`moss_image/t2i` 1K 20 步 CFG=2.5 DiT **89.07s** + VAE **0.98s**；`moss_image/i2i`（含 rank-64 BF16 LoRA 合并）VAE 编码 **438 ms** + Qwen3.5 **407 ms** + `ref_kv` **2.04s** + 20 步 DiT **98.56s** + VAE 解码 **0.88s**。
 - **编译期模板适配多模型**：
   - `GateMode::{NONE, PER_HEAD, PER_ELEMENT}`：同时覆盖 `Qwen3-VL` / `FLUX.3`（无门控）与 `Krea 2`（逐元素 `out * sigmoid(gate)`）。
   - `CAUSAL` 与可独立指定的 `kv_tokens <= q_tokens`：支持 `Qwen3-VL` 因果注意力以及 FLUX.3 右填充场景下直接截断无效 padding token 作为 Key/Value。

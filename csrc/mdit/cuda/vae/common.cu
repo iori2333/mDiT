@@ -21,6 +21,7 @@ template <bool USE_CG>
 __device__ __forceinline__ void
 cp_async_16b_addr(std::uint32_t smem_addr, const void *gmem_src,
                   bool in_bounds) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int src_bytes = in_bounds ? 16 : 0;
   if constexpr (USE_CG) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -31,6 +32,12 @@ cp_async_16b_addr(std::uint32_t smem_addr, const void *gmem_src,
                  :
                  : "r"(smem_addr), "l"(gmem_src), "r"(src_bytes));
   }
+#else
+  (void)smem_addr;
+  (void)gmem_src;
+  (void)in_bounds;
+  __trap();
+#endif
 }
 
 __device__ __forceinline__ int swizzle_k32(int row, int chunk4) {
@@ -1423,47 +1430,56 @@ void conv2d_3x3_nhwc(cudaStream_t stream, const HalfT *input,
                      const HalfT *residual, HalfT *output, int height,
                      int width, int in_channels, int out_channels) {
   if ((in_channels % 32) == 0 && (out_channels % 16) == 0) {
-    const int m_total = height * width;
-    const int tiles_m = (m_total + 127) / 128;
-    const bool use_bn96 = ((out_channels % 128) != 0) &&
-                          (((out_channels % 96) == 0) || (out_channels <= 96));
-    if (use_bn96) {
-      const int grid = tiles_m * ((out_channels + 95) / 96);
-      if (residual != nullptr) {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
-                                       output, height, width, in_channels,
-                                       out_channels);
+    dispatch_gpu_arch(current_device_arch(), [&]<GpuArch ARCH>() {
+      if constexpr (ArchTraits<ARCH>::HAS_SM80_MMA) {
+        const int m_total = height * width;
+        const int tiles_m = (m_total + 127) / 128;
+        const bool use_bn96 = ((out_channels % 128) != 0) &&
+                              (((out_channels % 96) == 0) ||
+                               (out_channels <= 96));
+        if (use_bn96) {
+          const int grid = tiles_m * ((out_channels + 95) / 96);
+          if (residual != nullptr) {
+            ensure_vae_max_smem_carveout<
+                conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>>();
+            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 96>
+                <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
+                                           output, height, width, in_channels,
+                                           out_channels);
+          } else {
+            ensure_vae_max_smem_carveout<
+                conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>>();
+            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>
+                <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
+                                           output, height, width, in_channels,
+                                           out_channels);
+          }
+        } else {
+          const int grid = tiles_m * ((out_channels + 127) / 128);
+          if (residual != nullptr) {
+            ensure_vae_max_smem_carveout<
+                conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>>();
+            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>
+                <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
+                                           output, height, width, in_channels,
+                                           out_channels);
+          } else {
+            ensure_vae_max_smem_carveout<
+                conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>>();
+            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>
+                <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
+                                           output, height, width, in_channels,
+                                           out_channels);
+          }
+        }
+        check_cuda(cudaPeekAtLastError(),
+                   "Launch conv2d_3x3_implicit_gemm_kernel");
       } else {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 96>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
-                                       output, height, width, in_channels,
-                                       out_channels);
+        conv2d_3x3_implicit_gemm_fallback_arch<ARCH, HalfT>(
+            stream, input, weight_ohwi, bias, residual, output, height, width,
+            in_channels, out_channels, /*stride=*/1);
       }
-    } else {
-      const int grid = tiles_m * ((out_channels + 127) / 128);
-      if (residual != nullptr) {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, true, 1, 128>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, residual,
-                                       output, height, width, in_channels,
-                                       out_channels);
-      } else {
-        ensure_vae_max_smem_carveout<
-            conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>>();
-        conv2d_3x3_implicit_gemm_kernel<HalfT, false, 1, 128>
-            <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
-                                       output, height, width, in_channels,
-                                       out_channels);
-      }
-    }
-    check_cuda(cudaPeekAtLastError(),
-               "Launch conv2d_3x3_implicit_gemm_kernel");
+    });
   } else if (in_channels == 3 && residual == nullptr) {
     const dim3 block(128U, 2U);
     const dim3 grid(static_cast<unsigned>((width + 15) / 16),
@@ -1495,29 +1511,38 @@ void conv2d_3x3_stride2_asym_nhwc(cudaStream_t stream, const HalfT *input,
                                   HalfT *output, int in_height, int in_width,
                                   int in_channels, int out_channels) {
   if ((in_channels % 32) == 0 && (out_channels % 16) == 0) {
-    const int m_total = (in_height >> 1) * (in_width >> 1);
-    const int tiles_m = (m_total + 127) / 128;
-    const bool use_bn96 = ((out_channels % 128) != 0) &&
-                          (((out_channels % 96) == 0) || (out_channels <= 96));
-    if (use_bn96) {
-      const int grid = tiles_m * ((out_channels + 95) / 96);
-      ensure_vae_max_smem_carveout<
-          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>>();
-      conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>
-          <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr, output,
-                                     in_height, in_width, in_channels,
-                                     out_channels);
-    } else {
-      const int grid = tiles_m * ((out_channels + 127) / 128);
-      ensure_vae_max_smem_carveout<
-          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>>();
-      conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>
-          <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr, output,
-                                     in_height, in_width, in_channels,
-                                     out_channels);
-    }
-    check_cuda(cudaPeekAtLastError(),
-               "Launch conv2d_3x3_implicit_gemm_kernel(stride2)");
+    dispatch_gpu_arch(current_device_arch(), [&]<GpuArch ARCH>() {
+      if constexpr (ArchTraits<ARCH>::HAS_SM80_MMA) {
+        const int m_total = (in_height >> 1) * (in_width >> 1);
+        const int tiles_m = (m_total + 127) / 128;
+        const bool use_bn96 = ((out_channels % 128) != 0) &&
+                              (((out_channels % 96) == 0) ||
+                               (out_channels <= 96));
+        if (use_bn96) {
+          const int grid = tiles_m * ((out_channels + 95) / 96);
+          ensure_vae_max_smem_carveout<
+              conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>>();
+          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 96>
+              <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
+                                         output, in_height, in_width,
+                                         in_channels, out_channels);
+        } else {
+          const int grid = tiles_m * ((out_channels + 127) / 128);
+          ensure_vae_max_smem_carveout<
+              conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>>();
+          conv2d_3x3_implicit_gemm_kernel<HalfT, false, 2, 128>
+              <<<grid, 256, 0, stream>>>(input, weight_ohwi, bias, nullptr,
+                                         output, in_height, in_width,
+                                         in_channels, out_channels);
+        }
+        check_cuda(cudaPeekAtLastError(),
+                   "Launch conv2d_3x3_implicit_gemm_kernel(stride2)");
+      } else {
+        conv2d_3x3_implicit_gemm_fallback_arch<ARCH, HalfT>(
+            stream, input, weight_ohwi, bias, nullptr, output, in_height,
+            in_width, in_channels, out_channels, /*stride=*/2);
+      }
+    });
   } else {
     const std::size_t total =
         static_cast<std::size_t>(in_height >> 1) * (in_width >> 1) *

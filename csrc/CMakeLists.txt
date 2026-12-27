@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "86-real;89-real;120a-real")
+    set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;89-real;120a-real")
 endif()
 project(mdit LANGUAGES CXX CUDA)
 
@@ -16,17 +16,28 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 endif()
 
+set(MDIT_HAS_SM75 0)
 set(MDIT_HAS_SM86 0)
 set(MDIT_HAS_SM89 0)
 set(MDIT_HAS_SM120 0)
+set(MDIT_SM75_ARCH "")
+set(MDIT_SM86_ARCH "")
+set(MDIT_SM89_ARCH "")
+set(MDIT_SM120_ARCH "")
 foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX MATCH "^[0-9]+" _arch_num "${_arch}")
-    if(_arch_num STREQUAL "86")
+    if(_arch_num STREQUAL "75")
+        set(MDIT_HAS_SM75 1)
+        set(MDIT_SM75_ARCH "${_arch}")
+    elseif(_arch_num STREQUAL "86")
         set(MDIT_HAS_SM86 1)
+        set(MDIT_SM86_ARCH "${_arch}")
     elseif(_arch_num STREQUAL "89")
         set(MDIT_HAS_SM89 1)
+        set(MDIT_SM89_ARCH "${_arch}")
     elseif(_arch_num STREQUAL "120")
         set(MDIT_HAS_SM120 1)
+        set(MDIT_SM120_ARCH "${_arch}")
     endif()
 endforeach()
 
@@ -40,15 +51,9 @@ file(GLOB_RECURSE MDIT_CORE_SOURCES CONFIGURE_DEPENDS
 # cxx bridge sources are compiled by cxx-build with generated headers in OUT_DIR
 list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/bridge_.*\\.cpp$")
 list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/bindings\\.cpp$")
-if(NOT MDIT_HAS_SM86)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm86/")
-endif()
-if(NOT MDIT_HAS_SM89)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm89/")
-endif()
-if(NOT MDIT_HAS_SM120)
-    list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm120/")
-endif()
+# Arch-specific backends are compiled in single-arch OBJECT libraries below so
+# each backend only emits cubins for its own SM (no dead cross-arch __trap()).
+list(FILTER MDIT_CORE_SOURCES EXCLUDE REGEX "/cuda/arch/sm[0-9]+/")
 list(SORT MDIT_CORE_SOURCES)
 
 function(mdit_configure_target tgt)
@@ -57,6 +62,7 @@ function(mdit_configure_target tgt)
         "${CMAKE_CURRENT_SOURCE_DIR}/mdit"
     )
     target_compile_definitions(${tgt} PUBLIC
+        MDIT_HAS_SM75=${MDIT_HAS_SM75}
         MDIT_HAS_SM86=${MDIT_HAS_SM86}
         MDIT_HAS_SM89=${MDIT_HAS_SM89}
         MDIT_HAS_SM120=${MDIT_HAS_SM120}
@@ -81,7 +87,39 @@ function(mdit_configure_target tgt)
     endif()
 endfunction()
 
-add_library(mdit_core STATIC ${MDIT_CORE_SOURCES})
+set(MDIT_ARCH_OBJECTS "")
+function(mdit_add_arch_objects arch_tag cuda_arch_spec)
+    file(GLOB _arch_srcs CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/mdit/cuda/arch/${arch_tag}/*.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/mdit/cuda/arch/${arch_tag}/*.cpp"
+    )
+    list(SORT _arch_srcs)
+    if(_arch_srcs)
+        set(_tgt "mdit_arch_${arch_tag}")
+        add_library(${_tgt} OBJECT ${_arch_srcs})
+        mdit_configure_target(${_tgt})
+        set_target_properties(${_tgt} PROPERTIES
+            CUDA_ARCHITECTURES "${cuda_arch_spec}"
+        )
+        list(APPEND MDIT_ARCH_OBJECTS "$<TARGET_OBJECTS:${_tgt}>")
+        set(MDIT_ARCH_OBJECTS "${MDIT_ARCH_OBJECTS}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+if(MDIT_HAS_SM75)
+    mdit_add_arch_objects(sm75 "${MDIT_SM75_ARCH}")
+endif()
+if(MDIT_HAS_SM86)
+    mdit_add_arch_objects(sm86 "${MDIT_SM86_ARCH}")
+endif()
+if(MDIT_HAS_SM89)
+    mdit_add_arch_objects(sm89 "${MDIT_SM89_ARCH}")
+endif()
+if(MDIT_HAS_SM120)
+    mdit_add_arch_objects(sm120 "${MDIT_SM120_ARCH}")
+endif()
+
+add_library(mdit_core STATIC ${MDIT_CORE_SOURCES} ${MDIT_ARCH_OBJECTS})
 mdit_configure_target(mdit_core)
 
 add_library(mdit_recipe_krea2 STATIC

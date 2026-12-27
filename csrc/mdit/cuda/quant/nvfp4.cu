@@ -1,4 +1,5 @@
 #include "cuda/quant/nvfp4.hpp"
+#include "cuda/arch_dispatch.hpp"
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda_fp16.h>
@@ -607,14 +608,42 @@ void accumulate_loras_into_f32(cublasHandle_t blas, cudaStream_t stream,
                                std::span<const LoraDevicePatch> patches,
                                int rows, int cols) {
   check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream for LoRA");
+  const bool supports_bf16 =
+      arch_precision_policy(current_device_arch()).supports_bf16;
+  int dev_id = 0;
+  if (!supports_bf16) {
+    check_cuda(cudaGetDevice(&dev_id), "Query CUDA device for LoRA merge");
+  }
   for (const LoraDevicePatch &p : patches) {
     if (p.rank <= 0 || p.scale == 0.0F || p.down == nullptr ||
         p.up == nullptr) {
       continue;
     }
-    const cudaDataType_t dt = to_cuda_dtype(p.dtype);
     const float alpha = p.scale;
     const float beta = 1.0F;
+    if (p.dtype == TensorDType::BF16 && !supports_bf16) {
+      const DeviceId dev = static_cast<DeviceId>(dev_id);
+      const std::size_t down_elems =
+          static_cast<std::size_t>(p.rank) * static_cast<std::size_t>(cols);
+      const std::size_t up_elems =
+          static_cast<std::size_t>(rows) * static_cast<std::size_t>(p.rank);
+      DeviceBuffer<float> down_f32(dev, down_elems);
+      DeviceBuffer<float> up_f32(dev, up_elems);
+      cast_bf16_to_f32(stream, static_cast<const __nv_bfloat16 *>(p.down),
+                       down_f32.data(), down_elems);
+      cast_bf16_to_f32(stream, static_cast<const __nv_bfloat16 *>(p.up),
+                       up_f32.data(), up_elems);
+      check_cublas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, cols, rows,
+                                p.rank, &alpha, down_f32.data(), CUDA_R_32F,
+                                cols, up_f32.data(), CUDA_R_32F, p.rank, &beta,
+                                d_merged, CUDA_R_32F, cols, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT),
+                   "Accumulate BF16 LoRA delta via FP32");
+      check_cuda(cudaStreamSynchronize(stream),
+                 "Sync temporary FP32 LoRA buffers");
+      continue;
+    }
+    const cudaDataType_t dt = to_cuda_dtype(p.dtype);
     check_cublas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, cols, rows,
                               p.rank, &alpha, p.down, dt, cols, p.up, dt,
                               p.rank, &beta, d_merged, CUDA_R_32F, cols,

@@ -8,25 +8,6 @@
 #include <stdexcept>
 
 namespace mdit::models {
-namespace {
-
-void bf16_linear_add(cublasHandle_t blas, cudaStream_t stream,
-                     const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
-                     __nv_bfloat16 *output, int rows, int in_features,
-                     int out_features) {
-  gpu::check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream");
-  const float alpha = 1.0F;
-  const float beta = 1.0F;
-  gpu::check_cublas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out_features,
-                                 rows, in_features, &alpha, weights,
-                                 CUDA_R_16BF, in_features, input, CUDA_R_16BF,
-                                 in_features, &beta, output, CUDA_R_16BF,
-                                 out_features, CUBLAS_COMPUTE_32F,
-                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                    "BF16 linear accumulate GEMM");
-}
-
-} // namespace
 
 Flux3DiT::BlockWeights Flux3DiT::load_block(cublasHandle_t blas,
                                             cudaStream_t stream,
@@ -381,8 +362,8 @@ void Flux3DiT::run_block(
     gpu::bf16_linear(blas, stream, ws.x_mod_bf16.data(), blk.bf16_mlp_in.data(),
                      nullptr, ws.mlp_in_bf16, rows, H, 2 * M);
     gpu::swiglu_concat(stream, ws.mlp_in_bf16, ws.mlp_act_bf16, rows, M);
-    bf16_linear_add(blas, stream, ws.mlp_act_bf16, blk.bf16_mlp_out.data(),
-                    ws.out_buf.data(), rows, M, H);
+    gpu::bf16_linear_add(blas, stream, ws.mlp_act_bf16, blk.bf16_mlp_out.data(),
+                         ws.out_buf.data(), rows, M, H);
     return;
   }
 

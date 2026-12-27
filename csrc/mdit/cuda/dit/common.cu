@@ -987,29 +987,59 @@ __global__ void sinusoidal_timestep_embed_ptr_kernel(
 
 } // namespace
 
+void bf16_linear_impl(cublasHandle_t blas, cudaStream_t stream,
+                      const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
+                      const __nv_bfloat16 *bias, __nv_bfloat16 *output,
+                      int rows, int in_features, int out_features,
+                      bool accumulate) {
+  if (rows <= 0 || in_features <= 0 || out_features <= 0) {
+    return;
+  }
+  dispatch_gpu_arch(current_device_arch(), [&]<GpuArch ARCH>() {
+    if constexpr (ArchTraits<ARCH>::HAS_BF16_TC) {
+      check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream");
+      const float alpha = 1.0F;
+      const float beta = accumulate ? 1.0F : 0.0F;
+      // Row-major: Y[rows, out] = X[rows, in] @ W[out, in]^T (+ Y)
+      // Col-major: Y^T[out, rows] = W[in, out]^T @ X^T (+ Y^T)
+      check_cublas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out_features,
+                                rows, in_features, &alpha, weights, CUDA_R_16BF,
+                                in_features, input, CUDA_R_16BF, in_features,
+                                &beta, output, CUDA_R_16BF, out_features,
+                                CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                   accumulate ? "BF16 linear accumulate GEMM"
+                              : "BF16 linear GEMM");
+      if (bias != nullptr) {
+        const std::size_t total = static_cast<std::size_t>(rows) *
+                                  static_cast<std::size_t>(out_features);
+        const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
+        add_bias_bf16_kernel<<<grid, THREADS, 0, stream>>>(output, bias, rows,
+                                                           out_features);
+        check_cuda(cudaPeekAtLastError(), "Launch add_bias_bf16_kernel");
+      }
+    } else {
+      bf16_linear_fallback_arch<ARCH>(stream, input, weights, bias, output,
+                                      rows, in_features, out_features,
+                                      accumulate);
+    }
+  });
+}
+
 void bf16_linear(cublasHandle_t blas, cudaStream_t stream,
                  const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
                  const __nv_bfloat16 *bias, __nv_bfloat16 *output, int rows,
                  int in_features, int out_features) {
-  check_cublas(cublasSetStream(blas, stream), "Bind cuBLAS stream");
-  const float alpha = 1.0F;
-  const float beta = 0.0F;
-  // Row-major: Y[rows, out] = X[rows, in] @ W[out, in]^T
-  // Col-major: Y^T[out, rows] = W^T[out, in]^T @ X^T[in, rows] = W[in, out]^T @ X^T
-  check_cublas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out_features, rows,
-                            in_features, &alpha, weights, CUDA_R_16BF,
-                            in_features, input, CUDA_R_16BF, in_features, &beta,
-                            output, CUDA_R_16BF, out_features,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-               "BF16 linear GEMM");
-  if (bias != nullptr) {
-    const std::size_t total =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(out_features);
-    const int grid = static_cast<int>((total + THREADS - 1) / THREADS);
-    add_bias_bf16_kernel<<<grid, THREADS, 0, stream>>>(output, bias, rows,
-                                                       out_features);
-    check_cuda(cudaPeekAtLastError(), "Launch add_bias_bf16_kernel");
-  }
+  bf16_linear_impl(blas, stream, input, weights, bias, output, rows,
+                   in_features, out_features, /*accumulate=*/false);
+}
+
+void bf16_linear_add(cublasHandle_t blas, cudaStream_t stream,
+                     const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
+                     __nv_bfloat16 *output, int rows, int in_features,
+                     int out_features) {
+  bf16_linear_impl(blas, stream, input, weights, nullptr, output, rows,
+                   in_features, out_features, /*accumulate=*/true);
 }
 
 void add_one_inplace(cudaStream_t stream, __nv_bfloat16 *w,

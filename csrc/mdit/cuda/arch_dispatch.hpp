@@ -13,6 +13,7 @@
 namespace mdit::gpu {
 
 enum class GpuArch : std::uint16_t {
+  SM75 = 75,
   SM86 = 86,
   SM89 = 89,
   SM120 = 120,
@@ -20,13 +21,13 @@ enum class GpuArch : std::uint16_t {
 
 // Execution mode for NVFP4 checkpoints (packed E2M1 + block-16 E4M3 + scale_2).
 enum class Nvfp4LinearMode : std::uint8_t {
-  W4A8, // SM86: W4A8-INT8 TC; SM89/SM120: W4A8-FP8 TC.
+  W4A8, // SM75/SM86: W4A8-INT8 TC; SM89/SM120: W4A8-FP8 TC.
   W4A4, // SM120: native block-scaled FP4 TC (m16n8k64).
 };
 
 // Execution mode for FP8 E4M3 checkpoints (e.g. Qwen3-VL fp8_scaled).
 enum class Fp8LinearMode : std::uint8_t {
-  W8A16, // SM86: bit-exact FP8->BF16 register unpack x BF16 TC (FP32 acc).
+  W8A16, // SM75: FP8->FP16 TC; SM86: FP8->BF16 TC (FP32 acc).
   W8A8,  // SM89/SM120: native FP8 E4M3 x FP8 E4M3 TC (FP32 acc).
 };
 
@@ -34,19 +35,29 @@ enum class Fp8LinearMode : std::uint8_t {
 // linear/activation policies are derived in one place by `arch_precision_policy`.
 template <GpuArch ARCH> struct ArchTraits;
 
+template <> struct ArchTraits<GpuArch::SM75> {
+  static constexpr bool HAS_SM80_MMA = false;
+  static constexpr bool HAS_BF16_TC = false;
+  static constexpr bool HAS_FP8_TC = false;
+  static constexpr bool HAS_FP4_TC = false;
+};
+
 template <> struct ArchTraits<GpuArch::SM86> {
+  static constexpr bool HAS_SM80_MMA = true;
   static constexpr bool HAS_BF16_TC = true;
   static constexpr bool HAS_FP8_TC = false;
   static constexpr bool HAS_FP4_TC = false;
 };
 
 template <> struct ArchTraits<GpuArch::SM89> {
+  static constexpr bool HAS_SM80_MMA = true;
   static constexpr bool HAS_BF16_TC = true;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = false;
 };
 
 template <> struct ArchTraits<GpuArch::SM120> {
+  static constexpr bool HAS_SM80_MMA = true;
   static constexpr bool HAS_BF16_TC = true;
   static constexpr bool HAS_FP8_TC = true;
   static constexpr bool HAS_FP4_TC = true;
@@ -76,6 +87,8 @@ struct ArchPrecisionPolicy {
 inline GpuArch gpu_arch_from_cc(int major, int minor) {
   const int cc = major * 10 + minor;
   switch (cc) {
+  case 75:
+    return GpuArch::SM75;
   case 86:
     return GpuArch::SM86;
   case 89:
@@ -125,6 +138,10 @@ inline GpuArch current_device_arch() {
 // specializations (`csrc/mdit/cuda/arch/smXX/`).
 template <typename Fn> decltype(auto) dispatch_gpu_arch(GpuArch arch, Fn &&fn) {
   switch (arch) {
+#if defined(MDIT_HAS_SM75) && MDIT_HAS_SM75
+  case GpuArch::SM75:
+    return fn.template operator()<GpuArch::SM75>();
+#endif
 #if defined(MDIT_HAS_SM86) && MDIT_HAS_SM86
   case GpuArch::SM86:
     return fn.template operator()<GpuArch::SM86>();

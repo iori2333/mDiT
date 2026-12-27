@@ -51,6 +51,9 @@ fn collect_cuda_archs() -> String {
         }
     }
     let mut archs = Vec::new();
+    if env::var_os("CARGO_FEATURE_SM75").is_some() {
+        archs.push("75-real");
+    }
     if env::var_os("CARGO_FEATURE_SM86").is_some() {
         archs.push("86-real");
     }
@@ -61,6 +64,7 @@ fn collect_cuda_archs() -> String {
         archs.push("120a-real");
     }
     if archs.is_empty() {
+        archs.push("75-real");
         archs.push("86-real");
         archs.push("89-real");
         archs.push("120a-real");
@@ -493,13 +497,24 @@ fn main() {
     for cpp in &bridge_cpp_files {
         cxx_b.file(cpp);
     }
+    let has_cuda_arch = |num: &str| {
+        cuda_archs.split(';').any(|tok| {
+            let digits: String = tok
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits == num
+        })
+    };
     cxx_b
         .include(&csrc_dir)
         .include(csrc_dir.join("mdit"))
         .include(&cuda_include)
-        .define("MDIT_HAS_SM86", if env::var_os("CARGO_FEATURE_SM86").is_some() { "1" } else { "0" })
-        .define("MDIT_HAS_SM89", if env::var_os("CARGO_FEATURE_SM89").is_some() { "1" } else { "0" })
-        .define("MDIT_HAS_SM120", if env::var_os("CARGO_FEATURE_SM120").is_some() { "1" } else { "0" });
+        .define("MDIT_HAS_SM75", if has_cuda_arch("75") { "1" } else { "0" })
+        .define("MDIT_HAS_SM86", if has_cuda_arch("86") { "1" } else { "0" })
+        .define("MDIT_HAS_SM89", if has_cuda_arch("89") { "1" } else { "0" })
+        .define("MDIT_HAS_SM120", if has_cuda_arch("120") { "1" } else { "0" });
 
     if is_msvc {
         cxx_b

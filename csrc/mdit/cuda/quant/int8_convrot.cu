@@ -13,11 +13,25 @@ __device__ __forceinline__ void mma_m16n8k32_s8_s32(
     std::int32_t &d0, std::int32_t &d1, std::int32_t &d2, std::int32_t &d3,
     std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
     std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                "{%0, %1, %2, %3};\n"
                : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0;
+  (void)d1;
+  (void)d2;
+  (void)d3;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)b0;
+  (void)b1;
+  __trap();
+#endif
 }
 
 __device__ __forceinline__ int swiz64_i8(int row, int chunk16) {
@@ -726,7 +740,7 @@ void launch_convrot_quant(cudaStream_t stream, const __nv_bfloat16 *x,
     if ((smem_configured_mask.load(std::memory_order_relaxed) & bit) == 0) {
       check_cuda(cudaFuncSetAttribute(
                      fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                     64 * 1024),
+                     48 * 1024),
                  "Configure dynamic shared memory for ConvRot256");
       smem_configured_mask.fetch_or(bit, std::memory_order_relaxed);
     }
@@ -1980,34 +1994,42 @@ void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
     throw std::invalid_argument(
         "int8_gemm requires K % 64 == 0 and N % 16 == 0");
   }
-  const bool has_bias = (bias != nullptr);
-  const bool has_res = (residual != nullptr);
-  const bool has_gate = has_res && (res_gate != nullptr);
-  if (!has_bias && !has_res) {
-    dispatch_int8_gemm<false, false, false>(stream, a_i8, a_scales, w_i8,
-                                            w_scales, bias, residual, res_gate,
-                                            out_bf16, m, n, k);
-  } else if (has_bias && !has_res) {
-    dispatch_int8_gemm<true, false, false>(stream, a_i8, a_scales, w_i8,
-                                           w_scales, bias, residual, res_gate,
-                                           out_bf16, m, n, k);
-  } else if (!has_bias && has_res && !has_gate) {
-    dispatch_int8_gemm<false, true, false>(stream, a_i8, a_scales, w_i8,
-                                           w_scales, bias, residual, res_gate,
-                                           out_bf16, m, n, k);
-  } else if (!has_bias && has_res && has_gate) {
-    dispatch_int8_gemm<false, true, true>(stream, a_i8, a_scales, w_i8,
-                                          w_scales, bias, residual, res_gate,
-                                          out_bf16, m, n, k);
-  } else if (has_bias && has_res && !has_gate) {
-    dispatch_int8_gemm<true, true, false>(stream, a_i8, a_scales, w_i8,
-                                          w_scales, bias, residual, res_gate,
-                                          out_bf16, m, n, k);
-  } else {
-    dispatch_int8_gemm<true, true, true>(stream, a_i8, a_scales, w_i8, w_scales,
-                                         bias, residual, res_gate, out_bf16, m,
-                                         n, k);
-  }
+  dispatch_gpu_arch(current_device_arch(), [&]<GpuArch ARCH>() {
+    if constexpr (ArchTraits<ARCH>::HAS_SM80_MMA) {
+      const bool has_bias = (bias != nullptr);
+      const bool has_res = (residual != nullptr);
+      const bool has_gate = has_res && (res_gate != nullptr);
+      if (!has_bias && !has_res) {
+        dispatch_int8_gemm<false, false, false>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      } else if (has_bias && !has_res) {
+        dispatch_int8_gemm<true, false, false>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      } else if (!has_bias && has_res && !has_gate) {
+        dispatch_int8_gemm<false, true, false>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      } else if (!has_bias && has_res && has_gate) {
+        dispatch_int8_gemm<false, true, true>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      } else if (has_bias && has_res && !has_gate) {
+        dispatch_int8_gemm<true, true, false>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      } else {
+        dispatch_int8_gemm<true, true, true>(
+            stream, a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate,
+            out_bf16, m, n, k);
+      }
+    } else {
+      int8_gemm_fallback_arch<ARCH>(stream, a_i8, a_scales, w_i8, w_scales,
+                                    bias, residual, res_gate, out_bf16, m, n,
+                                    k);
+    }
+  });
 }
 
 } // namespace mdit::gpu

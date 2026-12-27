@@ -20,6 +20,20 @@ void bf16_linear(cublasHandle_t blas, cudaStream_t stream,
                  const __nv_bfloat16 *bias, __nv_bfloat16 *output, int rows,
                  int in_features, int out_features);
 
+// Y[rows, out] += X[rows, in] @ W[out, in]^T (BF16, FP32 acc).
+void bf16_linear_add(cublasHandle_t blas, cudaStream_t stream,
+                     const __nv_bfloat16 *input, const __nv_bfloat16 *weights,
+                     __nv_bfloat16 *output, int rows, int in_features,
+                     int out_features);
+
+// Arch-specific fallback for architectures without native BF16 TC (e.g. SM75).
+template <GpuArch ARCH>
+void bf16_linear_fallback_arch(cudaStream_t stream, const __nv_bfloat16 *input,
+                               const __nv_bfloat16 *weights,
+                               const __nv_bfloat16 *bias, __nv_bfloat16 *output,
+                               int rows, int in_features, int out_features,
+                               bool accumulate);
+
 // Add 1.0F to zero-centered RMSNorm scale weights in-place: w[i] = 1.0 + w[i].
 void add_one_inplace(cudaStream_t stream, __nv_bfloat16 *w,
                           std::size_t count);

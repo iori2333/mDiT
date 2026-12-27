@@ -93,7 +93,7 @@ enum Commands {
     BenchGemm {
         #[arg(long, default_value_t = 0)]
         device: i32,
-        /// GEMM mode: w4a4 (SM120) or w4a8 (SM86/SM89/SM120); defaults to best supported by device
+        /// GEMM mode: w4a4 (SM120) or w4a8 (SM75/SM86/SM89/SM120); defaults to best supported by device
         #[arg(long)]
         mode: Option<String>,
     },

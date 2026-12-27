@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cuda/arch_dispatch.hpp"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -89,5 +91,14 @@ void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,
                     const __nv_bfloat16 *residual,
                     const __nv_bfloat16 *res_gate, __nv_bfloat16 *out_bf16,
                     int m, int n, int k);
+
+// Arch-specific fallback for architectures without SM80+ m16n8k32/cp.async (SM75).
+template <GpuArch ARCH>
+void int8_gemm_fallback_arch(cudaStream_t stream, const std::int8_t *a_i8,
+                             const float *a_scales, const std::int8_t *w_i8,
+                             const float *w_scales, const __nv_bfloat16 *bias,
+                             const __nv_bfloat16 *residual,
+                             const __nv_bfloat16 *res_gate,
+                             __nv_bfloat16 *out_bf16, int m, int n, int k);
 
 } // namespace mdit::gpu
