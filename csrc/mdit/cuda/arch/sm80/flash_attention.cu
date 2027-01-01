@@ -517,7 +517,14 @@ __global__ void prequant_kv_sage_kernel(
   }
 }
 
-template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
+enum class FusedQMode : int {
+  NONE = 0,
+  INTERLEAVED = 1,
+  PACKED_QKV_SPLIT_HALF = 2,
+};
+
+template <GateMode GATE, bool CAUSAL, bool KV_ALIGNED,
+          FusedQMode Q_MODE = FusedQMode::NONE>
 __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::int8_t *__restrict__ K_i8,
     const float *__restrict__ K_tile_sc, const std::int8_t *__restrict__ V_i8_t,
@@ -551,18 +558,21 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
 
   // Prolog: quantize Q tile [64, 128] into sK[0] (8 KiB), load into q_reg[4][4].
   // Scope hidden_stride/q_base_off strictly inside prologue so they never stay
-  // live across the K-loop (keeps FUSED_Q_ROPE=true 4K path strictly 0 spills).
+  // live across the K-loop (keeps FUSED_Q_ROPE 4K path strictly 0 spills).
   float q_sc0_eff = 0.0F;
   float q_sc1_eff = 0.0F;
   {
     const std::size_t hidden_stride = static_cast<std::size_t>(num_heads) * D;
+    const std::size_t q_row_stride =
+        (Q_MODE == FusedQMode::PACKED_QKV_SPLIT_HALF) ? (3U * hidden_stride)
+                                                      : hidden_stride;
     const std::size_t q_base_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * hidden_stride +
+        static_cast<std::size_t>(batch_idx) * q_tokens * q_row_stride +
         static_cast<std::size_t>(head) * D;
     auto *sQ_flat = reinterpret_cast<uint4(*)[8]>(sK);
     const int warp_q_row = warp * 16;
     float qn0 = 1.0F, qn1 = 1.0F, qn2 = 1.0F, qn3 = 1.0F;
-    if constexpr (FUSED_Q_ROPE) {
+    if constexpr (Q_MODE != FusedQMode::NONE) {
       const uint2 qw_raw =
           *reinterpret_cast<const uint2 *>(q_norm + lane * 4);
       const float2 qw0 = __bfloat1622float2(
@@ -579,7 +589,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
       float vals[4] = {0.0F, 0.0F, 0.0F, 0.0F};
       if (g_row < q_tokens) {
         const uint2 raw = *reinterpret_cast<const uint2 *>(
-            Q + q_base_off + static_cast<std::size_t>(g_row) * hidden_stride +
+            Q + q_base_off + static_cast<std::size_t>(g_row) * q_row_stride +
             lane * 4);
         const float2 f0 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
@@ -589,7 +599,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
         vals[1] = f0.y;
         vals[2] = f1.x;
         vals[3] = f1.y;
-        if constexpr (FUSED_Q_ROPE) {
+        if constexpr (Q_MODE != FusedQMode::NONE) {
           float sq = vals[0] * vals[0] + vals[1] * vals[1] +
                      vals[2] * vals[2] + vals[3] * vals[3];
 #pragma unroll
@@ -601,15 +611,34 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
           const float p0y = vals[1] * inv_rms * qn1;
           const float p1x = vals[2] * inv_rms * qn2;
           const float p1y = vals[3] * inv_rms * qn3;
-          const int r_off = g_row * 64 + lane * 2;
-          const float2 cs0 =
-              *reinterpret_cast<const float2 *>(rope_cos + r_off);
-          const float2 sn0 =
-              *reinterpret_cast<const float2 *>(rope_sin + r_off);
-          vals[0] = p0x * cs0.x - p0y * sn0.x;
-          vals[1] = p0x * sn0.x + p0y * cs0.x;
-          vals[2] = p1x * cs0.y - p1y * sn0.y;
-          vals[3] = p1x * sn0.y + p1y * cs0.y;
+          if constexpr (Q_MODE == FusedQMode::INTERLEAVED) {
+            const int r_off = g_row * 64 + lane * 2;
+            const float2 cs0 =
+                *reinterpret_cast<const float2 *>(rope_cos + r_off);
+            const float2 sn0 =
+                *reinterpret_cast<const float2 *>(rope_sin + r_off);
+            vals[0] = p0x * cs0.x - p0y * sn0.x;
+            vals[1] = p0x * sn0.x + p0y * cs0.x;
+            vals[2] = p1x * cs0.y - p1y * sn0.y;
+            vals[3] = p1x * sn0.y + p1y * cs0.y;
+          } else {
+            // Split-Half RoPE: lane l (0..15) pairs with lane l^16 (16..31).
+            const float o0 = __shfl_xor_sync(0xFFFFFFFFU, p0x, 16);
+            const float o1 = __shfl_xor_sync(0xFFFFFFFFU, p0y, 16);
+            const float o2 = __shfl_xor_sync(0xFFFFFFFFU, p1x, 16);
+            const float o3 = __shfl_xor_sync(0xFFFFFFFFU, p1y, 16);
+            const std::size_t r_off =
+                static_cast<std::size_t>(g_row) * 64U + (lane & 15) * 4;
+            const float4 cs =
+                *reinterpret_cast<const float4 *>(rope_cos + r_off);
+            const float4 sn =
+                *reinterpret_cast<const float4 *>(rope_sin + r_off);
+            const float sgn = (lane < 16) ? -1.0F : 1.0F;
+            vals[0] = p0x * cs.x + sgn * o0 * sn.x;
+            vals[1] = p0y * cs.y + sgn * o1 * sn.y;
+            vals[2] = p1x * cs.z + sgn * o2 * sn.z;
+            vals[3] = p1y * cs.w + sgn * o3 * sn.w;
+          }
         }
       }
       float amax = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])),
@@ -630,7 +659,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
       reinterpret_cast<std::uint32_t *>(
           &sQ_flat[q_r][swiz128(q_r, lane >> 2)])[lane & 3] =
           pack_s8x4(vals[0] * inv, vals[1] * inv, vals[2] * inv,
-                         vals[3] * inv);
+                    vals[3] * inv);
     }
   }
   __syncwarp();
@@ -1048,7 +1077,7 @@ __global__ __launch_bounds__(128, 3) void gated_sage_attention_d128_kernel(
 //     per KV tile, freeing 10+ registers -> 0 spills with exact FP32 l0/l1!).
 //     Overflow-safe for all kv_tokens <= 65536 (65536 * 255 * 127 < 2^31 - 1).
 // ============================================================================
-template <GateMode GATE, bool KV_ALIGNED, bool FUSED_Q_ROPE = false>
+template <GateMode GATE, bool KV_ALIGNED, FusedQMode Q_MODE = FusedQMode::NONE>
 __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
     const __nv_bfloat16 *__restrict__ Q, const std::int8_t *__restrict__ K_i8,
     const float *__restrict__ K_tile_sc, const std::int8_t *__restrict__ V_i8_t,
@@ -1077,13 +1106,16 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
     const int head = static_cast<int>(blockIdx.y);
     const int batch_idx = static_cast<int>(blockIdx.z);
     const std::size_t hidden_stride = static_cast<std::size_t>(num_heads) * D;
+    const std::size_t q_row_stride =
+        (Q_MODE == FusedQMode::PACKED_QKV_SPLIT_HALF) ? (3U * hidden_stride)
+                                                      : hidden_stride;
     const std::size_t q_base_off =
-        static_cast<std::size_t>(batch_idx) * q_tokens * hidden_stride +
+        static_cast<std::size_t>(batch_idx) * q_tokens * q_row_stride +
         static_cast<std::size_t>(head) * D;
     auto *sQ_flat = reinterpret_cast<uint4(*)[8]>(sK);
     const int warp_q_row = warp * 16;
     float qn0 = 1.0F, qn1 = 1.0F, qn2 = 1.0F, qn3 = 1.0F;
-    if constexpr (FUSED_Q_ROPE) {
+    if constexpr (Q_MODE != FusedQMode::NONE) {
       const uint2 qw_raw =
           *reinterpret_cast<const uint2 *>(q_norm + lane * 4);
       const float2 qw0 = __bfloat1622float2(
@@ -1100,7 +1132,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
       float vals[4] = {0.0F, 0.0F, 0.0F, 0.0F};
       if (g_row < q_tokens) {
         const uint2 raw = *reinterpret_cast<const uint2 *>(
-            Q + q_base_off + static_cast<std::size_t>(g_row) * hidden_stride +
+            Q + q_base_off + static_cast<std::size_t>(g_row) * q_row_stride +
             lane * 4);
         const float2 f0 = __bfloat1622float2(
             *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
@@ -1110,7 +1142,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
         vals[1] = f0.y;
         vals[2] = f1.x;
         vals[3] = f1.y;
-        if constexpr (FUSED_Q_ROPE) {
+        if constexpr (Q_MODE != FusedQMode::NONE) {
           float sq = vals[0] * vals[0] + vals[1] * vals[1] +
                      vals[2] * vals[2] + vals[3] * vals[3];
 #pragma unroll
@@ -1122,15 +1154,34 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
           const float p0y = vals[1] * inv_rms * qn1;
           const float p1x = vals[2] * inv_rms * qn2;
           const float p1y = vals[3] * inv_rms * qn3;
-          const int r_off = g_row * 64 + lane * 2;
-          const float2 cs0 =
-              *reinterpret_cast<const float2 *>(rope_cos + r_off);
-          const float2 sn0 =
-              *reinterpret_cast<const float2 *>(rope_sin + r_off);
-          vals[0] = p0x * cs0.x - p0y * sn0.x;
-          vals[1] = p0x * sn0.x + p0y * cs0.x;
-          vals[2] = p1x * cs0.y - p1y * sn0.y;
-          vals[3] = p1x * sn0.y + p1y * cs0.y;
+          if constexpr (Q_MODE == FusedQMode::INTERLEAVED) {
+            const int r_off = g_row * 64 + lane * 2;
+            const float2 cs0 =
+                *reinterpret_cast<const float2 *>(rope_cos + r_off);
+            const float2 sn0 =
+                *reinterpret_cast<const float2 *>(rope_sin + r_off);
+            vals[0] = p0x * cs0.x - p0y * sn0.x;
+            vals[1] = p0x * sn0.x + p0y * cs0.x;
+            vals[2] = p1x * cs0.y - p1y * sn0.y;
+            vals[3] = p1x * sn0.y + p1y * cs0.y;
+          } else {
+            // Split-Half RoPE: lane l (0..15) pairs with lane l^16 (16..31).
+            const float o0 = __shfl_xor_sync(0xFFFFFFFFU, p0x, 16);
+            const float o1 = __shfl_xor_sync(0xFFFFFFFFU, p0y, 16);
+            const float o2 = __shfl_xor_sync(0xFFFFFFFFU, p1x, 16);
+            const float o3 = __shfl_xor_sync(0xFFFFFFFFU, p1y, 16);
+            const std::size_t r_off =
+                static_cast<std::size_t>(g_row) * 64U + (lane & 15) * 4;
+            const float4 cs =
+                *reinterpret_cast<const float4 *>(rope_cos + r_off);
+            const float4 sn =
+                *reinterpret_cast<const float4 *>(rope_sin + r_off);
+            const float sgn = (lane < 16) ? -1.0F : 1.0F;
+            vals[0] = p0x * cs.x + sgn * o0 * sn.x;
+            vals[1] = p0y * cs.y + sgn * o1 * sn.y;
+            vals[2] = p1x * cs.z + sgn * o2 * sn.z;
+            vals[3] = p1y * cs.w + sgn * o3 * sn.w;
+          }
         }
       }
       float amax = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])),
@@ -1148,7 +1199,7 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
       reinterpret_cast<std::uint32_t *>(
           &sQ_flat[q_r][swiz128(q_r, lane >> 2)])[lane & 3] =
           pack_s8x4(vals[0] * inv, vals[1] * inv, vals[2] * inv,
-                         vals[3] * inv);
+                    vals[3] * inv);
     }
   }
   __syncwarp();
@@ -1333,32 +1384,38 @@ __global__ __launch_bounds__(256, 2) void gated_sage_attention_br128_kernel(
     m0 = new_m0;
     m1 = new_m1;
 
-    const float bias0 = LOG2_255 - m0;
-    const float bias1 = LOG2_255 - m1;
+    // Compute row0 -> pa_lo before row1 -> pa_hi and derive bias0/bias1 on the
+    // fly so peak live temporaries stay <= 128 regs (0 spills on both sm80 & sm86).
     float tile_l0 = 0.0F;
     float tile_l1 = 0.0F;
     auto eval_pair = [&](int n_a, int n_b, std::uint32_t &pa_lo,
                          std::uint32_t &pa_hi) {
-      const float a0 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][0]), sc0, bias0));
-      const float a1 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][1]), sc0, bias0));
-      const float a2 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][2]), sc1, bias1));
-      const float a3 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][3]), sc1, bias1));
-      const float b0 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][0]), sc0, bias0));
-      const float b1 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][1]), sc0, bias0));
-      const float b2 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][2]), sc1, bias1));
-      const float b3 =
-          fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][3]), sc1, bias1));
-      tile_l0 += (a0 + a1) + (b0 + b1);
-      tile_l1 += (a2 + a3) + (b2 + b3);
-      pa_lo = pack_u8x4_cvt_prmt(a0, a1, b0, b1);
-      pa_hi = pack_u8x4_cvt_prmt(a2, a3, b2, b3);
+      {
+        const float b0_off = LOG2_255 - m0;
+        const float a0 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][0]), sc0, b0_off));
+        const float a1 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][1]), sc0, b0_off));
+        const float b0 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][0]), sc0, b0_off));
+        const float b1 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][1]), sc0, b0_off));
+        tile_l0 += (a0 + a1) + (b0 + b1);
+        pa_lo = pack_u8x4_cvt_prmt(a0, a1, b0, b1);
+      }
+      {
+        const float b1_off = LOG2_255 - m1;
+        const float a2 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][2]), sc1, b1_off));
+        const float a3 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_a][3]), sc1, b1_off));
+        const float b2 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][2]), sc1, b1_off));
+        const float b3 =
+            fast_exp2f(__fmaf_rn(__int2float_rn(s_i32[n_b][3]), sc1, b1_off));
+        tile_l1 += (a2 + a3) + (b2 + b3);
+        pa_hi = pack_u8x4_cvt_prmt(a2, a3, b2, b3);
+      }
     };
 
     std::uint32_t pa0[4];
@@ -1944,7 +2001,7 @@ __launch_bounds__(128, 3) void gated_flash_attention_d128_bf16_kernel(
   emit_row(g_row1, factor1, 1);
 }
 
-template <GateMode GATE, bool CAUSAL, bool FUSED_Q_ROPE = false>
+template <GateMode GATE, bool CAUSAL, FusedQMode Q_MODE = FusedQMode::NONE>
 void launch_sage(const __nv_bfloat16 *q_bf16,
                       const __nv_bfloat16 *gate_logits, __nv_bfloat16 *out_bf16,
                       const AttentionWorkspace &ws, int batch, int q_tokens,
@@ -1971,9 +2028,9 @@ void launch_sage(const __nv_bfloat16 *q_bf16,
                       static_cast<unsigned>(num_heads),
                       static_cast<unsigned>(batch));
       constexpr auto fn_aligned =
-          gated_sage_attention_br128_kernel<GATE, true, FUSED_Q_ROPE>;
+          gated_sage_attention_br128_kernel<GATE, true, Q_MODE>;
       constexpr auto fn_unaligned =
-          gated_sage_attention_br128_kernel<GATE, false, FUSED_Q_ROPE>;
+          gated_sage_attention_br128_kernel<GATE, false, Q_MODE>;
       ensure_max_shared_carveout<fn_aligned>();
       ensure_max_shared_carveout<fn_unaligned>();
       if ((kv_tokens & 63) == 0) {
@@ -1997,9 +2054,9 @@ void launch_sage(const __nv_bfloat16 *q_bf16,
                   static_cast<unsigned>(num_heads),
                   static_cast<unsigned>(batch));
   constexpr auto fn_aligned =
-      gated_sage_attention_d128_kernel<GATE, CAUSAL, true, FUSED_Q_ROPE>;
+      gated_sage_attention_d128_kernel<GATE, CAUSAL, true, Q_MODE>;
   constexpr auto fn_unaligned =
-      gated_sage_attention_d128_kernel<GATE, CAUSAL, false, FUSED_Q_ROPE>;
+      gated_sage_attention_d128_kernel<GATE, CAUSAL, false, Q_MODE>;
   ensure_max_shared_carveout<fn_aligned>();
   ensure_max_shared_carveout<fn_unaligned>();
   if ((kv_tokens & 63) == 0) {
@@ -2194,12 +2251,12 @@ void flash_attention_d128_qk_rope_impl(
     check_cuda(cudaPeekAtLastError(), "Launch SM80 SageAttention KV prequant");
 
     if (gate_mode == GateMode::PER_ELEMENT) {
-      launch_sage<GateMode::PER_ELEMENT, false, true>(
+      launch_sage<GateMode::PER_ELEMENT, false, FusedQMode::INTERLEAVED>(
           q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
           num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
           norm_eps);
     } else {
-      launch_sage<GateMode::NONE, false, true>(
+      launch_sage<GateMode::NONE, false, FusedQMode::INTERLEAVED>(
           q_bf16, gate_logits, out_bf16, ws, batch, q_tokens, kv_tokens,
           num_heads, num_kv_heads, stream, q_norm, rope_cos, rope_sin,
           norm_eps);
@@ -2238,8 +2295,394 @@ struct Bf16AttentionKVCache {
   }
 };
 
+// Fused split-T KV stats directly from packed QKV [cur_tokens, 3, H, 128]
+// (with FP32 per-head K RMSNorm + SPLIT_HALF RoPE) + optional pre-normed/RoPE'd
+// reference cache [ref_tokens, H, 128]. Eliminates BF16 K/V materialization &
+// ref-cache D2D memcpy on SM80/SM86.
+template <int SPLIT_T>
+__global__ void compute_kv_stats_split_qkv_kernel(
+    const __nv_bfloat16 *__restrict__ qkv_in,
+    const __nv_bfloat16 *__restrict__ k_norm,
+    const float *__restrict__ rope_cos, const float *__restrict__ rope_sin,
+    float norm_eps, const __nv_bfloat16 *__restrict__ ref_k,
+    const __nv_bfloat16 *__restrict__ ref_v, float *__restrict__ partial_buf,
+    int cur_tokens, int kv_tokens, int num_heads) {
+  constexpr int D = 128;
+  constexpr int WARPS = 8;
+  __shared__ float s_sum[WARPS][D];
+  __shared__ float s_min[WARPS][D];
+  __shared__ float s_max[WARPS][D];
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int part_and_kv = static_cast<int>(blockIdx.y);
+  const bool is_v = (part_and_kv >= SPLIT_T);
+  const int part = is_v ? (part_and_kv - SPLIT_T) : part_and_kv;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int chunk = (kv_tokens + SPLIT_T - 1) / SPLIT_T;
+  const int t_begin = part * chunk;
+  const int t_end = min(kv_tokens, t_begin + chunk);
+
+  const std::size_t H = static_cast<std::size_t>(num_heads) * D;
+  const std::size_t qkv_stride = 3U * H;
+  const std::size_t head_off = static_cast<std::size_t>(head) * D;
+
+  const int d_base = lane * 4;
+  if (!is_v) {
+    const uint2 kw_raw =
+        *reinterpret_cast<const uint2 *>(k_norm + d_base);
+    const float2 kw0 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&kw_raw.x));
+    const float2 kw1 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&kw_raw.y));
+    const float sgn = (lane < 16) ? -1.0F : 1.0F;
+    const int rope_d = (lane & 15) * 4;
+    float acc0 = 0.0F, acc1 = 0.0F, acc2 = 0.0F, acc3 = 0.0F;
+    for (int t = t_begin + warp; t < t_end; t += WARPS) {
+      if (t < cur_tokens) {
+        const uint2 raw = *reinterpret_cast<const uint2 *>(
+            qkv_in + static_cast<std::size_t>(t) * qkv_stride + H + head_off +
+            d_base);
+        const float2 f0 = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+        const float2 f1 = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+        float sq = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
+        }
+        const float inv_rms = rsqrtf(sq * (1.0F / 128.0F) + norm_eps);
+        const float p0x = f0.x * inv_rms * kw0.x;
+        const float p0y = f0.y * inv_rms * kw0.y;
+        const float p1x = f1.x * inv_rms * kw1.x;
+        const float p1y = f1.y * inv_rms * kw1.y;
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFU, p0x, 16);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFU, p0y, 16);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFU, p1x, 16);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFU, p1y, 16);
+        const std::size_t r_off = static_cast<std::size_t>(t) * 64U + rope_d;
+        const float4 cs = *reinterpret_cast<const float4 *>(rope_cos + r_off);
+        const float4 sn = *reinterpret_cast<const float4 *>(rope_sin + r_off);
+        acc0 += p0x * cs.x + sgn * o0 * sn.x;
+        acc1 += p0y * cs.y + sgn * o1 * sn.y;
+        acc2 += p1x * cs.z + sgn * o2 * sn.z;
+        acc3 += p1y * cs.w + sgn * o3 * sn.w;
+      } else {
+        const uint2 raw = *reinterpret_cast<const uint2 *>(
+            ref_k + static_cast<std::size_t>(t - cur_tokens) * H + head_off +
+            d_base);
+        const float2 f0 = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+        const float2 f1 = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+        acc0 += f0.x;
+        acc1 += f0.y;
+        acc2 += f1.x;
+        acc3 += f1.y;
+      }
+    }
+    s_sum[warp][d_base + 0] = acc0;
+    s_sum[warp][d_base + 1] = acc1;
+    s_sum[warp][d_base + 2] = acc2;
+    s_sum[warp][d_base + 3] = acc3;
+  } else {
+    float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    float vmin[4] = {1.0e30F, 1.0e30F, 1.0e30F, 1.0e30F};
+    float vmax[4] = {-1.0e30F, -1.0e30F, -1.0e30F, -1.0e30F};
+    for (int t = t_begin + warp; t < t_end; t += WARPS) {
+      const __nv_bfloat16 *v_ptr =
+          (t < cur_tokens)
+              ? (qkv_in + static_cast<std::size_t>(t) * qkv_stride + 2U * H +
+                 head_off + d_base)
+              : (ref_v + static_cast<std::size_t>(t - cur_tokens) * H +
+                 head_off + d_base);
+      const uint2 raw = *reinterpret_cast<const uint2 *>(v_ptr);
+      const float2 f0 =
+          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+      const float2 f1 =
+          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+      acc[0] += f0.x;
+      acc[1] += f0.y;
+      acc[2] += f1.x;
+      acc[3] += f1.y;
+      vmin[0] = fminf(vmin[0], f0.x);
+      vmin[1] = fminf(vmin[1], f0.y);
+      vmin[2] = fminf(vmin[2], f1.x);
+      vmin[3] = fminf(vmin[3], f1.y);
+      vmax[0] = fmaxf(vmax[0], f0.x);
+      vmax[1] = fmaxf(vmax[1], f0.y);
+      vmax[2] = fmaxf(vmax[2], f1.x);
+      vmax[3] = fmaxf(vmax[3], f1.y);
+    }
+    s_sum[warp][d_base + 0] = acc[0];
+    s_sum[warp][d_base + 1] = acc[1];
+    s_sum[warp][d_base + 2] = acc[2];
+    s_sum[warp][d_base + 3] = acc[3];
+    s_min[warp][d_base + 0] = vmin[0];
+    s_min[warp][d_base + 1] = vmin[1];
+    s_min[warp][d_base + 2] = vmin[2];
+    s_min[warp][d_base + 3] = vmin[3];
+    s_max[warp][d_base + 0] = vmax[0];
+    s_max[warp][d_base + 1] = vmax[1];
+    s_max[warp][d_base + 2] = vmax[2];
+    s_max[warp][d_base + 3] = vmax[3];
+  }
+  __syncthreads();
+
+  if (tid < D) {
+    float total = 0.0F;
+    float g_min = 1.0e30F;
+    float g_max = -1.0e30F;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      total += s_sum[w][tid];
+      if (is_v) {
+        g_min = fminf(g_min, s_min[w][tid]);
+        g_max = fmaxf(g_max, s_max[w][tid]);
+      }
+    }
+    const std::size_t bh_base =
+        static_cast<std::size_t>(head) * static_cast<std::size_t>(4 * SPLIT_T * D);
+    const std::size_t p_off = static_cast<std::size_t>(part) * D + tid;
+    if (!is_v) {
+      partial_buf[bh_base + p_off] = total;
+    } else {
+      partial_buf[bh_base + static_cast<std::size_t>(1 * SPLIT_T * D) + p_off] =
+          total;
+      partial_buf[bh_base + static_cast<std::size_t>(2 * SPLIT_T * D) + p_off] =
+          g_min;
+      partial_buf[bh_base + static_cast<std::size_t>(3 * SPLIT_T * D) + p_off] =
+          g_max;
+    }
+  }
+}
+
+// Fused K (per-head RMSNorm + SPLIT_HALF RoPE + subtract K_mean -> tile-64 INT8)
+// and V (subtract V_mean + per-channel INT8 transpose) directly from packed QKV
+// + optional pre-normed ref KV cache.
+__global__ void prequant_kv_sage_qkv_kernel(
+    const __nv_bfloat16 *__restrict__ qkv_in,
+    const __nv_bfloat16 *__restrict__ k_norm,
+    const float *__restrict__ rope_cos, const float *__restrict__ rope_sin,
+    float norm_eps, const __nv_bfloat16 *__restrict__ ref_k,
+    const __nv_bfloat16 *__restrict__ ref_v, const float *__restrict__ V_sc,
+    const float *__restrict__ K_mean, const float *__restrict__ V_mean,
+    std::int8_t *__restrict__ K_i8, float *__restrict__ K_tile_sc,
+    std::int8_t *__restrict__ V_i8_t, int cur_tokens, int kv_tokens,
+    int num_heads) {
+  constexpr int BC = 64;
+  constexpr int D = 128;
+  __shared__ float s_k_mean[D];
+  __shared__ float s_v_mean[D];
+  __shared__ float s_v_inv[D];
+  __shared__ float s_k_warp_max[4];
+
+  const int kv_tile = static_cast<int>(blockIdx.x);
+  const int head = static_cast<int>(blockIdx.y);
+  const int kv_base = kv_tile * BC;
+  const int num_kv_tiles = static_cast<int>(gridDim.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const std::size_t H = static_cast<std::size_t>(num_heads) * D;
+  const std::size_t qkv_stride = 3U * H;
+  const std::size_t head_off = static_cast<std::size_t>(head) * D;
+  const std::size_t stats_off = static_cast<std::size_t>(head) * D;
+  const std::size_t tile_idx =
+      static_cast<std::size_t>(head) * num_kv_tiles + kv_tile;
+
+  s_k_mean[tid] = K_mean[stats_off + tid];
+  s_v_mean[tid] = V_mean[stats_off + tid];
+  s_v_inv[tid] = 1.0F / V_sc[stats_off + tid];
+  __syncthreads();
+
+  // 1. (K_normed_roped - K_mean) -> per-tile-64 signed INT8 (4 warps x 16 rows)
+  {
+    const int d_base = lane * 4;
+    const uint2 kw_raw =
+        *reinterpret_cast<const uint2 *>(k_norm + d_base);
+    const float2 kw0 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&kw_raw.x));
+    const float2 kw1 = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(&kw_raw.y));
+    const float km0 = s_k_mean[d_base + 0];
+    const float km1 = s_k_mean[d_base + 1];
+    const float km2 = s_k_mean[d_base + 2];
+    const float km3 = s_k_mean[d_base + 3];
+    const float sgn = (lane < 16) ? -1.0F : 1.0F;
+    const int rope_d = (lane & 15) * 4;
+
+    float kv_buf[16][4];
+    float amax = 0.0F;
+    const int warp_row_base = warp * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int g_kv = kv_base + warp_row_base + i;
+      float v0 = 0.0F, v1 = 0.0F, v2 = 0.0F, v3 = 0.0F;
+      if (g_kv < kv_tokens) {
+        if (g_kv < cur_tokens) {
+          const uint2 raw = *reinterpret_cast<const uint2 *>(
+              qkv_in + static_cast<std::size_t>(g_kv) * qkv_stride + H +
+              head_off + d_base);
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+          float sq = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, off);
+          }
+          const float inv_rms = rsqrtf(sq * (1.0F / 128.0F) + norm_eps);
+          const float p0x = f0.x * inv_rms * kw0.x;
+          const float p0y = f0.y * inv_rms * kw0.y;
+          const float p1x = f1.x * inv_rms * kw1.x;
+          const float p1y = f1.y * inv_rms * kw1.y;
+          const float o0 = __shfl_xor_sync(0xFFFFFFFFU, p0x, 16);
+          const float o1 = __shfl_xor_sync(0xFFFFFFFFU, p0y, 16);
+          const float o2 = __shfl_xor_sync(0xFFFFFFFFU, p1x, 16);
+          const float o3 = __shfl_xor_sync(0xFFFFFFFFU, p1y, 16);
+          const std::size_t r_off =
+              static_cast<std::size_t>(g_kv) * 64U + rope_d;
+          const float4 cs = *reinterpret_cast<const float4 *>(rope_cos + r_off);
+          const float4 sn = *reinterpret_cast<const float4 *>(rope_sin + r_off);
+          v0 = (p0x * cs.x + sgn * o0 * sn.x) - km0;
+          v1 = (p0y * cs.y + sgn * o1 * sn.y) - km1;
+          v2 = (p1x * cs.z + sgn * o2 * sn.z) - km2;
+          v3 = (p1y * cs.w + sgn * o3 * sn.w) - km3;
+        } else {
+          const uint2 raw = *reinterpret_cast<const uint2 *>(
+              ref_k + static_cast<std::size_t>(g_kv - cur_tokens) * H +
+              head_off + d_base);
+          const float2 f0 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+          const float2 f1 = __bfloat1622float2(
+              *reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+          v0 = f0.x - km0;
+          v1 = f0.y - km1;
+          v2 = f1.x - km2;
+          v3 = f1.y - km3;
+        }
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)),
+                                 fmaxf(fabsf(v2), fabsf(v3))));
+      }
+      kv_buf[i][0] = v0;
+      kv_buf[i][1] = v1;
+      kv_buf[i][2] = v2;
+      kv_buf[i][3] = v3;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
+    }
+    if (lane == 0) {
+      s_k_warp_max[warp] = amax;
+    }
+    __syncthreads();
+
+    const float tile_max = fmaxf(fmaxf(s_k_warp_max[0], s_k_warp_max[1]),
+                                 fmaxf(s_k_warp_max[2], s_k_warp_max[3]));
+    const float k_sc = fmaxf(tile_max, 1.0e-8F) * (1.0F / 127.0F);
+    const float inv_k = 1.0F / k_sc;
+    if (tid == 0) {
+      K_tile_sc[tile_idx] = k_sc;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int r = warp_row_base + i;
+      const std::size_t dst_row = tile_idx * BC + static_cast<std::size_t>(r);
+      reinterpret_cast<std::uint32_t *>(K_i8 + dst_row * D)[lane] =
+          pack_s8x4(kv_buf[i][0] * inv_k, kv_buf[i][1] * inv_k,
+                    kv_buf[i][2] * inv_k, kv_buf[i][3] * inv_k);
+    }
+  }
+
+  // 2. (V - V_mean) -> global per-channel INT8 transposed into P's MMA order
+  {
+    const int d_base = lane * 4;
+    const int kv_warp_base = warp * 16;
+    const float vm0 = s_v_mean[d_base + 0];
+    const float vm1 = s_v_mean[d_base + 1];
+    const float vm2 = s_v_mean[d_base + 2];
+    const float vm3 = s_v_mean[d_base + 3];
+    const float inv_v0 = s_v_inv[d_base + 0];
+    const float inv_v1 = s_v_inv[d_base + 1];
+    const float inv_v2 = s_v_inv[d_base + 2];
+    const float inv_v3 = s_v_inv[d_base + 3];
+
+    auto load_v_scaled = [&](int r) -> float4 {
+      const int g_kv = kv_base + kv_warp_base + r;
+      if (g_kv >= kv_tokens) {
+        return make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      }
+      const __nv_bfloat16 *v_ptr =
+          (g_kv < cur_tokens)
+              ? (qkv_in + static_cast<std::size_t>(g_kv) * qkv_stride + 2U * H +
+                 head_off + d_base)
+              : (ref_v + static_cast<std::size_t>(g_kv - cur_tokens) * H +
+                 head_off + d_base);
+      const uint2 raw = *reinterpret_cast<const uint2 *>(v_ptr);
+      const float2 f0 =
+          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+      const float2 f1 =
+          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+      return make_float4((f0.x - vm0) * inv_v0, (f0.y - vm1) * inv_v1,
+                         (f1.x - vm2) * inv_v2, (f1.y - vm3) * inv_v3);
+    };
+
+    uint4 out_c[4];
+    auto pack_word = [&](int r0, int r1, int r2, int r3, int widx) {
+      const float4 a = load_v_scaled(r0);
+      const float4 b = load_v_scaled(r1);
+      const float4 c = load_v_scaled(r2);
+      const float4 d = load_v_scaled(r3);
+      const std::uint32_t w0 = pack_s8x4(a.x, b.x, c.x, d.x);
+      const std::uint32_t w1 = pack_s8x4(a.y, b.y, c.y, d.y);
+      const std::uint32_t w2 = pack_s8x4(a.z, b.z, c.z, d.z);
+      const std::uint32_t w3 = pack_s8x4(a.w, b.w, c.w, d.w);
+      if (widx == 0) {
+        out_c[0].x = w0;
+        out_c[1].x = w1;
+        out_c[2].x = w2;
+        out_c[3].x = w3;
+      } else if (widx == 1) {
+        out_c[0].y = w0;
+        out_c[1].y = w1;
+        out_c[2].y = w2;
+        out_c[3].y = w3;
+      } else if (widx == 2) {
+        out_c[0].z = w0;
+        out_c[1].z = w1;
+        out_c[2].z = w2;
+        out_c[3].z = w3;
+      } else {
+        out_c[0].w = w0;
+        out_c[1].w = w1;
+        out_c[2].w = w2;
+        out_c[3].w = w3;
+      }
+    };
+    pack_word(0, 1, 8, 9, 0);
+    pack_word(2, 3, 10, 11, 1);
+    pack_word(4, 5, 12, 13, 2);
+    pack_word(6, 7, 14, 15, 3);
+
+    uint4 *v_dst = reinterpret_cast<uint4 *>(V_i8_t + tile_idx * (D * BC));
+    v_dst[(d_base + 0) * 4 + warp] = out_c[0];
+    v_dst[(d_base + 1) * 4 + warp] = out_c[1];
+    v_dst[(d_base + 2) * 4 + warp] = out_c[2];
+    v_dst[(d_base + 3) * 4 + warp] = out_c[3];
+  }
+}
+
 // Grid: (ceil(tokens * num_heads / 8), 3) -> blockIdx.y = 0 (Q), 1 (K), 2 (V).
-// Skips Q when `q_out == nullptr` (final layer of reference cache prefill).
+// Skips Q when `q_out == nullptr` (reference KV cache population).
 __global__ void split_qkv_rmsnorm_rope_128_kernel(
     const __nv_bfloat16 *__restrict__ qkv_in,
     const __nv_bfloat16 *__restrict__ q_norm_w,
@@ -2329,39 +2772,39 @@ void split_qkv_rmsnorm_rope_128_local(
              "Launch SM86 split_qkv_rmsnorm_rope_128_kernel");
 }
 
-struct Sm86QkvScratch {
-  __nv_bfloat16 *q_buf = nullptr;
-  __nv_bfloat16 *k_buf = nullptr;
-  __nv_bfloat16 *v_buf = nullptr;
-  AttentionWorkspace attn_ws{};
-};
-
-Sm86QkvScratch slice_qkv_scratch(void *scratch, int tokens, int kv_tokens,
-                                 int num_heads) {
-  auto *p = static_cast<std::byte *>(scratch);
-  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
-  const std::size_t q_b =
-      align_up_256(static_cast<std::size_t>(tokens) * H * sizeof(__nv_bfloat16));
-  const std::size_t kv_b = align_up_256(static_cast<std::size_t>(kv_tokens) *
-                                        H * sizeof(__nv_bfloat16));
+AttentionWorkspace slice_qkv_attn_ws(void *scratch, int kv_tokens,
+                                     int num_heads) {
+  auto *ws_p = static_cast<std::byte *>(scratch);
   const std::size_t k_fp8_b =
       align_up_256(AttentionWorkspace::k_fp8_bytes(1, kv_tokens, num_heads));
   const std::size_t k_sc_b =
       align_up_256(AttentionWorkspace::k_sc_bytes(1, kv_tokens, num_heads));
   const std::size_t v_fp8_b =
       align_up_256(AttentionWorkspace::v_fp8_t_bytes(1, kv_tokens, num_heads));
-
-  Sm86QkvScratch s;
-  s.q_buf = reinterpret_cast<__nv_bfloat16 *>(p);
-  s.k_buf = reinterpret_cast<__nv_bfloat16 *>(p + q_b);
-  s.v_buf = reinterpret_cast<__nv_bfloat16 *>(p + q_b + kv_b);
-  std::byte *ws_p = p + q_b + 2U * kv_b;
-  s.attn_ws = AttentionWorkspace{
+  return AttentionWorkspace{
       reinterpret_cast<std::uint8_t *>(ws_p),
       reinterpret_cast<float *>(ws_p + k_fp8_b),
       reinterpret_cast<std::uint8_t *>(ws_p + k_fp8_b + k_sc_b),
       reinterpret_cast<float *>(ws_p + k_fp8_b + k_sc_b + v_fp8_b)};
-  return s;
+}
+
+struct Sm86SmallQkvBf16 {
+  __nv_bfloat16 *q_buf = nullptr;
+  __nv_bfloat16 *k_buf = nullptr;
+  __nv_bfloat16 *v_buf = nullptr;
+};
+
+Sm86SmallQkvBf16 slice_small_qkv_bf16(void *scratch, int tokens, int kv_tokens,
+                                      int num_heads) {
+  auto *p = static_cast<std::byte *>(scratch);
+  const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+  const std::size_t q_b =
+      align_up_256(static_cast<std::size_t>(tokens) * H * sizeof(__nv_bfloat16));
+  const std::size_t kv_b = align_up_256(static_cast<std::size_t>(kv_tokens) *
+                                        H * sizeof(__nv_bfloat16));
+  return Sm86SmallQkvBf16{reinterpret_cast<__nv_bfloat16 *>(p),
+                          reinterpret_cast<__nv_bfloat16 *>(p + q_b),
+                          reinterpret_cast<__nv_bfloat16 *>(p + q_b + kv_b)};
 }
 
 AttentionKVCache allocate_attention_kv_cache_impl(DeviceId device,
@@ -2384,16 +2827,21 @@ std::size_t flash_attention_d128_qkv_scratch_bytes_impl(int max_tokens,
                                                         int num_heads) {
   const int max_kv = max_tokens + max_ref_tokens;
   const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
-  const std::size_t q_b = align_up_256(static_cast<std::size_t>(max_tokens) *
-                                       H * sizeof(__nv_bfloat16));
-  const std::size_t kv_b = align_up_256(static_cast<std::size_t>(max_kv) * H *
-                                        sizeof(__nv_bfloat16));
   const std::size_t ws_b =
       align_up_256(AttentionWorkspace::k_fp8_bytes(1, max_kv, num_heads)) +
       align_up_256(AttentionWorkspace::k_sc_bytes(1, max_kv, num_heads)) +
       align_up_256(AttentionWorkspace::v_fp8_t_bytes(1, max_kv, num_heads)) +
       align_up_256(attention_v_sc_bytes_impl(1, max_kv, num_heads));
-  return q_b + 2U * kv_b + ws_b;
+  // Short sequences (< SAGE_MIN_KV_TOKENS) alias split BF16 Q/K/V buffers onto
+  // the same scratch region; for max_kv >= 768 this adds 0 extra bytes.
+  const int small_q = std::min(max_tokens, SAGE_MIN_KV_TOKENS);
+  const int small_kv = std::min(max_kv, SAGE_MIN_KV_TOKENS);
+  const std::size_t small_bf16_b =
+      align_up_256(static_cast<std::size_t>(small_q) * H *
+                   sizeof(__nv_bfloat16)) +
+      2U * align_up_256(static_cast<std::size_t>(small_kv) * H *
+                        sizeof(__nv_bfloat16));
+  return std::max(ws_b, small_bf16_b);
 }
 
 void cache_qkv_attention_layer_d128_impl(
@@ -2403,18 +2851,37 @@ void cache_qkv_attention_layer_d128_impl(
     int layer, __nv_bfloat16 *self_attn_out, void *scratch, int tokens,
     int num_heads, cudaStream_t stream) {
   auto *impl = static_cast<Bf16AttentionKVCache *>(cache.payload_mut());
-  const Sm86QkvScratch sc =
-      slice_qkv_scratch(scratch, tokens, tokens, num_heads);
-  split_qkv_rmsnorm_rope_128_local(
-      stream, qkv_bf16, q_norm, k_norm, rope_cos, rope_sin,
-      (self_attn_out != nullptr) ? sc.q_buf : nullptr, impl->k_layer_mut(layer),
-      impl->v_layer_mut(layer), tokens, num_heads, norm_eps);
+  if (tokens < SAGE_MIN_KV_TOKENS) {
+    const Sm86SmallQkvBf16 bf16 =
+        slice_small_qkv_bf16(scratch, tokens, tokens, num_heads);
+    split_qkv_rmsnorm_rope_128_local(
+        stream, qkv_bf16, q_norm, k_norm, rope_cos, rope_sin,
+        (self_attn_out != nullptr) ? bf16.q_buf : nullptr,
+        impl->k_layer_mut(layer), impl->v_layer_mut(layer), tokens, num_heads,
+        norm_eps);
+    if (self_attn_out != nullptr) {
+      launch_bf16_fa2<GateMode::NONE, false>(
+          bf16.q_buf, impl->k_layer(layer), impl->v_layer(layer), nullptr,
+          self_attn_out, 1, tokens, tokens, num_heads, num_heads, stream);
+    }
+    return;
+  }
+
+  // Populate only K & V in cache (`q_out = nullptr`); fuse Q directly from qkv_bf16.
+  split_qkv_rmsnorm_rope_128_local(stream, qkv_bf16, q_norm, k_norm, rope_cos,
+                                   rope_sin, nullptr, impl->k_layer_mut(layer),
+                                   impl->v_layer_mut(layer), tokens, num_heads,
+                                   norm_eps);
   if (self_attn_out != nullptr) {
-    flash_attention_d128_impl(sc.q_buf, impl->k_layer(layer),
-                              impl->v_layer(layer), nullptr, self_attn_out,
-                              sc.attn_ws, 1, tokens, tokens, num_heads,
-                              num_heads, GateMode::NONE, /*causal=*/false,
-                              /*prequantized_kv=*/false, stream);
+    const AttentionWorkspace ws = slice_qkv_attn_ws(scratch, tokens, num_heads);
+    const int split_t = static_cast<int>(
+        autotune_select_attention(tokens, tokens, num_heads, 0U, stream)
+            .v_red_blocks);
+    prequant_kv_fp8_impl(impl->k_layer(layer), impl->v_layer(layer), ws, 1,
+                         tokens, num_heads, stream, split_t);
+    launch_sage<GateMode::NONE, false, FusedQMode::PACKED_QKV_SPLIT_HALF>(
+        qkv_bf16, nullptr, self_attn_out, ws, 1, tokens, tokens, num_heads,
+        num_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
   }
 }
 
@@ -2427,32 +2894,81 @@ void flash_attention_d128_qkv_impl(
   const int ref_tokens =
       (ref_cache != nullptr && !ref_cache->empty()) ? ref_cache->kv_tokens() : 0;
   const int kv_tokens = tokens + ref_tokens;
-  const Sm86QkvScratch sc =
-      slice_qkv_scratch(scratch, tokens, kv_tokens, num_heads);
-  split_qkv_rmsnorm_rope_128_local(stream, qkv_bf16, q_norm, k_norm, rope_cos,
-                                   rope_sin, sc.q_buf, sc.k_buf, sc.v_buf,
-                                   tokens, num_heads, norm_eps);
+  const __nv_bfloat16 *ref_k = nullptr;
+  const __nv_bfloat16 *ref_v = nullptr;
   if (ref_tokens > 0) {
     const auto *impl =
         static_cast<const Bf16AttentionKVCache *>(ref_cache->payload());
-    const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
-    const std::size_t ref_bytes =
-        static_cast<std::size_t>(ref_tokens) * H * sizeof(__nv_bfloat16);
-    check_cuda(
-        cudaMemcpyAsync(sc.k_buf + static_cast<std::size_t>(tokens) * H,
-                        impl->k_layer(ref_layer), ref_bytes,
-                        cudaMemcpyDeviceToDevice, stream),
-        "Append SM80 ref KV cache K");
-    check_cuda(
-        cudaMemcpyAsync(sc.v_buf + static_cast<std::size_t>(tokens) * H,
-                        impl->v_layer(ref_layer), ref_bytes,
-                        cudaMemcpyDeviceToDevice, stream),
-        "Append SM80 ref KV cache V");
+    ref_k = impl->k_layer(ref_layer);
+    ref_v = impl->v_layer(ref_layer);
   }
-  flash_attention_d128_impl(sc.q_buf, sc.k_buf, sc.v_buf, nullptr, out_bf16,
-                            sc.attn_ws, 1, tokens, kv_tokens, num_heads,
-                            num_heads, GateMode::NONE, /*causal=*/false,
-                            /*prequantized_kv=*/false, stream);
+
+  if (kv_tokens < SAGE_MIN_KV_TOKENS) {
+    const Sm86SmallQkvBf16 bf16 =
+        slice_small_qkv_bf16(scratch, tokens, kv_tokens, num_heads);
+    split_qkv_rmsnorm_rope_128_local(stream, qkv_bf16, q_norm, k_norm, rope_cos,
+                                     rope_sin, bf16.q_buf, bf16.k_buf,
+                                     bf16.v_buf, tokens, num_heads, norm_eps);
+    if (ref_tokens > 0) {
+      const std::size_t H = static_cast<std::size_t>(num_heads) * 128U;
+      const std::size_t ref_bytes =
+          static_cast<std::size_t>(ref_tokens) * H * sizeof(__nv_bfloat16);
+      check_cuda(
+          cudaMemcpyAsync(bf16.k_buf + static_cast<std::size_t>(tokens) * H,
+                          ref_k, ref_bytes, cudaMemcpyDeviceToDevice, stream),
+          "Append SM80 ref KV cache K (short)");
+      check_cuda(
+          cudaMemcpyAsync(bf16.v_buf + static_cast<std::size_t>(tokens) * H,
+                          ref_v, ref_bytes, cudaMemcpyDeviceToDevice, stream),
+          "Append SM80 ref KV cache V (short)");
+    }
+    launch_bf16_fa2<GateMode::NONE, false>(
+        bf16.q_buf, bf16.k_buf, bf16.v_buf, nullptr, out_bf16, 1, tokens,
+        kv_tokens, num_heads, num_heads, stream);
+    return;
+  }
+
+  const AttentionWorkspace ws =
+      slice_qkv_attn_ws(scratch, kv_tokens, num_heads);
+  const std::size_t bh = static_cast<std::size_t>(num_heads);
+  float *v_sc = ws.v_sc;
+  float *k_mean = ws.v_sc + bh * 128U;
+  float *v_mean = ws.v_sc + 2U * bh * 128U;
+  auto *k_i8 = reinterpret_cast<std::int8_t *>(ws.k_fp8);
+  auto *v_i8_t = reinterpret_cast<std::int8_t *>(ws.v_fp8_t);
+
+  const int split_t = static_cast<int>(
+      autotune_select_attention(tokens, kv_tokens, num_heads, 0U, stream)
+          .v_red_blocks);
+  float *partial_buf = reinterpret_cast<float *>(ws.k_fp8);
+  dispatch_kv_stats_split(split_t, kv_tokens, [&]<int ST>() {
+    compute_kv_stats_split_qkv_kernel<ST><<<
+        dim3(static_cast<unsigned>(num_heads), static_cast<unsigned>(2 * ST),
+             1U),
+        256, 0, stream>>>(qkv_bf16, k_norm, rope_cos, rope_sin, norm_eps, ref_k,
+                          ref_v, partial_buf, tokens, kv_tokens, num_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM80 fused QKV SageAttention KV stats split");
+    reduce_kv_stats_kernel<ST><<<
+        dim3(static_cast<unsigned>(num_heads), 1U), 128, 0, stream>>>(
+        partial_buf, v_sc, k_mean, v_mean, kv_tokens, num_heads);
+    check_cuda(cudaPeekAtLastError(),
+               "Launch SM80 fused QKV SageAttention KV stats reduce");
+  });
+
+  const int num_kv_tiles = (kv_tokens + 63) / 64;
+  prequant_kv_sage_qkv_kernel<<<
+      dim3(static_cast<unsigned>(num_kv_tiles),
+           static_cast<unsigned>(num_heads), 1U),
+      128, 0, stream>>>(qkv_bf16, k_norm, rope_cos, rope_sin, norm_eps, ref_k,
+                        ref_v, v_sc, k_mean, v_mean, k_i8, ws.k_sc, v_i8_t,
+                        tokens, kv_tokens, num_heads);
+  check_cuda(cudaPeekAtLastError(),
+             "Launch SM80 fused QKV SageAttention KV prequant");
+
+  launch_sage<GateMode::NONE, false, FusedQMode::PACKED_QKV_SPLIT_HALF>(
+      qkv_bf16, nullptr, out_bf16, ws, 1, tokens, kv_tokens, num_heads,
+      num_heads, stream, q_norm, rope_cos, rope_sin, norm_eps);
 }
 
 } // namespace sm80

@@ -390,9 +390,18 @@ gpu::DeviceBuffer<__nv_bfloat16> Encoder::encode_nvfp4_streaming_embeds(
   std::array<gpu::DeviceBuffer<std::uint8_t>, 2> gpu_slots{
       gpu::DeviceBuffer<std::uint8_t>(dev_, off.total_bytes),
       gpu::DeviceBuffer<std::uint8_t>(dev_, off.total_bytes)};
-  std::array<gpu::PinnedBuffer<std::byte>, 2> pinned_slots{
-      gpu::PinnedBuffer<std::byte>(off.total_bytes),
-      gpu::PinnedBuffer<std::byte>(off.total_bytes)};
+  constexpr std::size_t kDmaSlots = 4;
+  constexpr std::size_t kDmaChunkBytes = 8U * 1024U * 1024U;
+  std::array<gpu::PinnedBuffer<std::byte>, kDmaSlots> dma_ring{
+      gpu::PinnedBuffer<std::byte>(kDmaChunkBytes),
+      gpu::PinnedBuffer<std::byte>(kDmaChunkBytes),
+      gpu::PinnedBuffer<std::byte>(kDmaChunkBytes),
+      gpu::PinnedBuffer<std::byte>(kDmaChunkBytes)};
+  std::array<gpu::Event, kDmaSlots> dma_done{
+      gpu::Event(dev_), gpu::Event(dev_), gpu::Event(dev_), gpu::Event(dev_)};
+  std::array<bool, kDmaSlots> dma_busy{false, false, false, false};
+  std::size_t dma_cursor = 0;
+
   std::array<gpu::Event, 2> h2d_done{gpu::Event(dev_), gpu::Event(dev_)};
   std::array<gpu::Event, 2> compute_done{gpu::Event(dev_), gpu::Event(dev_)};
   std::array<std::array<float, 7>, 2> slot_scale2{};
@@ -400,39 +409,70 @@ gpu::DeviceBuffer<__nv_bfloat16> Encoder::encode_nvfp4_streaming_embeds(
   std::array<bool, 2> slot_used{false, false};
 
   auto stage_layer = [&](int layer_idx, int s) {
+    cudaStream_t cs = copy_stream.get();
     if (slot_used[s]) {
-      // Wait for previous compute on slot `s` before overwriting pinned/GPU buffer.
-      compute_done[s].synchronize();
+      // Order next H2D into gpu_slots[s] after previous compute on slot `s`
+      // without stalling the host thread.
+      gpu::check_cuda(cudaStreamWaitEvent(cs, compute_done[s].get(), 0),
+                      "Wait Qwen3-VL-32B compute before staging slot");
     }
-    const std::string p = "model.layers." + std::to_string(layer_idx);
-    std::byte *dst = pinned_slots[s].data();
-    auto copy_tensor = [&](const std::string &key, std::size_t byte_off) {
-      const std::size_t nb = st_.meta(key).nbytes;
-      st_.read_into(key, dst + byte_off, nb);
+    auto acquire_ring = [&]() -> std::size_t {
+      const std::size_t r = dma_cursor;
+      if (dma_busy[r]) {
+        dma_done[r].synchronize();
+      }
+      dma_cursor = (r + 1U) % kDmaSlots;
+      return r;
     };
-    copy_tensor(p + ".input_layernorm.weight", off.input_ln);
-    copy_tensor(p + ".post_attention_layernorm.weight", off.post_attn_ln);
-    copy_tensor(p + ".self_attn.q_norm.weight", off.q_norm);
-    copy_tensor(p + ".self_attn.k_norm.weight", off.k_norm);
+    auto submit_ring = [&](std::size_t r, std::size_t dst_off,
+                           std::size_t nbytes) {
+      gpu::check_cuda(
+          cudaMemcpyAsync(gpu_slots[s].data() + dst_off, dma_ring[r].data(),
+                          nbytes, cudaMemcpyHostToDevice, cs),
+          "Async H2D Qwen3-VL-32B chunk");
+      dma_done[r].record(cs);
+      dma_busy[r] = true;
+    };
+    auto stream_tensor = [&](const std::string &key, std::size_t dst_off) {
+      const std::size_t nb = st_.meta(key).nbytes;
+      std::size_t pos = 0;
+      while (pos < nb) {
+        const std::size_t chunk = std::min(kDmaChunkBytes, nb - pos);
+        const std::size_t r = acquire_ring();
+        st_.read_slice_into(key, pos, dma_ring[r].data(), chunk);
+        submit_ring(r, dst_off + pos, chunk);
+        pos += chunk;
+      }
+    };
+
+    const std::string p = "model.layers." + std::to_string(layer_idx);
+    // Coalesce the 4 small norm vectors [0 .. off.w_off[0]) into one DMA chunk.
+    {
+      const std::size_t r = acquire_ring();
+      std::byte *hdr = dma_ring[r].data();
+      auto read_hdr = [&](const std::string &key, std::size_t byte_off) {
+        st_.read_into(key, hdr + byte_off, st_.meta(key).nbytes);
+      };
+      read_hdr(p + ".input_layernorm.weight", off.input_ln);
+      read_hdr(p + ".post_attention_layernorm.weight", off.post_attn_ln);
+      read_hdr(p + ".self_attn.q_norm.weight", off.q_norm);
+      read_hdr(p + ".self_attn.k_norm.weight", off.k_norm);
+      submit_ring(r, 0, off.w_off[0]);
+    }
     for (std::size_t j = 0; j < 7; ++j) {
       const std::string base = p + proj_defs[j].suffix;
-      copy_tensor(base + ".weight", off.w_off[j]);
-      copy_tensor(base + ".weight_scale", off.s_off[j]);
+      stream_tensor(base + ".weight", off.w_off[j]);
+      stream_tensor(base + ".weight_scale", off.s_off[j]);
       slot_scale2[s][j] = st_.read_scalar_f32(base + ".weight_scale_2");
       const std::string pre_key = base + ".pre_quant_scale";
       if (proj_defs[j].has_pre_scale && st_.has(pre_key)) {
-        copy_tensor(pre_key, off.pre_off[j]);
+        stream_tensor(pre_key, off.pre_off[j]);
         slot_has_pre[s][j] = true;
       } else {
         slot_has_pre[s][j] = false;
       }
     }
-    gpu::check_cuda(
-        cudaMemcpyAsync(gpu_slots[s].data(), pinned_slots[s].data(),
-                        off.total_bytes, cudaMemcpyHostToDevice,
-                        copy_stream.get()),
-        "Async H2D Qwen3-VL-32B layer");
-    h2d_done[s].record(copy_stream.get());
+    h2d_done[s].record(cs);
     slot_used[s] = true;
   };
 
@@ -503,9 +543,6 @@ gpu::DeviceBuffer<__nv_bfloat16> Encoder::encode_nvfp4_streaming_embeds(
 
     gpu::check_cuda(cudaStreamWaitEvent(stream, h2d_done[cur_s].get(), 0),
                     "Wait Qwen3-VL-32B layer H2D");
-    if (i + 1 < cfg_.num_layers_to_run) {
-      stage_layer(i + 1, nxt_s);
-    }
 
     const std::uint8_t *base = gpu_slots[cur_s].data();
     const auto *input_ln =
@@ -556,6 +593,11 @@ gpu::DeviceBuffer<__nv_bfloat16> Encoder::encode_nvfp4_streaming_embeds(
     }
 
     compute_done[cur_s].record(stream);
+    // Stage layer i+1 AFTER queuing layer i compute so pread + chunked H2D
+    // overlap completely with layer i GPU execution.
+    if (i + 1 < cfg_.num_layers_to_run) {
+      stage_layer(i + 1, nxt_s);
+    }
   }
 
   if (next_tap < num_taps && cfg_.tap_layers[next_tap] == cfg_.num_layers_to_run) {

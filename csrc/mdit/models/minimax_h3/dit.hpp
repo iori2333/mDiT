@@ -176,6 +176,11 @@ public:
                     DiTWorkspace &ws, float *video_vel_out_f32,
                     float *audio_vel_out_f32);
 
+  // Release trailing resident blocks (if needed) so at least `min_free_bytes`
+  // of GPU VRAM are available for a transient stage (e.g. LatentUpscaler or a
+  // larger Pass-2 workspace) without unloading the entire DiT.
+  void ensure_free_vram(std::size_t min_free_bytes);
+
   const DiTConfig &config() const { return cfg_; }
   int resident_blocks() const { return resident_blocks_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
@@ -269,6 +274,37 @@ private:
   gpu::DeviceBuffer<float> final_audio_w_;        // [32, 5376]
   gpu::DeviceBuffer<float> final_audio_b_;        // [32]
 
+  // 4-slot x 8 MiB chunked pinned DMA ring (32 MiB host RAM vs 154 MiB single
+  // bounce buffer) so SafeTensors `pread` overlaps with PCIe H2D DMA.
+  struct PinnedDmaRing {
+    static constexpr std::size_t kSlots = 4;
+    static constexpr std::size_t kChunkBytes = 8ULL * 1024ULL * 1024ULL;
+    std::array<gpu::PinnedBuffer<std::byte>, kSlots> bufs;
+    std::array<std::unique_ptr<gpu::Event>, kSlots> done;
+    std::array<bool, kSlots> busy{false, false, false, false};
+    std::size_t cursor = 0;
+
+    ~PinnedDmaRing() {
+      for (std::size_t i = 0; i < kSlots; ++i) {
+        if (busy[i] && done[i]) {
+          cudaEventSynchronize(done[i]->get());
+        }
+      }
+    }
+
+    void ensure_init(DeviceId dev) {
+      if (bufs[0].size() >= kChunkBytes) {
+        return;
+      }
+      for (std::size_t i = 0; i < kSlots; ++i) {
+        bufs[i] = gpu::PinnedBuffer<std::byte>(kChunkBytes);
+        done[i] = std::make_unique<gpu::Event>(dev);
+        busy[i] = false;
+      }
+      cursor = 0;
+    }
+  };
+
   // Hybrid residency: blocks [0..resident_blocks_) live permanently on GPU;
   // blocks [resident_blocks_..num_layers) stream via 2 pre-allocated ping-pong slots.
   int resident_blocks_ = 0;
@@ -279,7 +315,7 @@ private:
   std::array<bool, 2> slot_in_use_{false, false};
   std::array<BlockWeights, 2> stream_slots_;
   bool stream_slots_allocated_ = false;
-  gpu::PinnedBuffer<std::byte> stream_pinned_; // single reusable ~154 MiB DMA bounce buffer
+  PinnedDmaRing stream_pinned_;
   std::size_t per_block_bytes_ = 0;
   std::size_t total_weight_bytes_ = 0;
 };

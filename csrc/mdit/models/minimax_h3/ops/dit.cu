@@ -79,6 +79,89 @@ __global__ void final_adaln_proj_kernel(const __half *__restrict__ w_f16,
   }
 }
 
+__global__ void rmsnorm_adaln_3seg_vec8_kernel(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ norm_w,
+    const __nv_bfloat16 *__restrict__ mod_5seg,
+    __nv_bfloat16 *__restrict__ out, int rows, int hidden, float eps, int seg1,
+    int seg2, int sub_offset, int row_offset,
+    const std::uint8_t *__restrict__ row_mod_ids) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= rows) {
+    return;
+  }
+  const int g = row_offset + r;
+  const int seg = (row_mod_ids != nullptr)
+                      ? static_cast<int>(row_mod_ids[g])
+                      : ((g < seg1) ? 0 : (g < seg2 ? 1 : 2));
+  const int hidden_v8 = hidden >> 3;
+  const std::size_t mod_stride = static_cast<std::size_t>(6) * hidden;
+  const uint4 *shift_v8 = reinterpret_cast<const uint4 *>(
+      mod_5seg + static_cast<std::size_t>(seg) * mod_stride + sub_offset);
+  const uint4 *scale_v8 = shift_v8 + hidden_v8;
+  const uint4 *nw_v8 = reinterpret_cast<const uint4 *>(norm_w);
+  const uint4 *x_v8 =
+      reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(r) * hidden);
+  uint4 *o_v8 =
+      reinterpret_cast<uint4 *>(out + static_cast<std::size_t>(r) * hidden);
+
+  auto sum_sq_u4 = [](uint4 v) -> float {
+    const float2 a =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&v.x));
+    const float2 b =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&v.y));
+    const float2 c =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&v.z));
+    const float2 d =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&v.w));
+    return (a.x * a.x + a.y * a.y) + (b.x * b.x + b.y * b.y) +
+           (c.x * c.x + c.y * c.y) + (d.x * d.x + d.y * d.y);
+  };
+
+  float sum_sq = 0.0F;
+  for (int c = threadIdx.x; c < hidden_v8; c += THREADS) {
+    sum_sq += sum_sq_u4(x_v8[c]);
+  }
+  using BlockReduce = cub::BlockReduce<float, THREADS>;
+  __shared__ BlockReduce::TempStorage temp;
+  const float total_sq = BlockReduce(temp).Sum(sum_sq);
+  __shared__ float inv_rms;
+  if (threadIdx.x == 0) {
+    inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + eps);
+  }
+  __syncthreads();
+  const float r_inv = inv_rms;
+
+  auto mod_pair = [&](std::uint32_t xv, std::uint32_t wv, std::uint32_t scv,
+                      std::uint32_t shv) -> std::uint32_t {
+    const float2 xf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xv));
+    const float2 wf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wv));
+    const float2 scf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&scv));
+    const float2 shf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&shv));
+    const float m0 = (xf.x * r_inv * wf.x) * (1.0F + scf.x) + shf.x;
+    const float m1 = (xf.y * r_inv * wf.y) * (1.0F + scf.y) + shf.y;
+    const __nv_bfloat162 out_p = __floats2bfloat162_rn(m0, m1);
+    return *reinterpret_cast<const std::uint32_t *>(&out_p);
+  };
+
+  for (int c = threadIdx.x; c < hidden_v8; c += THREADS) {
+    const uint4 xv = x_v8[c];
+    const uint4 wv = nw_v8[c];
+    const uint4 scv = scale_v8[c];
+    const uint4 shv = shift_v8[c];
+    uint4 ov;
+    ov.x = mod_pair(xv.x, wv.x, scv.x, shv.x);
+    ov.y = mod_pair(xv.y, wv.y, scv.y, shv.y);
+    ov.z = mod_pair(xv.z, wv.z, scv.z, shv.z);
+    ov.w = mod_pair(xv.w, wv.w, scv.w, shv.w);
+    o_v8[c] = ov;
+  }
+}
+
 __global__ void rmsnorm_adaln_3seg_kernel(
     const __nv_bfloat16 *__restrict__ x,
     const __nv_bfloat16 *__restrict__ norm_w,
@@ -122,6 +205,53 @@ __global__ void rmsnorm_adaln_3seg_kernel(
     const float m = n * (1.0F + __bfloat162float(scale[c])) +
                     __bfloat162float(shift[c]);
     o_row[c] = __float2bfloat16(m);
+  }
+}
+
+__global__ void gated_residual_3seg_vec8_kernel(
+    __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ res,
+    const __nv_bfloat16 *__restrict__ mod_5seg, int rows, int hidden, int seg1,
+    int seg2, int gate_offset, int row_offset,
+    const std::uint8_t *__restrict__ row_mod_ids) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= rows) {
+    return;
+  }
+  const int g = row_offset + r;
+  const int seg = (row_mod_ids != nullptr)
+                      ? static_cast<int>(row_mod_ids[g])
+                      : ((g < seg1) ? 0 : (g < seg2 ? 1 : 2));
+  const int hidden_v8 = hidden >> 3;
+  const uint4 *gate_v8 = reinterpret_cast<const uint4 *>(
+      mod_5seg + static_cast<std::size_t>(seg) * (6 * hidden) + gate_offset);
+  uint4 *x_v8 =
+      reinterpret_cast<uint4 *>(x + static_cast<std::size_t>(r) * hidden);
+  const uint4 *res_v8 = reinterpret_cast<const uint4 *>(
+      res + static_cast<std::size_t>(r) * hidden);
+
+  auto add_pair = [](std::uint32_t xv, std::uint32_t rv,
+                     std::uint32_t gv) -> std::uint32_t {
+    const float2 xf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xv));
+    const float2 rf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&rv));
+    const float2 gf =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gv));
+    const __nv_bfloat162 out_p =
+        __floats2bfloat162_rn(xf.x + rf.x * gf.x, xf.y + rf.y * gf.y);
+    return *reinterpret_cast<const std::uint32_t *>(&out_p);
+  };
+
+  for (int c = threadIdx.x; c < hidden_v8; c += THREADS) {
+    const uint4 xv = x_v8[c];
+    const uint4 rv = res_v8[c];
+    const uint4 gv = gate_v8[c];
+    uint4 ov;
+    ov.x = add_pair(xv.x, rv.x, gv.x);
+    ov.y = add_pair(xv.y, rv.y, gv.y);
+    ov.z = add_pair(xv.z, rv.z, gv.z);
+    ov.w = add_pair(xv.w, rv.w, gv.w);
+    x_v8[c] = ov;
   }
 }
 
@@ -500,6 +630,13 @@ void rmsnorm_adaln_3seg(
   if (rows <= 0) {
     return;
   }
+  if ((hidden & 7) == 0 && (sub_offset & 7) == 0) {
+    rmsnorm_adaln_3seg_vec8_kernel<<<rows, THREADS, 0, stream>>>(
+        x_bf16, norm_w, mod_5seg, out_bf16, rows, hidden, eps, seg1, seg2,
+        sub_offset, row_offset, row_mod_ids);
+    check_cuda(cudaGetLastError(), "Launch rmsnorm_adaln_3seg_vec8_kernel");
+    return;
+  }
   rmsnorm_adaln_3seg_kernel<<<rows, THREADS, 0, stream>>>(
       x_bf16, norm_w, mod_5seg, out_bf16, rows, hidden, eps, seg1, seg2,
       sub_offset, row_offset, row_mod_ids);
@@ -512,6 +649,13 @@ void gated_residual_add_3seg(
     int rows, int hidden, int seg1, int seg2, int gate_offset, int row_offset,
     const std::uint8_t *row_mod_ids) {
   if (rows <= 0) {
+    return;
+  }
+  if ((hidden & 7) == 0 && (gate_offset & 7) == 0) {
+    gated_residual_3seg_vec8_kernel<<<rows, THREADS, 0, stream>>>(
+        x_bf16, residual_bf16, mod_5seg, rows, hidden, seg1, seg2, gate_offset,
+        row_offset, row_mod_ids);
+    check_cuda(cudaGetLastError(), "Launch gated_residual_3seg_vec8_kernel");
     return;
   }
   const std::size_t total =

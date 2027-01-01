@@ -551,9 +551,12 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
 
   const double p1_end_frac = do_pass2 ? 0.50 : (do_upscale ? 0.76 : 0.80);
 
+  // Keep `local_dit` alive across the lightweight 3D Latent Upscaler (~1.1 GB)
+  // when Pass-2 refine is enabled so stage_partitioned does not unload and
+  // re-read ~16 GB of resident DiT blocks from disk between Pass-1 and Pass-2.
+  std::unique_ptr<models::minimax_h3::DiT> local_dit;
   {
     NvtxScope s2_nvtx("Stage2::DiT::Pass1");
-    std::unique_ptr<models::minimax_h3::DiT> local_dit;
     models::minimax_h3::DiT *dit_ptr = dit_.get();
     if (dit_ptr == nullptr) {
       const auto t_load0 = Clock::now();
@@ -651,7 +654,11 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     }
     result.timings.denoise_ms = elapsed_ms(t_den0, Clock::now());
   }
-  // Pass-1 local_dit, cond, ws, latents freed here!
+  // Pass-1 cond, ws, and latents are freed here. Release `local_dit` now unless
+  // Pass-2 refine will immediately reuse it after the ~1.1 GB 3D upscaler.
+  if (!do_pass2) {
+    local_dit.reset();
+  }
   check_cancel(stream_, is_cancelled, "after pass1 denoise");
 
   // ---------------------------------------------------------------------------
@@ -659,6 +666,9 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
   // ---------------------------------------------------------------------------
   if (do_upscale) {
     NvtxScope s25_nvtx("Stage2_5::LatentUpscaler");
+    if (auto *dit_alive = dit_ ? dit_.get() : local_dit.get()) {
+      dit_alive->ensure_free_vram(1536ULL * 1024ULL * 1024ULL);
+    }
     emit_progress(on_progress, "latent_upscale", 0, batch_size, 0.0, t_total0,
                   p1_end_frac + 0.01, 0, batch_size);
     const auto t_load0 = Clock::now();
@@ -707,8 +717,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     emit_progress(on_progress, "refine", 0, pass2_steps, 0.0, t_total0, 0.55,
                   0, batch_size);
 
-    std::unique_ptr<models::minimax_h3::DiT> local_dit;
-    models::minimax_h3::DiT *dit_ptr = dit_.get();
+    models::minimax_h3::DiT *dit_ptr = dit_ ? dit_.get() : local_dit.get();
     if (dit_ptr == nullptr) {
       const auto t_load0 = Clock::now();
       local_dit = std::make_unique<models::minimax_h3::DiT>(
@@ -717,6 +726,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
       result.timings.load_dit_ms += elapsed_ms(t_load0, Clock::now());
     }
 
+    const auto t_cond2 = Clock::now();
     gpu::DeviceBuffer<__nv_bfloat16> qwen_p2;
     if (!has_visual_qwen) {
       if (!prompt_cache_.try_fetch(prompt_key, dev_, stream_.get(), qwen_p2)) {
@@ -743,6 +753,7 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
         blas_.get(), stream_.get(), eff_txt_len, lat_t, final_lat_h,
         final_lat_w, audio_t, cond.cond_tokens);
     stream_.synchronize();
+    result.timings.prepare_cond_ms += elapsed_ms(t_cond2, Clock::now());
     result.timings.dit_resident_blocks = dit_ptr->resident_blocks();
 
     gpu::DeviceBuffer<float> video_lat(dev_, final_video_elems);
@@ -834,6 +845,8 @@ T2VResult T2VRecipe::generate(const T2VRequest &req,
     }
     result.timings.pass2_denoise_ms = elapsed_ms(t_p20, Clock::now());
   }
+  // Free transient DiT weights before Stage 3 (Video VAE) in stage_partitioned mode.
+  local_dit.reset();
   check_cancel(stream_, is_cancelled, "after pass2 refine");
 
   // ---------------------------------------------------------------------------

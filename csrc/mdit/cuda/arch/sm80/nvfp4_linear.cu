@@ -594,9 +594,11 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
     bias1_1 = __bfloat162float(__high2bfloat16(bv1));
   }
 
-  // Stage coalesced 16B STG.E.128 writeback through dead 48 KiB s_a.
+  // Stage coalesced 16B LDG/STG.E.128 writeback through dead 48/64 KiB s_a.
+  // NOTE: FULL_M only guarantees A (`x_i8`) is padded to 128 rows; neither
+  // `x_row_scales` nor output `y` is padded, so epilogue ALWAYS guards `gr < rows`.
   __syncthreads();
-  if constexpr (!ACCUMULATE) {
+  {
     constexpr int EP_STRIDE = 136; // +8 BF16 (+16B) eliminates bank conflicts
     auto *s_out = reinterpret_cast<__nv_bfloat16(*)[EP_STRIDE]>(s_a);
     float *s_rs = reinterpret_cast<float *>(
@@ -605,94 +607,78 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_kernel(
       const int gr = ep_bm + tid;
       s_rs[tid] = (gr < rows) ? x_row_scales[gr] : 0.0F;
     }
+    if constexpr (ACCUMULATE) {
+      const int r_base = tid >> 4;
+      const int c_v8 = tid & 15;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        const int lr = r_base + p * 16;
+        const int gr = ep_bm + lr;
+        if (gr < rows) {
+          *reinterpret_cast<uint4 *>(&s_out[lr][c_v8 * 8]) =
+              *reinterpret_cast<const uint4 *>(
+                  y + static_cast<std::size_t>(gr) * out_features + ep_bn +
+                  c_v8 * 8);
+        }
+      }
+    }
     __syncthreads();
+    auto emit_pair = [&](int lr, int lc, float v0, float v1) {
+      if constexpr (ACCUMULATE) {
+        const float2 prev = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&s_out[lr][lc]));
+        v0 += prev.x;
+        v1 += prev.y;
+      }
+      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr][lc]) =
+          __floats2bfloat162_rn(v0, v1);
+    };
 #pragma unroll
     for (int mt = 0; mt < 8; ++mt) {
       const int lr0 = mt * 16 + group_in_warp;
       const int lr1 = lr0 + 8;
       const float rs0 = s_rs[lr0];
+      emit_pair(lr0, lc0,
+                HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
+                         : (acc[mt][0][0] * rs0),
+                HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
+                         : (acc[mt][0][1] * rs0));
+      emit_pair(lr0, lc1,
+                HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
+                         : (acc[mt][1][0] * rs0),
+                HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
+                         : (acc[mt][1][1] * rs0));
       const float rs1 = s_rs[lr1];
-      const float y00 = HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
-                                 : (acc[mt][0][0] * rs0);
-      const float y01 = HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
-                                 : (acc[mt][0][1] * rs0);
-      const float y10 = HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
-                                 : (acc[mt][1][0] * rs0);
-      const float y11 = HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
-                                 : (acc[mt][1][1] * rs0);
-      const float y02 = HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
-                                 : (acc[mt][0][2] * rs1);
-      const float y03 = HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
-                                 : (acc[mt][0][3] * rs1);
-      const float y12 = HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
-                                 : (acc[mt][1][2] * rs1);
-      const float y13 = HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
-                                 : (acc[mt][1][3] * rs1);
-      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc0]) =
-          __floats2bfloat162_rn(y00, y01);
-      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr0][lc1]) =
-          __floats2bfloat162_rn(y10, y11);
-      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc0]) =
-          __floats2bfloat162_rn(y02, y03);
-      *reinterpret_cast<__nv_bfloat162 *>(&s_out[lr1][lc1]) =
-          __floats2bfloat162_rn(y12, y13);
+      emit_pair(lr1, lc0,
+                HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
+                         : (acc[mt][0][2] * rs1),
+                HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
+                         : (acc[mt][0][3] * rs1));
+      emit_pair(lr1, lc1,
+                HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
+                         : (acc[mt][1][2] * rs1),
+                HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
+                         : (acc[mt][1][3] * rs1));
     }
     __syncthreads();
-    const int r_base = tid >> 4;
-    const int c_v8 = tid & 15;
+    {
+      int st_cta = static_cast<int>(blockIdx.x);
+      asm volatile("" : "+r"(st_cta) :: "memory");
+      int st_bm = 0;
+      int st_bn = 0;
+      compute_cta_tile_bn128<CTA_GROUP_M>(st_cta, rows, out_features, st_bm,
+                                          st_bn);
+      const int r_base = tid >> 4;
+      const int c_v8 = tid & 15;
 #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-      const int lr = r_base + p * 16;
-      const int gr = ep_bm + lr;
-      if (FULL_M || gr < rows) {
-        *reinterpret_cast<uint4 *>(
-            y + static_cast<std::size_t>(gr) * out_features + ep_bn +
-            c_v8 * 8) = *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
-      }
-    }
-  } else {
-    // Direct FP32-exact BF162 RMW epilogue keeps ACCUMULATE strictly 0 spills.
-    const int col0 = ep_bn + lc0;
-    const int col1 = ep_bn + lc1;
-#pragma unroll
-    for (int mt = 0; mt < 8; ++mt) {
-      const int r0 = ep_bm + mt * 16 + group_in_warp;
-      const int r1 = r0 + 8;
-      if (FULL_M || r0 < rows) {
-        const float rs0 = x_row_scales[r0];
-        __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
-        float y00 = HAS_BIAS ? __fmaf_rn(acc[mt][0][0], rs0, bias0_0)
-                             : (acc[mt][0][0] * rs0);
-        float y01 = HAS_BIAS ? __fmaf_rn(acc[mt][0][1], rs0, bias0_1)
-                             : (acc[mt][0][1] * rs0);
-        float y10 = HAS_BIAS ? __fmaf_rn(acc[mt][1][0], rs0, bias1_0)
-                             : (acc[mt][1][0] * rs0);
-        float y11 = HAS_BIAS ? __fmaf_rn(acc[mt][1][1], rs0, bias1_1)
-                             : (acc[mt][1][1] * rs0);
-        auto *dst00 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0);
-        const float2 p0 = __bfloat1622float2(*dst00);
-        *dst00 = __floats2bfloat162_rn(y00 + p0.x, y01 + p0.y);
-        auto *dst01 = reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1);
-        const float2 p1 = __bfloat1622float2(*dst01);
-        *dst01 = __floats2bfloat162_rn(y10 + p1.x, y11 + p1.y);
-      }
-      if (FULL_M || r1 < rows) {
-        const float rs1 = x_row_scales[r1];
-        __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
-        float y02 = HAS_BIAS ? __fmaf_rn(acc[mt][0][2], rs1, bias0_0)
-                             : (acc[mt][0][2] * rs1);
-        float y03 = HAS_BIAS ? __fmaf_rn(acc[mt][0][3], rs1, bias0_1)
-                             : (acc[mt][0][3] * rs1);
-        float y12 = HAS_BIAS ? __fmaf_rn(acc[mt][1][2], rs1, bias1_0)
-                             : (acc[mt][1][2] * rs1);
-        float y13 = HAS_BIAS ? __fmaf_rn(acc[mt][1][3], rs1, bias1_1)
-                             : (acc[mt][1][3] * rs1);
-        auto *dst10 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0);
-        const float2 p0 = __bfloat1622float2(*dst10);
-        *dst10 = __floats2bfloat162_rn(y02 + p0.x, y03 + p0.y);
-        auto *dst11 = reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1);
-        const float2 p1 = __bfloat1622float2(*dst11);
-        *dst11 = __floats2bfloat162_rn(y12 + p1.x, y13 + p1.y);
+      for (int p = 0; p < 8; ++p) {
+        const int lr = r_base + p * 16;
+        const int gr = st_bm + lr;
+        if (gr < rows) {
+          *reinterpret_cast<uint4 *>(
+              y + static_cast<std::size_t>(gr) * out_features + st_bn +
+              c_v8 * 8) = *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
+        }
       }
     }
   }
@@ -1004,17 +990,30 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
 
     if (phase == 0) {
       __syncthreads();
-      const int group_in_warp = (static_cast<int>(threadIdx.x) & 31) >> 2;
+      int ph_ep = static_cast<int>(blockIdx.x);
+      asm volatile("" : "+r"(ph_ep) :: "memory");
+      int sc_bm = 0;
+      int sc_bn = 0;
+      compute_cta_tile_bn128<CTA_GROUP_M>(ph_ep, rows, out_features, sc_bm,
+                                          sc_bn);
+      auto *s_ratio = reinterpret_cast<float *>(s_a);
+      const int tid_sc = static_cast<int>(threadIdx.x);
+      if (tid_sc < 128) {
+        const int gr = sc_bm + tid_sc;
+        float ratio = 0.0F;
+        if (gr < rows) {
+          const float xs = x_row_scales[gr];
+          const float hs = h_row_scales[gr];
+          ratio = (xs > 1.0e-30F) ? (hs / xs) : 0.0F;
+        }
+        s_ratio[tid_sc] = ratio;
+      }
+      __syncthreads();
+      const int group_in_warp = (tid_sc & 31) >> 2;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt) {
-        const int r0 = block_m + mt * 16 + group_in_warp;
-        const int r1 = r0 + 8;
-        const float xs0 = (r0 < rows) ? x_row_scales[r0] : 1.0F;
-        const float xs1 = (r1 < rows) ? x_row_scales[r1] : 1.0F;
-        const float hs0 = (r0 < rows) ? h_row_scales[r0] : 0.0F;
-        const float hs1 = (r1 < rows) ? h_row_scales[r1] : 0.0F;
-        const float s0 = (xs0 > 1.0e-30F) ? (hs0 / xs0) : 0.0F;
-        const float s1 = (xs1 > 1.0e-30F) ? (hs1 / xs1) : 0.0F;
+        const float s0 = s_ratio[mt * 16 + group_in_warp];
+        const float s1 = s_ratio[mt * 16 + group_in_warp + 8];
         acc[mt][0][0] *= s0;
         acc[mt][0][1] *= s0;
         acc[mt][0][2] *= s1;
@@ -1024,6 +1023,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
         acc[mt][1][2] *= s1;
         acc[mt][1][3] *= s1;
       }
+      __syncthreads();
     }
   }
 
@@ -1040,14 +1040,17 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
   const int lc0 = warp_n * 16 + thread_in_group * 2;
   const int lc1 = lc0 + 8;
 
-  if constexpr (FULL_M) {
+  // Unified coalesced 16B writeback through s_a (always guards `gr < rows`
+  // since `x_row_scales` and `y` are unpadded even when `FULL_M` is true).
+  {
     __syncthreads();
     constexpr int EP_STRIDE = 136;
     auto *s_out = reinterpret_cast<__nv_bfloat16(*)[EP_STRIDE]>(s_a);
     float *s_rs = reinterpret_cast<float *>(
         reinterpret_cast<char *>(s_a) + 128 * EP_STRIDE * sizeof(__nv_bfloat16));
     if (tid < 128) {
-      s_rs[tid] = x_row_scales[ep_bm + tid];
+      const int gr = ep_bm + tid;
+      s_rs[tid] = (gr < rows) ? x_row_scales[gr] : 0.0F;
     }
     __syncthreads();
 #pragma unroll
@@ -1072,32 +1075,10 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a8_bk128_lora_kernel(
     for (int p = 0; p < 8; ++p) {
       const int lr = r_base + p * 16;
       const int gr = ep_bm + lr;
-      *reinterpret_cast<uint4 *>(
-          y + static_cast<std::size_t>(gr) * out_features + ep_bn + c_v8 * 8) =
-          *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
-    }
-  } else {
-    const int col0 = ep_bn + lc0;
-    const int col1 = ep_bn + lc1;
-#pragma unroll
-    for (int mt = 0; mt < 8; ++mt) {
-      const int r0 = ep_bm + mt * 16 + group_in_warp;
-      const int r1 = r0 + 8;
-      if (r0 < rows) {
-        const float rs0 = x_row_scales[r0];
-        __nv_bfloat16 *row_y0 = y + static_cast<std::size_t>(r0) * out_features;
-        *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col0) =
-            __floats2bfloat162_rn(acc[mt][0][0] * rs0, acc[mt][0][1] * rs0);
-        *reinterpret_cast<__nv_bfloat162 *>(row_y0 + col1) =
-            __floats2bfloat162_rn(acc[mt][1][0] * rs0, acc[mt][1][1] * rs0);
-      }
-      if (r1 < rows) {
-        const float rs1 = x_row_scales[r1];
-        __nv_bfloat16 *row_y1 = y + static_cast<std::size_t>(r1) * out_features;
-        *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col0) =
-            __floats2bfloat162_rn(acc[mt][0][2] * rs1, acc[mt][0][3] * rs1);
-        *reinterpret_cast<__nv_bfloat162 *>(row_y1 + col1) =
-            __floats2bfloat162_rn(acc[mt][1][2] * rs1, acc[mt][1][3] * rs1);
+      if (gr < rows) {
+        *reinterpret_cast<uint4 *>(
+            y + static_cast<std::size_t>(gr) * out_features + ep_bn +
+            c_v8 * 8) = *reinterpret_cast<const uint4 *>(&s_out[lr][c_v8 * 8]);
       }
     }
   }

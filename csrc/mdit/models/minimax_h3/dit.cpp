@@ -132,36 +132,45 @@ gpu::DeviceBuffer<__half> load_f16_tensor(DeviceId dev, cudaStream_t stream,
   return buf;
 }
 
-void copy_raw_via_pinned(cudaStream_t stream, const SafeTensorsFile &st,
-                         const std::string &key, void *dst_gpu,
-                         std::size_t nbytes,
-                         gpu::PinnedBuffer<std::byte> &pinned) {
+template <typename Ring>
+void copy_raw_via_pinned(DeviceId dev, cudaStream_t stream,
+                         const SafeTensorsFile &st, const std::string &key,
+                         void *dst_gpu, std::size_t nbytes, Ring &ring) {
   if (st.is_mapped()) {
     gpu::check_cuda(cudaMemcpyAsync(dst_gpu, st.data(key).data(), nbytes,
                                     cudaMemcpyHostToDevice, stream),
                     "Upload mapped H3 tensor");
     return;
   }
-  if (pinned.size() < nbytes) {
-    gpu::check_cuda(cudaStreamSynchronize(stream), "Sync before pinned resize");
-    pinned = gpu::PinnedBuffer<std::byte>(nbytes);
-  } else {
-    gpu::check_cuda(cudaStreamSynchronize(stream), "Sync before pinned reuse");
+  ring.ensure_init(dev);
+  auto *dst_bytes = static_cast<std::byte *>(dst_gpu);
+  std::size_t off = 0;
+  while (off < nbytes) {
+    const std::size_t chunk = std::min(Ring::kChunkBytes, nbytes - off);
+    const std::size_t s = ring.cursor;
+    if (ring.busy[s]) {
+      ring.done[s]->synchronize();
+    }
+    st.read_slice_into(key, off, ring.bufs[s].data(), chunk);
+    gpu::check_cuda(cudaMemcpyAsync(dst_bytes + off, ring.bufs[s].data(), chunk,
+                                    cudaMemcpyHostToDevice, stream),
+                    "Pinned DMA ring H3 tensor");
+    ring.done[s]->record(stream);
+    ring.busy[s] = true;
+    ring.cursor = (s + 1U) % Ring::kSlots;
+    off += chunk;
   }
-  st.read_into(key, pinned.data(), nbytes);
-  gpu::check_cuda(cudaMemcpyAsync(dst_gpu, pinned.data(), nbytes,
-                                  cudaMemcpyHostToDevice, stream),
-                  "Pinned DMA H3 tensor");
 }
 
-void copy_bf16_tensor_into(cudaStream_t stream, const SafeTensorsFile &st,
-                           const std::string &key, __nv_bfloat16 *dst,
-                           std::size_t expected_elems,
-                           gpu::PinnedBuffer<std::byte> &pinned) {
+template <typename Ring>
+void copy_bf16_tensor_into(DeviceId dev, cudaStream_t stream,
+                           const SafeTensorsFile &st, const std::string &key,
+                           __nv_bfloat16 *dst, std::size_t expected_elems,
+                           Ring &ring) {
   const TensorMeta &tm = st.meta(key);
   if (tm.dtype == TensorDType::BF16) {
-    copy_raw_via_pinned(stream, st, key, dst,
-                        expected_elems * sizeof(__nv_bfloat16), pinned);
+    copy_raw_via_pinned(dev, stream, st, key, dst,
+                        expected_elems * sizeof(__nv_bfloat16), ring);
   } else {
     const auto u16 = read_tensor_as_half_u16(st, key, gpu::HalfDType::BF16);
     gpu::check_cuda(cudaMemcpyAsync(dst, u16.data(),
@@ -172,14 +181,14 @@ void copy_bf16_tensor_into(cudaStream_t stream, const SafeTensorsFile &st,
   }
 }
 
-void copy_f16_tensor_into(cudaStream_t stream, const SafeTensorsFile &st,
-                          const std::string &key, __half *dst,
-                          std::size_t expected_elems,
-                          gpu::PinnedBuffer<std::byte> &pinned) {
+template <typename Ring>
+void copy_f16_tensor_into(DeviceId dev, cudaStream_t stream,
+                          const SafeTensorsFile &st, const std::string &key,
+                          __half *dst, std::size_t expected_elems, Ring &ring) {
   const TensorMeta &tm = st.meta(key);
   if (tm.dtype == TensorDType::F16) {
-    copy_raw_via_pinned(stream, st, key, dst, expected_elems * sizeof(__half),
-                        pinned);
+    copy_raw_via_pinned(dev, stream, st, key, dst,
+                        expected_elems * sizeof(__half), ring);
   } else {
     const auto u16 = read_tensor_as_half_u16(st, key, gpu::HalfDType::FP16);
     gpu::check_cuda(cudaMemcpyAsync(dst, u16.data(),
@@ -331,7 +340,7 @@ DiT::load_i8_linear(cudaStream_t stream, const std::string &prefix) {
   out.weight = gpu::DeviceBuffer<std::int8_t>(dev_, w_elems);
   out.scale = gpu::DeviceBuffer<float>(dev_, static_cast<std::size_t>(out.n));
 
-  copy_raw_via_pinned(stream, st_, wk, out.weight.data(),
+  copy_raw_via_pinned(dev_, stream, st_, wk, out.weight.data(),
                       w_elems * sizeof(std::int8_t), stream_pinned_);
   const TensorMeta &sm = st_.meta(sk);
   if (sm.dtype != TensorDType::F32 ||
@@ -339,7 +348,7 @@ DiT::load_i8_linear(cudaStream_t stream, const std::string &prefix) {
     throw std::runtime_error(
         "DiT expects F32 per-channel weight_scale for " + sk);
   }
-  copy_raw_via_pinned(stream, st_, sk, out.scale.data(),
+  copy_raw_via_pinned(dev_, stream, st_, sk, out.scale.data(),
                       static_cast<std::size_t>(out.n) * sizeof(float),
                       stream_pinned_);
   return out;
@@ -538,32 +547,60 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
   }
 }
 
-void DiT::stage_streamed_block(int block_idx, int slot_idx) {
-  if (slot_in_use_[slot_idx]) {
-    compute_done_[slot_idx]->synchronize();
+void DiT::ensure_free_vram(std::size_t min_free_bytes) {
+  if (resident_blocks_ <= 0) {
+    return;
   }
+  gpu::DeviceGuard guard(dev_);
+#ifdef _WIN32
+  constexpr std::size_t kMargin = 2048ULL * 1024ULL * 1024ULL;
+#else
+  constexpr std::size_t kMargin = 512ULL * 1024ULL * 1024ULL;
+#endif
+  const std::size_t target_free = min_free_bytes + kMargin;
+  std::size_t free_b = 0;
+  std::size_t total_b = 0;
+  gpu::check_cuda(cudaMemGetInfo(&free_b, &total_b),
+                  "Query free VRAM for DiT headroom trim");
+  while (free_b < target_free && resident_blocks_ > 0) {
+    total_weight_bytes_ -= resident_block_weights_.back().allocated_bytes();
+    resident_block_weights_.pop_back();
+    --resident_blocks_;
+    gpu::check_cuda(cudaMemGetInfo(&free_b, &total_b),
+                    "Re-query free VRAM after DiT block trim");
+  }
+}
+
+void DiT::stage_streamed_block(int block_idx, int slot_idx) {
   cudaStream_t cs = copy_stream_->get();
+  if (slot_in_use_[slot_idx]) {
+    // Order next H2D into stream_slots_[slot_idx] after previous compute on
+    // this slot without stalling host pread into the pinned DMA ring.
+    gpu::check_cuda(
+        cudaStreamWaitEvent(cs, compute_done_[slot_idx]->get(), 0),
+        "Wait streamed H3 block compute before staging");
+  }
   BlockWeights &dst = stream_slots_[slot_idx];
   const std::string p = "blocks." + std::to_string(block_idx);
 
-  copy_bf16_tensor_into(cs, st_, p + ".norm1.weight", dst.norm1.data(),
+  copy_bf16_tensor_into(dev_, cs, st_, p + ".norm1.weight", dst.norm1.data(),
                         dst.norm1.size(), stream_pinned_);
-  copy_bf16_tensor_into(cs, st_, p + ".norm2.weight", dst.norm2.data(),
+  copy_bf16_tensor_into(dev_, cs, st_, p + ".norm2.weight", dst.norm2.data(),
                         dst.norm2.size(), stream_pinned_);
-  copy_bf16_tensor_into(cs, st_, p + ".attn.q_norm.weight", dst.q_norm.data(),
-                        dst.q_norm.size(), stream_pinned_);
-  copy_bf16_tensor_into(cs, st_, p + ".attn.k_norm.weight", dst.k_norm.data(),
-                        dst.k_norm.size(), stream_pinned_);
-  copy_f16_tensor_into(cs, st_, p + ".adaln_proj.linear.weight",
+  copy_bf16_tensor_into(dev_, cs, st_, p + ".attn.q_norm.weight",
+                        dst.q_norm.data(), dst.q_norm.size(), stream_pinned_);
+  copy_bf16_tensor_into(dev_, cs, st_, p + ".attn.k_norm.weight",
+                        dst.k_norm.data(), dst.k_norm.size(), stream_pinned_);
+  copy_f16_tensor_into(dev_, cs, st_, p + ".adaln_proj.linear.weight",
                        dst.adaln_w.data(), dst.adaln_w.size(), stream_pinned_);
-  copy_f16_tensor_into(cs, st_, p + ".adaln_proj.linear.bias",
+  copy_f16_tensor_into(dev_, cs, st_, p + ".adaln_proj.linear.bias",
                        dst.adaln_b.data(), dst.adaln_b.size(), stream_pinned_);
 
   auto copy_lin = [&](const std::string &key, Int8ConvRotLinear &lin,
                       std::vector<Bf16LoraPatch> &lora_slots) {
-    copy_raw_via_pinned(cs, st_, key + ".weight", lin.weight.data(),
+    copy_raw_via_pinned(dev_, cs, st_, key + ".weight", lin.weight.data(),
                         lin.weight.bytes(), stream_pinned_);
-    copy_raw_via_pinned(cs, st_, key + ".weight_scale", lin.scale.data(),
+    copy_raw_via_pinned(dev_, cs, st_, key + ".weight_scale", lin.scale.data(),
                         lin.scale.bytes(), stream_pinned_);
 
     for (auto &lp : lora_slots) {
@@ -581,10 +618,10 @@ void DiT::stage_streamed_block(int block_idx, int slot_idx) {
           lp.row_offset = 0;
           lp.out_slice = lin.n;
           lp.scale = e.scale;
-          copy_bf16_tensor_into(cs, *e.file, e.a_key, lp.a.data(),
+          copy_bf16_tensor_into(dev_, cs, *e.file, e.a_key, lp.a.data(),
                                 static_cast<std::size_t>(e.rank) * lin.k,
                                 stream_pinned_);
-          copy_bf16_tensor_into(cs, *e.file, e.b_key, lp.b.data(),
+          copy_bf16_tensor_into(dev_, cs, *e.file, e.b_key, lp.b.data(),
                                 static_cast<std::size_t>(lin.n) * e.rank,
                                 stream_pinned_);
         }
@@ -1145,8 +1182,6 @@ DiTWorkspace DiT::allocate_workspace(
   ws.max_audio_tokens = audio_tokens;
   ws.mlp_chunk_size = mlp_chunk;
 
-  ws.h_buf =
-      gpu::DeviceBuffer<__nv_bfloat16>(dev_, static_cast<std::size_t>(S) * hidden);
   // Compute aliased shared_scratch size: max(attention layout, MLP layout).
   // Using generic flash_attention_d128_qkv(..., SPLIT_HALF) with permuted Q/K
   // heads avoids materializing separate q_buf / k_buf / v_buf (~1.0 GB VRAM
@@ -1163,6 +1198,21 @@ DiTWorkspace DiT::allocate_workspace(
   const std::size_t mlp_total = align256(
       static_cast<std::size_t>(mlp_chunk) * (2 * ffn) * sizeof(__nv_bfloat16));
 
+  // Release trailing resident blocks if a larger Pass-2 workspace needs room
+  // before allocating workspace buffers (prevents OOM when reusing DiT across
+  // Pass-1 -> Pass-2 at higher resolution).
+  const std::size_t est_ws_bytes =
+      static_cast<std::size_t>(S) * hidden * sizeof(__nv_bfloat16) * 2U +
+      std::max(attn_total, mlp_total) +
+      std::max(static_cast<std::size_t>(pad_rows_256(S)) * inner,
+               static_cast<std::size_t>(pad_rows_256(mlp_chunk)) * ffn) +
+      256ULL * 1024ULL * 1024ULL;
+  if (resident_blocks_ > 0) {
+    ensure_free_vram(est_ws_bytes);
+  }
+
+  ws.h_buf =
+      gpu::DeviceBuffer<__nv_bfloat16>(dev_, static_cast<std::size_t>(S) * hidden);
   ws.shared_scratch =
       gpu::DeviceBuffer<std::byte>(dev_, std::max(attn_total, mlp_total));
 

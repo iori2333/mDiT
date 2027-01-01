@@ -38,8 +38,10 @@ __device__ __forceinline__ std::uint8_t quantize_fp4_e2m1_rn(float x) {
 }
 
 __device__ __forceinline__ float dequantize_fp4_e2m1(std::uint8_t code) {
-  constexpr float MAG_LUT[8] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
-  const float mag = MAG_LUT[code & 0x7U];
+  // Single-PRMT register LUT for 2*mag: {0, 1, 2, 3, 4, 6, 8, 12} -> 0 local mem.
+  const unsigned int mag2 =
+      __byte_perm(0x03020100U, 0x0C080604U, static_cast<unsigned int>(code & 7U));
+  const float mag = __uint2float_rn(mag2) * 0.5F;
   return (code & 0x8U) ? -mag : mag;
 }
 
@@ -230,20 +232,31 @@ __global__ void dequantize_comfy_nvfp4_to_bf16_kernel(
       static_cast<std::size_t>(r_mod) * 16U +
       static_cast<std::size_t>(r_grp) * 4U + static_cast<std::size_t>(c_in);
 
-  const float eff_scale = decode_e4m3_scale(src_scales_blocked[scale_off]) * scale_2;
-  const std::uint8_t *in =
-      src_packed_hi_first + block_idx * (NVFP4_BLOCK_SIZE / 2);
-  __nv_bfloat16 *out = dst_bf16 + block_idx * NVFP4_BLOCK_SIZE;
-
-#pragma unroll
-  for (int p = 0; p < NVFP4_BLOCK_SIZE / 2; ++p) {
-    const std::uint8_t byte = in[p];
-    // ComfyUI comfy_kitchen hi_first=True: high nibble is even element, low nibble is odd.
-    out[2 * p + 0] =
-        __float2bfloat16(dequantize_fp4_e2m1((byte >> 4) & 0xFU) * eff_scale);
-    out[2 * p + 1] =
-        __float2bfloat16(dequantize_fp4_e2m1(byte & 0xFU) * eff_scale);
-  }
+  const float eff_scale =
+      decode_e4m3_scale(src_scales_blocked[scale_off]) * scale_2;
+  // Vectorized 8B packed load (16 FP4 elements) -> two 16B BF16 stores.
+  // ComfyUI comfy_kitchen hi_first=True: high nibble is even element, low nibble is odd.
+  const uint2 packed8 =
+      *reinterpret_cast<const uint2 *>(src_packed_hi_first + block_idx * 8U);
+  auto decode_byte_bf162 = [&](std::uint32_t b) -> std::uint32_t {
+    const float v0 = dequantize_fp4_e2m1((b >> 4) & 0xFU) * eff_scale;
+    const float v1 = dequantize_fp4_e2m1(b & 0xFU) * eff_scale;
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(v0, v1);
+    return *reinterpret_cast<const std::uint32_t *>(&pair);
+  };
+  uint4 out_lo;
+  out_lo.x = decode_byte_bf162(packed8.x & 0xFFU);
+  out_lo.y = decode_byte_bf162((packed8.x >> 8) & 0xFFU);
+  out_lo.z = decode_byte_bf162((packed8.x >> 16) & 0xFFU);
+  out_lo.w = decode_byte_bf162((packed8.x >> 24) & 0xFFU);
+  uint4 out_hi;
+  out_hi.x = decode_byte_bf162(packed8.y & 0xFFU);
+  out_hi.y = decode_byte_bf162((packed8.y >> 8) & 0xFFU);
+  out_hi.z = decode_byte_bf162((packed8.y >> 16) & 0xFFU);
+  out_hi.w = decode_byte_bf162((packed8.y >> 24) & 0xFFU);
+  auto *out16 = reinterpret_cast<uint4 *>(dst_bf16 + block_idx * 16U);
+  out16[0] = out_lo;
+  out16[1] = out_hi;
 }
 
 __global__ void mul_rowwise_bf16_kernel(

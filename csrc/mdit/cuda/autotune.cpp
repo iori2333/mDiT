@@ -742,23 +742,33 @@ run_device_autotune(const TuneRequest &req,
         req.quick ? std::vector<int>{1024, 4096, 16384}
                   : std::vector<int>{256, 1024, 4096, 8192, 16384};
     for (int m : ms) {
-      add_int8(m, 16128, 5376, 0U, "minimax_h3 qkv");
-      add_int8(m, 14336, 5376, 0U, "minimax_h3 mlp_up");
+      // Actual MiniMax H3 DiT dims: hidden=5376, inner=7168 (56*128), ffn=14336.
+      add_int8(m, 21504, 5376, 0U, "minimax_h3 qkv");
+      add_int8(m, 28672, 5376, 0U, "minimax_h3 mlp_up");
       add_int8(m, 5376, 14336, 8U, "minimax_h3 mlp_down_3seg");
-      add_int8(m, 5376, 5376, 8U, "minimax_h3 attn_out_3seg");
+      add_int8(m, 5376, 7168, 8U, "minimax_h3 attn_out_3seg");
+      // Default 8-step Turbo LoRA path runs unfused flags=0 for out_proj & fc2.
+      add_int8(m, 5376, 14336, 0U, "minimax_h3 mlp_down_lora");
+      add_int8(m, 5376, 7168, 0U, "minimax_h3 attn_out_lora");
     }
     if (!req.quick) {
-      add_int8(4096, 8192, 2048, 0U, "minimax_h3 sol_vae mlp");
+      // Sol-H3-VAE (hidden=2048, ffn=8192): to_qkv, ff_w1, to_out, ff_w2.
       add_int8(4096, 6144, 2048, 0U, "minimax_h3 sol_vae qkv");
+      add_int8(4096, 16384, 2048, 0U, "minimax_h3 sol_vae mlp_up");
+      add_int8(4096, 2048, 2048, 6U, "minimax_h3 sol_vae attn_out_gate");
+      add_int8(4096, 2048, 8192, 6U, "minimax_h3 sol_vae mlp_down_gate");
     }
   }
   if (want_moss) {
     const std::vector<int> ms = req.quick ? std::vector<int>{1024, 4096}
                                           : std::vector<int>{512, 1024, 4096, 8192};
     for (int m : ms) {
+      // Actual MOSS-Image DiT dims: dim=3072, ffn_dim=8192; o & ffn_down use
+      // fused gated residual (HAS_RESIDUAL|HAS_RES_GATE = flags 6).
       add_int8(m, 9216, 3072, 0U, "moss qkv");
-      add_int8(m, 12288, 3072, 0U, "moss mlp_up");
-      add_int8(m, 3072, 6144, 2U, "moss mlp_down_res");
+      add_int8(m, 3072, 3072, 6U, "moss attn_out_gate");
+      add_int8(m, 16384, 3072, 0U, "moss mlp_up");
+      add_int8(m, 3072, 8192, 6U, "moss mlp_down_gate");
     }
   }
 
@@ -785,15 +795,21 @@ run_device_autotune(const TuneRequest &req,
     const AutotuneOp primary_op =
         (prof.arch >= 120) ? AutotuneOp::NVFP4_W4A4 : AutotuneOp::NVFP4_W4A8_BK128;
     for (int m : ms) {
-      add_nvfp4(primary_op, m, 9216, 3072, "flux3 qkv");
-      add_nvfp4(primary_op, m, 12288, 3072, "flux3 mlp_up");
+      // Actual FLUX.3 Klein DiT dims: separate q/k/v/out [3072,3072],
+      // mlp_in [18432,3072], mlp_out [3072,9216].
+      add_nvfp4(primary_op, m, 3072, 3072, "flux3 q/k/v/out");
+      add_nvfp4(primary_op, m, 18432, 3072, "flux3 mlp_in");
+      add_nvfp4(primary_op, m, 3072, 9216, "flux3 mlp_out");
     }
   }
 
   // --- FlashAttention-2 (d=128) representative shapes ---
   if (want_h3) {
-    add_fa2(4096, 4096, 42, 0U, "minimax_h3 480p attn");
-    add_fa2(16384, 16384, 42, 0U, "minimax_h3 720p attn");
+    add_fa2(4096, 4096, 56, 0U, "minimax_h3 480p attn");
+    if (!req.quick) {
+      add_fa2(8192, 8192, 56, 0U, "minimax_h3 mid attn");
+    }
+    add_fa2(16384, 16384, 56, 0U, "minimax_h3 720p attn");
   }
   if (want_krea) {
     add_fa2(4096, 4096, 48, 0U, "krea2 1K attn");
