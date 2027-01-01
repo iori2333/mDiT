@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use rand::RngCore;
 use recipes::{arch_precision_labels, is_cancelled_err, GenerateContext, RecipeRegistry};
 use request::{default_models_dir, LoadRecipeRequest, MditRequestFile};
-use scheduler::{parse_devices, validate_devices_against_count, LoadedPool, ParallelMode};
+use scheduler::{resolve_cli_devices, LoadedPool, ParallelTopology};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,17 +38,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// List statically registered recipes and GPU info
-    Info {
-        #[arg(long, default_value_t = 0)]
-        device: i32,
-    },
+    /// List statically registered recipes and visible GPU info (use CUDA_VISIBLE_DEVICES to filter)
+    Info,
     /// Convert BF16/FP8 SafeTensors to ComfyUI NVFP4
     Export {
         src: PathBuf,
         dst: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        device: i32,
         #[arg(long)]
         keep_vision: bool,
     },
@@ -66,15 +61,12 @@ enum Commands {
         /// Override any parameter inside `params` as key=value (JSON value or string, repeatable)
         #[arg(long = "set")]
         set_params: Vec<String>,
-        /// CUDA device ordinal
-        #[arg(long, default_value_t = 0)]
-        device: i32,
-        /// Comma-separated CUDA device ordinals for multi-GPU DP/PP (e.g. "0,1"; overrides --device)
-        #[arg(long)]
-        devices: Option<String>,
-        /// Multi-GPU parallelism strategy: auto | dp | pp
-        #[arg(long, default_value = "auto")]
-        parallel: String,
+        /// Data-parallel replica count (uses visible GPUs via CUDA_VISIBLE_DEVICES)
+        #[arg(long, default_value_t = 1)]
+        dp: usize,
+        /// Pipeline-parallel stages per replica (combine --dp N --pp M for DP×PP)
+        #[arg(long, default_value_t = 1)]
+        pp: usize,
         /// Number of batches to generate (1..=64)
         #[arg(long, default_value_t = 1)]
         batches: u32,
@@ -87,7 +79,7 @@ enum Commands {
         #[arg(short = 'o', long, default_value = "output/out.png")]
         output: PathBuf,
     },
-    /// Start HTTP/SSE server + embedded Web UI (select & load recipes dynamically in UI)
+    /// Start HTTP/WebSocket server + embedded Web UI (select & load recipes dynamically in UI)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -99,15 +91,12 @@ enum Commands {
         /// Directory for saved images & gallery
         #[arg(long, default_value = "output")]
         output_dir: PathBuf,
-        /// CUDA device ordinal
-        #[arg(long, default_value_t = 0)]
-        device: i32,
-        /// Comma-separated CUDA device ordinals for multi-GPU DP/PP (e.g. "0,1"; overrides --device)
-        #[arg(long)]
-        devices: Option<String>,
-        /// Multi-GPU parallelism strategy: auto | dp | pp
-        #[arg(long, default_value = "auto")]
-        parallel: String,
+        /// Data-parallel replica count (uses visible GPUs via CUDA_VISIBLE_DEVICES)
+        #[arg(long, default_value_t = 1)]
+        dp: usize,
+        /// Pipeline-parallel stages per replica (combine --dp N --pp M for DP×PP)
+        #[arg(long, default_value_t = 1)]
+        pp: usize,
         /// Optional: pre-load recipe & models from a mdit Request JSON at startup
         #[arg(long)]
         preload_request: Option<PathBuf>,
@@ -123,9 +112,6 @@ enum Commands {
     },
     /// Autotune CUDA kernel configs for this GPU and persist a local cache
     Tune {
-        /// CUDA device ordinal
-        #[arg(long, default_value_t = 0)]
-        device: i32,
         /// Recipe scope: all | minimax_h3 | krea2 | flux3_klein | moss_image
         #[arg(long, default_value = "all")]
         recipe: String,
@@ -144,8 +130,6 @@ enum Commands {
     },
     /// Benchmark NVFP4 GEMM on reference shapes
     BenchGemm {
-        #[arg(long, default_value_t = 0)]
-        device: i32,
         /// GEMM mode: w4a4 (SM120) or w4a8 (SM80/SM86/SM89/SM120); defaults to best supported by device
         #[arg(long)]
         mode: Option<String>,
@@ -358,7 +342,7 @@ async fn cmd_generate(
     residency_opt: Option<String>,
     set_params: Vec<String>,
     devices: Vec<i32>,
-    parallel_mode: ParallelMode,
+    topology: ParallelTopology,
     batches: u32,
     batch_size: u32,
     output: PathBuf,
@@ -397,11 +381,11 @@ async fn cmd_generate(
 
     if is_multi_image {
         println!(
-            "[mdit] recipe={} residency={} devices={:?} parallel={} batches={} batch_size={} (total={} outputs) request={}",
+            "[mdit] recipe={} residency={} devices={:?} topology={} batches={} batch_size={} (total={} outputs) request={}",
             req_file.recipe,
             req_file.residency,
             devices,
-            parallel_mode.as_str(),
+            topology.format_label(),
             batches,
             batch_size,
             total_images,
@@ -409,11 +393,11 @@ async fn cmd_generate(
         );
     } else {
         println!(
-            "[mdit] recipe={} residency={} devices={:?} parallel={} request={}",
+            "[mdit] recipe={} residency={} devices={:?} topology={} request={}",
             req_file.recipe,
             req_file.residency,
             devices,
-            parallel_mode.as_str(),
+            topology.format_label(),
             request_path.display()
         );
     }
@@ -444,7 +428,7 @@ async fn cmd_generate(
             LoadedPool::load(
                 &registry,
                 &devices_load,
-                parallel_mode,
+                topology,
                 &models_dir_load,
                 load_req,
                 true,
@@ -455,8 +439,10 @@ async fn cmd_generate(
 
     if pool.devices().len() > 1 {
         println!(
-            "[mdit] pool ready: devices={:?} mode={} concurrency={}",
+            "[mdit] pool ready: devices={:?} dp={} pp={} mode={} concurrency={}",
             pool.devices(),
+            pool.dp_size(),
+            pool.pp_size(),
             pool.mode_label(),
             pool.concurrency(),
         );
@@ -1418,7 +1404,7 @@ async fn cmd_serve(
     models_dir_opt: Option<PathBuf>,
     output_dir: PathBuf,
     devices: Vec<i32>,
-    parallel_mode: ParallelMode,
+    topology: ParallelTopology,
     preload_request: Option<PathBuf>,
     residency_opt: Option<String>,
     autotune_online: bool,
@@ -1440,16 +1426,16 @@ async fn cmd_serve(
     let state = Arc::new(server::ServerState::with_devices(
         registry,
         devices.clone(),
-        parallel_mode,
+        topology,
         models_dir,
         Some(output_dir),
     )?);
     state.ensure_dispatcher_started();
 
     println!(
-        "[mdit-server] configured devices={:?} default_parallel={}",
+        "[mdit-server] configured devices={:?} topology={}",
         devices,
-        parallel_mode.as_str()
+        topology.format_label()
     );
 
     if let Some(req_path) = preload_request {
@@ -1471,42 +1457,38 @@ async fn cmd_serve(
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Info { device } => cmd_info(device),
+        Commands::Info => cmd_info(0),
         Commands::Export {
             src,
             dst,
-            device,
             keep_vision,
-        } => cmd_export(src, dst, device, keep_vision),
-        Commands::BenchGemm { device, mode } => {
-            let _ = autotune::init_for_device(device, false, None);
-            cmd_bench_gemm(device, mode.as_deref())
+        } => cmd_export(src, dst, 0, keep_vision),
+        Commands::BenchGemm { mode } => {
+            let _ = autotune::init_for_device(0, false, None);
+            cmd_bench_gemm(0, mode.as_deref())
         }
         Commands::Tune {
-            device,
             recipe,
             quick,
             warmup,
             iters,
             output,
-        } => autotune::run_tune_cli(device, &recipe, quick, warmup, iters, output),
+        } => autotune::run_tune_cli(0, &recipe, quick, warmup, iters, output),
         Commands::Generate {
             request,
             models_dir,
             residency,
             set_params,
-            device,
-            devices: devices_arg,
-            parallel,
+            dp,
+            pp,
             batches,
             batch_size,
             autotune: autotune_online,
             output,
         } => {
-            let devices = parse_devices(devices_arg.as_deref(), device)?;
             let count = ffi::core::ffi::cuda_device_count()?;
-            validate_devices_against_count(&devices, count)?;
-            let parallel_mode = ParallelMode::parse(&parallel)?;
+            let topology = ParallelTopology { dp, pp };
+            let devices = resolve_cli_devices(topology, count)?;
             for &dev in &devices {
                 let tune_init = autotune::init_for_device(dev, autotune_online, None)?;
                 if tune_init.loaded_entries > 0 || tune_init.online {
@@ -1524,7 +1506,7 @@ async fn main() -> Result<()> {
                 residency,
                 set_params,
                 devices.clone(),
-                parallel_mode,
+                topology,
                 batches,
                 batch_size,
                 output,
@@ -1540,25 +1522,23 @@ async fn main() -> Result<()> {
             port,
             models_dir,
             output_dir,
-            device,
-            devices: devices_arg,
-            parallel,
+            dp,
+            pp,
             preload_request,
             residency,
             autotune: autotune_online,
             open,
         } => {
-            let devices = parse_devices(devices_arg.as_deref(), device)?;
             let count = ffi::core::ffi::cuda_device_count()?;
-            validate_devices_against_count(&devices, count)?;
-            let parallel_mode = ParallelMode::parse(&parallel)?;
+            let topology = ParallelTopology { dp, pp };
+            let devices = resolve_cli_devices(topology, count)?;
             cmd_serve(
                 host,
                 port,
                 models_dir,
                 output_dir,
                 devices,
-                parallel_mode,
+                topology,
                 preload_request,
                 residency,
                 autotune_online,

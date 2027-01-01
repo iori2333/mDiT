@@ -9,10 +9,11 @@ source "${SCRIPT_DIR}/../_common.sh"
 mdit_resolve_bin "${REPO_ROOT}"
 
 REQUEST_FILE="${REQUEST_FILE:-${SCRIPT_DIR}/request_i2i.json}"
-DEVICE="${DEVICE:-0}"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
 RESIDENCY="${RESIDENCY:-stage_partitioned}"
 OUTPUT="${OUTPUT:-${REPO_ROOT}/output/krea2_i2i.png}"
+DP="${DP:-}"
+PP="${PP:-}"
 
 INPUT_IMAGE="${INPUT_IMAGE:-}"
 MODE="${MODE:-}"
@@ -55,10 +56,12 @@ fi
 CMD=(
   "${MDIT_BIN}" generate
   --request "${REQUEST_FILE}"
-  --device "${DEVICE}"
   --models-dir "${MODELS_DIR}"
   --output "${OUTPUT}"
 )
+
+[[ -n "${DP}" ]] && CMD+=(--dp "${DP}")
+[[ -n "${PP}" ]] && CMD+=(--pp "${PP}")
 
 [[ -n "${RESIDENCY}" ]] && CMD+=(--residency "${RESIDENCY}")
 [[ -n "${INPUT_IMAGE}" ]] && CMD+=(--set "input_image=${INPUT_IMAGE}")

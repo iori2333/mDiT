@@ -87,7 +87,8 @@ REF_IMAGES=output/moss_image_t2i.png ./recipes/moss_image/generate_i2i.sh
 # Instant startup — select and switch any compiled T2I/I2I recipe dynamically in the browser
 ./target/release/mdit serve --open
 
-# Optional flags: --host 127.0.0.1 --port 8080 --models-dir models --output-dir output --device 0
+# Optional flags: --host 127.0.0.1 --port 8080 --models-dir models --output-dir output --dp <N> --pp <M>
+# Select GPUs via CUDA_VISIBLE_DEVICES (e.g. CUDA_VISIBLE_DEVICES=0,1 ./target/release/mdit serve --pp 2)
 # Optional pre-load at startup (with optional --residency override):
 ./target/release/mdit serve --preload-request recipes/flux3_klein/request_t2i.json --residency dit_resident --open
 ```

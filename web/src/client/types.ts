@@ -94,8 +94,6 @@ export interface LoadRecipePayload {
   recipe: string;
   residency: string;
   models: Record<string, unknown>;
-  devices?: number[];
-  parallel?: string;
 }
 
 export interface MditRequestDocument {
@@ -238,6 +236,8 @@ export interface ServerInfo {
   device: number;
   devices?: number[];
   default_devices?: number[];
+  dp?: number | null;
+  pp?: number | null;
   parallel_mode?: string;
   concurrency?: number;
   recipe: string | null;

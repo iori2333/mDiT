@@ -8,7 +8,7 @@ use crate::recipes::{
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest, MditRequestFile};
 use crate::scheduler::{
-    validate_devices_against_count, LoadedPool, ParallelMode, QueueTask, QueueTaskStatus,
+    validate_devices_against_count, LoadedPool, ParallelTopology, QueueTask, QueueTaskStatus,
     QueuedTaskPayload, TaskQueue, WorkerLease,
 };
 
@@ -565,6 +565,8 @@ struct LoadedSnapshot {
     residency: String,
     startup_load_ms: f64,
     devices: Vec<i32>,
+    dp: usize,
+    pp: usize,
     parallel_mode: String,
     concurrency: usize,
     models: Value,
@@ -586,7 +588,7 @@ struct CachedLlm {
 pub struct ServerState {
     pub registry: Arc<RecipeRegistry>,
     pub devices: Vec<i32>,
-    pub default_parallel: ParallelMode,
+    pub default_topology: ParallelTopology,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     ratings_lock: StdMutex<()>,
@@ -619,7 +621,7 @@ impl ServerState {
         Self::with_devices(
             registry,
             vec![device_id],
-            ParallelMode::Auto,
+            ParallelTopology::default(),
             models_dir,
             output_dir,
         )
@@ -628,13 +630,14 @@ impl ServerState {
     pub fn with_devices(
         registry: RecipeRegistry,
         devices: Vec<i32>,
-        default_parallel: ParallelMode,
+        default_topology: ParallelTopology,
         models_dir: PathBuf,
         output_dir: Option<PathBuf>,
     ) -> Result<Self> {
         if devices.is_empty() {
             bail!("At least one CUDA device must be configured.");
         }
+        default_topology.validate()?;
         let output_dir = match output_dir {
             Some(d) => {
                 fs::create_dir_all(&d)?;
@@ -647,7 +650,7 @@ impl ServerState {
         Ok(Self {
             registry: Arc::new(registry),
             devices,
-            default_parallel,
+            default_topology,
             models_dir,
             output_dir,
             ratings_lock: StdMutex::new(()),
@@ -1092,24 +1095,15 @@ impl ServerState {
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
         }
-        // Validate recipe exists, device list, and parallel mode before interrupting active requests.
+        // Validate recipe exists, visible device list, and configured topology before interrupting active requests.
         let desc = self.registry.get(&req.recipe)?;
-        let target_devices = match req.devices.as_ref().filter(|d| !d.is_empty()) {
-            Some(list) => list.clone(),
-            None => self.devices.clone(),
-        };
+        let target_devices = self.devices.clone();
         let dev_count = core_ffi::cuda_device_count()?;
         validate_devices_against_count(&target_devices, dev_count)?;
-        let requested_mode = match req.parallel.as_deref() {
-            Some(raw) => ParallelMode::parse(raw)?,
-            None => self.default_parallel,
-        };
-        let prefer_pp = req.recipe.starts_with("minimax_h3/");
-        let effective_mode = crate::scheduler::resolve_parallel_mode(
-            requested_mode,
+        let (eff_dp, eff_pp) = crate::scheduler::validate_recipe_topology(
+            self.default_topology,
             &target_devices,
             desc.supports_pp(),
-            prefer_pp,
         )?;
 
         // Atomically claim the loading_recipe slot so concurrent tabs cannot stack
@@ -1160,22 +1154,27 @@ impl ServerState {
         }
 
         println!(
-            "[mdit-server] loading recipe={} residency={} devices={:?} parallel={}...",
+            "[mdit-server] loading recipe={} residency={} devices={:?} dp={} pp={}...",
             req.recipe,
             req.residency,
             target_devices,
-            effective_mode.as_str()
+            eff_dp,
+            eff_pp
         );
 
         let registry = Arc::clone(&self.registry);
         let devices_c = target_devices.clone();
         let models_dir = self.models_dir.clone();
         let req_clone = req.clone();
+        let eff_topology = ParallelTopology {
+            dp: eff_dp,
+            pp: eff_pp,
+        };
         let pool = tokio::task::spawn_blocking(move || {
             LoadedPool::load(
                 &registry,
                 &devices_c,
-                effective_mode,
+                eff_topology,
                 &models_dir,
                 req_clone,
                 allow_absolute_paths,
@@ -1189,16 +1188,20 @@ impl ServerState {
             residency: primary.residency().to_string(),
             startup_load_ms: primary.startup_load_ms(),
             devices: pool.devices().to_vec(),
-            parallel_mode: pool.mode_label().to_string(),
+            dp: pool.dp_size(),
+            pp: pool.pp_size(),
+            parallel_mode: pool.mode_label(),
             concurrency: pool.concurrency(),
             models: primary.models_json(),
             pipeline: primary.pipeline_spec(self.output_dir.as_deref()),
         };
 
         println!(
-            "[mdit-server] recipe '{}' ready on {:?} (mode={}, concurrency={}) in {:.2}s",
+            "[mdit-server] recipe '{}' ready on {:?} (dp={}, pp={}, mode={}, concurrency={}) in {:.2}s",
             snap.recipe_id,
             snap.devices,
+            snap.dp,
+            snap.pp,
             snap.parallel_mode,
             snap.concurrency,
             snap.startup_load_ms / 1000.0
@@ -1280,14 +1283,10 @@ impl ServerState {
             .unwrap_or(self.devices.as_slice());
         let parallel_mode = snap
             .as_ref()
-            .map(|s| s.parallel_mode.as_str())
-            .unwrap_or_else(|| {
-                if self.devices.len() <= 1 {
-                    "single"
-                } else {
-                    self.default_parallel.as_str()
-                }
-            });
+            .map(|s| s.parallel_mode.clone())
+            .unwrap_or_else(|| self.default_topology.mode_label());
+        let dp = snap.as_ref().map(|s| s.dp).unwrap_or(self.default_topology.dp);
+        let pp = snap.as_ref().map(|s| s.pp).unwrap_or(self.default_topology.pp);
         let concurrency = snap
             .as_ref()
             .map(|s| s.concurrency)
@@ -1299,6 +1298,8 @@ impl ServerState {
             "device": devices.first().copied().unwrap_or(0),
             "devices": devices,
             "default_devices": &self.devices,
+            "dp": dp,
+            "pp": pp,
             "parallel_mode": parallel_mode,
             "concurrency": concurrency,
             "recipe": snap.as_ref().map(|s| s.recipe_id.as_str()),
@@ -2663,9 +2664,8 @@ impl ServerState {
 
         // Reclaim any cached standalone prompt-assist LLM weights on the target device(s)
         // before starting generation so diffusion/VAE have full VRAM headroom.
-        match pool.parallel_mode() {
-            ParallelMode::Pp => self.clear_cached_llm(None),
-            ParallelMode::Dp | ParallelMode::Auto => self.clear_cached_llm(Some(lease.device_id)),
+        for &dev_id in &lease.devices {
+            self.clear_cached_llm(Some(dev_id));
         }
 
         // Native multi-shot storyboard + folder packaging + ffmpeg stitching
@@ -3300,8 +3300,8 @@ impl ServerState {
                         st.queue.wake();
                         break;
                     }
-                    if pool.parallel_mode() == ParallelMode::Dp {
-                        st.clear_cached_llm(Some(peer_lease.device_id));
+                    for &dev_id in &peer_lease.devices {
+                        st.clear_cached_llm(Some(dev_id));
                     }
                     let batch_idx = idx_usize as u32;
                     let req_id_c = req_id.clone();
@@ -3519,9 +3519,7 @@ impl ServerState {
 
         if let Some(ref pool) = *pool_read {
             // In PipelineParallel mode, avoid sharing VRAM while any PP task is active.
-            if pool.parallel_mode() == ParallelMode::Pp
-                && pool.available_permits() < pool.concurrency()
-            {
+            if pool.has_pp() && pool.available_permits() < pool.concurrency() {
                 bail!("MDIT_GPU_BUSY: GPU pipeline is busy with an active generation.");
             }
             let Some(lease) = pool.try_acquire_lease() else {
@@ -5944,7 +5942,7 @@ mod tests {
             ServerState::with_devices(
                 RecipeRegistry::with_compiled_recipes(),
                 vec![0, 1],
-                ParallelMode::Dp,
+                ParallelTopology { dp: 2, pp: 1 },
                 models,
                 Some(output),
             )
@@ -5974,6 +5972,8 @@ mod tests {
             residency: "all_resident".to_string(),
             startup_load_ms: 1.0,
             devices: vec![0, 1],
+            dp: 2,
+            pp: 1,
             parallel_mode: "dp".to_string(),
             concurrency: 2,
             models: json!({}),

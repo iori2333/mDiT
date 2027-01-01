@@ -1067,8 +1067,6 @@ impl RegisteredRecipe for MiniMaxH3T2VRegistered {
                 recipe: self.id().to_string(),
                 residency: "stage_partitioned".to_string(),
                 models: default_models_val,
-                devices: None,
-                parallel: None,
             },
             default_params: default_params_val,
         }

@@ -9,71 +9,52 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const MAX_PENDING_TASKS: usize = 256;
 pub const MAX_HISTORY_TASKS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParallelMode {
-    Auto,
-    Dp,
-    Pp,
+pub struct ParallelTopology {
+    /// Data-parallel replica count (`--dp <n>`, default 1).
+    pub dp: usize,
+    /// Pipeline-parallel stages per replica (`--pp <m>`, default 1).
+    pub pp: usize,
 }
 
-impl ParallelMode {
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Ok(Self::Auto),
-            "dp" | "data" | "data_parallel" => Ok(Self::Dp),
-            "pp" | "pipeline" | "pipeline_parallel" => Ok(Self::Pp),
-            other => bail!(
-                "Invalid parallel mode '{other}' (expected 'auto', 'dp', or 'pp')"
-            ),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Dp => "dp",
-            Self::Pp => "pp",
-        }
+impl Default for ParallelTopology {
+    fn default() -> Self {
+        Self { dp: 1, pp: 1 }
     }
 }
 
-/// Parse a comma-separated CUDA device list (e.g. `"0,1"`) or fall back to a
-/// single `device_id`. Deduplicates while preserving order.
-pub fn parse_devices(devices_arg: Option<&str>, fallback_device: i32) -> Result<Vec<i32>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(raw) = devices_arg.map(str::trim).filter(|s| !s.is_empty()) {
-        for part in raw.split(',') {
-            let tok = part.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            let id: i32 = tok
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid CUDA device ordinal '{tok}' in '{raw}'"))?;
-            if id < 0 {
-                bail!("CUDA device ordinal must be >= 0 (got {id})");
-            }
-            if seen.insert(id) {
-                out.push(id);
-            }
+impl ParallelTopology {
+    pub fn validate(self) -> Result<()> {
+        if self.dp == 0 {
+            bail!("--dp must be >= 1");
         }
-        if out.is_empty() {
-            bail!("--devices must specify at least one CUDA device ordinal");
+        if self.pp == 0 {
+            bail!("--pp must be >= 1");
         }
-    } else {
-        if fallback_device < 0 {
-            bail!("CUDA device ordinal must be >= 0 (got {fallback_device})");
-        }
-        out.push(fallback_device);
+        Ok(())
     }
-    Ok(out)
+
+    pub fn world_size(self) -> usize {
+        self.dp.saturating_mul(self.pp)
+    }
+
+    pub fn mode_label(self) -> String {
+        match (self.dp, self.pp) {
+            (1, 1) => "single".to_string(),
+            (_, 1) => "dp".to_string(),
+            (1, _) => "pp".to_string(),
+            (dp, pp) => format!("dp{dp}xpp{pp}"),
+        }
+    }
+
+    pub fn format_label(self) -> String {
+        format!("dp={},pp={}", self.dp, self.pp)
+    }
 }
 
 pub fn validate_devices_against_count(devices: &[i32], device_count: i32) -> Result<()> {
@@ -86,7 +67,7 @@ pub fn validate_devices_against_count(devices: &[i32], device_count: i32) -> Res
     for &d in devices {
         if d < 0 || d >= device_count {
             bail!(
-                "CUDA device {d} out of range (detected {device_count} device(s): 0..{})",
+                "CUDA device {d} out of range (detected {device_count} visible device(s): 0..{})",
                 device_count - 1
             );
         }
@@ -94,271 +75,268 @@ pub fn validate_devices_against_count(devices: &[i32], device_count: i32) -> Res
     Ok(())
 }
 
-/// Resolve effective parallel strategy given requested mode, device list, and recipe.
-pub fn resolve_parallel_mode(
-    requested: ParallelMode,
-    devices: &[i32],
-    supports_pp: bool,
-    prefer_pp_on_multi_gpu: bool,
-) -> Result<ParallelMode> {
-    if devices.len() <= 1 {
-        return Ok(ParallelMode::Dp);
+/// Resolve the active visible CUDA device list (`0..(dp * pp)`) from `--dp` / `--pp`
+/// and `cuda_device_count()` (which respects `CUDA_VISIBLE_DEVICES`).
+pub fn resolve_cli_devices(topology: ParallelTopology, device_count: i32) -> Result<Vec<i32>> {
+    topology.validate()?;
+    if device_count <= 0 {
+        bail!("No visible CUDA devices detected (check CUDA_VISIBLE_DEVICES)");
     }
-    match requested {
-        ParallelMode::Dp => Ok(ParallelMode::Dp),
-        ParallelMode::Pp => {
-            if !supports_pp {
-                bail!("Requested parallel=pp, but this recipe does not support Pipeline Parallelism");
-            }
-            Ok(ParallelMode::Pp)
-        }
-        ParallelMode::Auto => {
-            if supports_pp && prefer_pp_on_multi_gpu {
-                Ok(ParallelMode::Pp)
-            } else {
-                Ok(ParallelMode::Dp)
-            }
-        }
+    let req_world = topology.world_size();
+    if req_world > device_count as usize {
+        bail!(
+            "Topology ({}) requires {} GPU(s), but only {} visible CUDA device(s) detected (check CUDA_VISIBLE_DEVICES)",
+            topology.format_label(),
+            req_world,
+            device_count
+        );
     }
+    let devices: Vec<i32> = (0..req_world as i32).collect();
+    validate_devices_against_count(&devices, device_count)?;
+    Ok(devices)
 }
 
-pub struct DpWorker {
-    pub device_id: i32,
+/// Validate `(dp, pp)` against the configured devices and recipe capabilities.
+pub fn validate_recipe_topology(
+    topology: ParallelTopology,
+    devices: &[i32],
+    supports_pp: bool,
+) -> Result<(usize, usize)> {
+    topology.validate()?;
+    if topology.world_size() != devices.len() {
+        bail!(
+            "Requested --dp {} --pp {} requires {} GPU(s), but {} device(s) configured ({:?})",
+            topology.dp,
+            topology.pp,
+            topology.world_size(),
+            devices.len(),
+            devices
+        );
+    }
+    if topology.pp > 1 && !supports_pp {
+        bail!(
+            "Requested --pp {}, but this recipe does not support Pipeline Parallelism",
+            topology.pp
+        );
+    }
+    Ok((topology.dp, topology.pp))
+}
+
+pub struct ReplicaGroup {
+    pub devices: Vec<i32>,
     pub label: String,
     pub recipe: Arc<dyn LoadedRecipe>,
-    pub gate: Arc<tokio::sync::Mutex<()>>,
+    pub max_inflight: usize,
+    pub permits: Arc<Semaphore>,
 }
 
 pub struct WorkerLease {
     pub device_id: i32,
+    pub devices: Vec<i32>,
     pub label: String,
     pub recipe: Arc<dyn LoadedRecipe>,
-    _gate_guard: Option<OwnedMutexGuard<()>>,
-    _permit: OwnedSemaphorePermit,
+    _replica_permit: OwnedSemaphorePermit,
+    _total_permit: OwnedSemaphorePermit,
 }
 
-pub enum LoadedPool {
-    DataParallel {
-        devices: Vec<i32>,
-        workers: Vec<Arc<DpWorker>>,
-        permits: Arc<Semaphore>,
-    },
-    PipelineParallel {
-        devices: Vec<i32>,
-        label: String,
-        recipe: Arc<dyn LoadedRecipe>,
-        max_inflight: usize,
-        permits: Arc<Semaphore>,
-    },
+pub struct LoadedPool {
+    devices: Vec<i32>,
+    dp_size: usize,
+    pp_size: usize,
+    replicas: Vec<Arc<ReplicaGroup>>,
+    total_concurrency: usize,
+    total_permits: Arc<Semaphore>,
 }
 
 impl LoadedPool {
+    #[cfg(test)]
     pub fn from_dp_workers(entries: Vec<(i32, Arc<dyn LoadedRecipe>)>) -> Self {
         let devices: Vec<i32> = entries.iter().map(|(d, _)| *d).collect();
-        let count = entries.len().max(1);
-        let workers: Vec<Arc<DpWorker>> = entries
+        let dp_size = entries.len().max(1);
+        let replicas: Vec<Arc<ReplicaGroup>> = entries
             .into_iter()
             .map(|(device_id, recipe)| {
-                Arc::new(DpWorker {
-                    device_id,
+                Arc::new(ReplicaGroup {
+                    devices: vec![device_id],
                     label: format!("cuda:{device_id}"),
                     recipe,
-                    gate: Arc::new(tokio::sync::Mutex::new(())),
+                    max_inflight: 1,
+                    permits: Arc::new(Semaphore::new(1)),
                 })
             })
             .collect();
-        Self::DataParallel {
+        let total_concurrency = replicas.len().max(1);
+        Self {
             devices,
-            workers,
-            permits: Arc::new(Semaphore::new(count)),
+            dp_size,
+            pp_size: 1,
+            replicas,
+            total_concurrency,
+            total_permits: Arc::new(Semaphore::new(total_concurrency)),
         }
     }
 
-    pub fn from_pp(
+    pub fn from_replicas(
         devices: Vec<i32>,
-        recipe: Arc<dyn LoadedRecipe>,
-        max_inflight: usize,
+        dp_size: usize,
+        pp_size: usize,
+        replicas: Vec<Arc<ReplicaGroup>>,
     ) -> Self {
-        let max_inflight = max_inflight.max(1);
-        let dev_str = devices
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join("+");
-        Self::PipelineParallel {
+        let total_concurrency: usize = replicas.iter().map(|r| r.max_inflight).sum::<usize>().max(1);
+        Self {
             devices,
-            label: format!("PP cuda:{dev_str}"),
-            recipe,
-            max_inflight,
-            permits: Arc::new(Semaphore::new(max_inflight)),
+            dp_size,
+            pp_size,
+            replicas,
+            total_concurrency,
+            total_permits: Arc::new(Semaphore::new(total_concurrency)),
         }
     }
 
-    /// Load a recipe across `devices` according to `requested_mode`.
+    /// Load a recipe across `devices` according to `topology` (`--dp <n> --pp <m>`).
     pub fn load(
         registry: &RecipeRegistry,
         devices: &[i32],
-        requested_mode: ParallelMode,
+        topology: ParallelTopology,
         models_dir: &Path,
         req: LoadRecipeRequest,
         allow_absolute_paths: bool,
     ) -> Result<Self> {
         let desc = registry.get(&req.recipe)?;
-        let prefer_pp = req.recipe.starts_with("minimax_h3/");
-        let effective = resolve_parallel_mode(
-            requested_mode,
-            devices,
-            desc.supports_pp(),
-            prefer_pp,
-        )?;
-        match effective {
-            ParallelMode::Pp => {
-                let loaded = desc.load_pp(devices, models_dir, req, allow_absolute_paths)?;
-                let max_inflight = (devices.len() * 2).max(2);
-                Ok(Self::from_pp(devices.to_vec(), Arc::from(loaded), max_inflight))
-            }
-            ParallelMode::Dp | ParallelMode::Auto => {
-                let mut entries = Vec::with_capacity(devices.len());
-                for &dev_id in devices {
-                    let loaded = desc.load(
-                        dev_id,
-                        models_dir,
-                        req.clone(),
-                        allow_absolute_paths,
-                    )?;
-                    entries.push((dev_id, Arc::from(loaded)));
-                }
-                Ok(Self::from_dp_workers(entries))
+        let (dp_size, pp_size) =
+            validate_recipe_topology(topology, devices, desc.supports_pp())?;
+
+        let mut replicas = Vec::with_capacity(dp_size);
+        for chunk in devices.chunks_exact(pp_size) {
+            if pp_size > 1 {
+                let loaded =
+                    desc.load_pp(chunk, models_dir, req.clone(), allow_absolute_paths)?;
+                let max_inflight = (pp_size * 2).max(2);
+                let dev_str = chunk
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join("+");
+                replicas.push(Arc::new(ReplicaGroup {
+                    devices: chunk.to_vec(),
+                    label: format!("PP cuda:{dev_str}"),
+                    recipe: Arc::from(loaded),
+                    max_inflight,
+                    permits: Arc::new(Semaphore::new(max_inflight)),
+                }));
+            } else {
+                let dev_id = chunk[0];
+                let loaded =
+                    desc.load(dev_id, models_dir, req.clone(), allow_absolute_paths)?;
+                replicas.push(Arc::new(ReplicaGroup {
+                    devices: vec![dev_id],
+                    label: format!("cuda:{dev_id}"),
+                    recipe: Arc::from(loaded),
+                    max_inflight: 1,
+                    permits: Arc::new(Semaphore::new(1)),
+                }));
             }
         }
+        Ok(Self::from_replicas(
+            devices.to_vec(),
+            dp_size,
+            pp_size,
+            replicas,
+        ))
     }
 
     pub fn devices(&self) -> &[i32] {
-        match self {
-            Self::DataParallel { devices, .. } => devices,
-            Self::PipelineParallel { devices, .. } => devices,
-        }
+        &self.devices
     }
 
-    pub fn parallel_mode(&self) -> ParallelMode {
-        match self {
-            Self::DataParallel { .. } => ParallelMode::Dp,
-            Self::PipelineParallel { .. } => ParallelMode::Pp,
-        }
+    pub fn dp_size(&self) -> usize {
+        self.dp_size
     }
 
-    pub fn mode_label(&self) -> &'static str {
-        match self {
-            Self::DataParallel { devices, .. } if devices.len() <= 1 => "single",
-            Self::DataParallel { .. } => "dp",
-            Self::PipelineParallel { .. } => "pp",
+    pub fn pp_size(&self) -> usize {
+        self.pp_size
+    }
+
+    pub fn has_pp(&self) -> bool {
+        self.pp_size > 1
+    }
+
+    pub fn mode_label(&self) -> String {
+        match (self.dp_size, self.pp_size) {
+            (1, 1) => "single".to_string(),
+            (_, 1) => "dp".to_string(),
+            (1, _) => "pp".to_string(),
+            (dp, pp) => format!("dp{dp}xpp{pp}"),
         }
     }
 
     pub fn concurrency(&self) -> usize {
-        match self {
-            Self::DataParallel { workers, .. } => workers.len(),
-            Self::PipelineParallel { max_inflight, .. } => *max_inflight,
-        }
+        self.total_concurrency
     }
 
     pub fn primary_recipe(&self) -> &Arc<dyn LoadedRecipe> {
-        match self {
-            Self::DataParallel { workers, .. } => &workers[0].recipe,
-            Self::PipelineParallel { recipe, .. } => recipe,
-        }
+        &self.replicas[0].recipe
     }
 
     pub fn available_permits(&self) -> usize {
-        match self {
-            Self::DataParallel { permits, .. } => permits.available_permits(),
-            Self::PipelineParallel { permits, .. } => permits.available_permits(),
-        }
+        self.total_permits.available_permits()
+    }
+
+    fn pick_least_loaded_replica(&self) -> &Arc<ReplicaGroup> {
+        self.replicas
+            .iter()
+            .max_by_key(|r| r.permits.available_permits())
+            .unwrap_or(&self.replicas[0])
     }
 
     pub fn try_acquire_lease(&self) -> Option<WorkerLease> {
-        match self {
-            Self::DataParallel {
-                workers, permits, ..
-            } => {
-                let permit = Arc::clone(permits).try_acquire_owned().ok()?;
-                for w in workers {
-                    if let Ok(guard) = Arc::clone(&w.gate).try_lock_owned() {
-                        return Some(WorkerLease {
-                            device_id: w.device_id,
-                            label: w.label.clone(),
-                            recipe: Arc::clone(&w.recipe),
-                            _gate_guard: Some(guard),
-                            _permit: permit,
-                        });
-                    }
-                }
-                None
-            }
-            Self::PipelineParallel {
-                devices,
-                label,
-                recipe,
-                permits,
-                ..
-            } => {
-                let permit = Arc::clone(permits).try_acquire_owned().ok()?;
-                Some(WorkerLease {
-                    device_id: devices[0],
-                    label: label.clone(),
-                    recipe: Arc::clone(recipe),
-                    _gate_guard: None,
-                    _permit: permit,
-                })
+        let total_permit = Arc::clone(&self.total_permits).try_acquire_owned().ok()?;
+        // Try least-loaded replica first, then scan any other replica with a free permit.
+        let mut order: Vec<&Arc<ReplicaGroup>> = self.replicas.iter().collect();
+        order.sort_by(|a, b| b.permits.available_permits().cmp(&a.permits.available_permits()));
+        for rep in order {
+            if let Ok(rep_permit) = Arc::clone(&rep.permits).try_acquire_owned() {
+                return Some(WorkerLease {
+                    device_id: rep.devices[0],
+                    devices: rep.devices.clone(),
+                    label: rep.label.clone(),
+                    recipe: Arc::clone(&rep.recipe),
+                    _replica_permit: rep_permit,
+                    _total_permit: total_permit,
+                });
             }
         }
+        None
     }
 
     pub async fn acquire_lease(&self) -> Option<WorkerLease> {
-        match self {
-            Self::DataParallel {
-                workers, permits, ..
-            } => {
-                let permit = Arc::clone(permits).acquire_owned().await.ok()?;
-                for w in workers {
-                    if let Ok(guard) = Arc::clone(&w.gate).try_lock_owned() {
-                        return Some(WorkerLease {
-                            device_id: w.device_id,
-                            label: w.label.clone(),
-                            recipe: Arc::clone(&w.recipe),
-                            _gate_guard: Some(guard),
-                            _permit: permit,
-                        });
-                    }
-                }
-                // Fallback if a lock is briefly releasing on another task.
-                let w = &workers[0];
-                let guard = Arc::clone(&w.gate).lock_owned().await;
-                Some(WorkerLease {
-                    device_id: w.device_id,
-                    label: w.label.clone(),
-                    recipe: Arc::clone(&w.recipe),
-                    _gate_guard: Some(guard),
-                    _permit: permit,
-                })
-            }
-            Self::PipelineParallel {
-                devices,
-                label,
-                recipe,
-                permits,
-                ..
-            } => {
-                let permit = Arc::clone(permits).acquire_owned().await.ok()?;
-                Some(WorkerLease {
-                    device_id: devices[0],
-                    label: label.clone(),
-                    recipe: Arc::clone(recipe),
-                    _gate_guard: None,
-                    _permit: permit,
-                })
+        let total_permit = Arc::clone(&self.total_permits).acquire_owned().await.ok()?;
+        // Try non-blocking acquisition on the least-loaded replica first.
+        let mut order: Vec<&Arc<ReplicaGroup>> = self.replicas.iter().collect();
+        order.sort_by(|a, b| b.permits.available_permits().cmp(&a.permits.available_permits()));
+        for rep in &order {
+            if let Ok(rep_permit) = Arc::clone(&rep.permits).try_acquire_owned() {
+                return Some(WorkerLease {
+                    device_id: rep.devices[0],
+                    devices: rep.devices.clone(),
+                    label: rep.label.clone(),
+                    recipe: Arc::clone(&rep.recipe),
+                    _replica_permit: rep_permit,
+                    _total_permit: total_permit,
+                });
             }
         }
+        // Fallback if a replica permit is briefly releasing.
+        let rep = self.pick_least_loaded_replica();
+        let rep_permit = Arc::clone(&rep.permits).acquire_owned().await.ok()?;
+        Some(WorkerLease {
+            device_id: rep.devices[0],
+            devices: rep.devices.clone(),
+            label: rep.label.clone(),
+            recipe: Arc::clone(&rep.recipe),
+            _replica_permit: rep_permit,
+            _total_permit: total_permit,
+        })
     }
 }
 
@@ -1021,34 +999,57 @@ mod tests {
     }
 
     #[test]
-    fn parse_devices_deduplicates_and_validates() {
-        assert_eq!(parse_devices(None, 0).unwrap(), vec![0]);
-        assert_eq!(parse_devices(Some("1, 0, 1"), 0).unwrap(), vec![1, 0]);
-        assert!(parse_devices(Some("-1"), 0).is_err());
-        assert!(parse_devices(Some("abc"), 0).is_err());
+    fn resolve_cli_devices_and_dp_pp_topology() {
         assert!(validate_devices_against_count(&[0, 1], 2).is_ok());
         assert!(validate_devices_against_count(&[0, 2], 2).is_err());
-    }
 
-    #[test]
-    fn resolve_parallel_mode_respects_capabilities() {
+        // Default topology is dp=1, pp=1 -> visible cuda:0
+        assert_eq!(ParallelTopology::default(), ParallelTopology { dp: 1, pp: 1 });
         assert_eq!(
-            resolve_parallel_mode(ParallelMode::Auto, &[0], true, true).unwrap(),
-            ParallelMode::Dp
+            resolve_cli_devices(ParallelTopology::default(), 2).unwrap(),
+            vec![0]
+        );
+
+        // Explicit --dp 2 / --pp 2 / --dp 2 --pp 2 select 0..(dp*pp)
+        assert_eq!(
+            resolve_cli_devices(ParallelTopology { dp: 2, pp: 1 }, 2).unwrap(),
+            vec![0, 1]
         );
         assert_eq!(
-            resolve_parallel_mode(ParallelMode::Auto, &[0, 1], true, true).unwrap(),
-            ParallelMode::Pp
+            resolve_cli_devices(ParallelTopology { dp: 1, pp: 2 }, 2).unwrap(),
+            vec![0, 1]
         );
         assert_eq!(
-            resolve_parallel_mode(ParallelMode::Auto, &[0, 1], false, true).unwrap(),
-            ParallelMode::Dp
+            resolve_cli_devices(ParallelTopology { dp: 2, pp: 2 }, 4).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+        // Errors on insufficient visible GPUs or zero values
+        assert!(resolve_cli_devices(ParallelTopology { dp: 2, pp: 2 }, 2).is_err());
+        assert!(resolve_cli_devices(ParallelTopology { dp: 0, pp: 1 }, 2).is_err());
+        assert!(resolve_cli_devices(ParallelTopology { dp: 1, pp: 0 }, 2).is_err());
+        assert!(resolve_cli_devices(ParallelTopology::default(), 0).is_err());
+
+        // Recipe topology validation
+        assert_eq!(
+            validate_recipe_topology(ParallelTopology { dp: 1, pp: 1 }, &[0], false).unwrap(),
+            (1, 1)
         );
         assert_eq!(
-            resolve_parallel_mode(ParallelMode::Dp, &[0, 1], true, true).unwrap(),
-            ParallelMode::Dp
+            validate_recipe_topology(ParallelTopology { dp: 2, pp: 1 }, &[0, 1], false).unwrap(),
+            (2, 1)
         );
-        assert!(resolve_parallel_mode(ParallelMode::Pp, &[0, 1], false, false).is_err());
+        assert_eq!(
+            validate_recipe_topology(ParallelTopology { dp: 1, pp: 2 }, &[0, 1], true).unwrap(),
+            (1, 2)
+        );
+        assert_eq!(
+            validate_recipe_topology(ParallelTopology { dp: 2, pp: 2 }, &[0, 1, 2, 3], true)
+                .unwrap(),
+            (2, 2)
+        );
+        assert!(
+            validate_recipe_topology(ParallelTopology { dp: 1, pp: 2 }, &[0, 1], false).is_err()
+        );
     }
 
     #[test]

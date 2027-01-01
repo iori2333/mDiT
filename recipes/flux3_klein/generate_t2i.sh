@@ -9,10 +9,11 @@ source "${SCRIPT_DIR}/../_common.sh"
 mdit_resolve_bin "${REPO_ROOT}"
 
 REQUEST_FILE="${REQUEST_FILE:-${SCRIPT_DIR}/request_t2i.json}"
-DEVICE="${DEVICE:-0}"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
 RESIDENCY="${RESIDENCY:-stage_partitioned}"
 OUTPUT="${OUTPUT:-${REPO_ROOT}/output/flux3_klein_t2i.png}"
+DP="${DP:-}"
+PP="${PP:-}"
 
 PROMPT="${PROMPT:-}"
 WIDTH="${WIDTH:-}"
@@ -45,10 +46,12 @@ fi
 CMD=(
   "${MDIT_BIN}" generate
   --request "${REQUEST_FILE}"
-  --device "${DEVICE}"
   --models-dir "${MODELS_DIR}"
   --output "${OUTPUT}"
 )
+
+[[ -n "${DP}" ]] && CMD+=(--dp "${DP}")
+[[ -n "${PP}" ]] && CMD+=(--pp "${PP}")
 
 [[ -n "${RESIDENCY}" ]] && CMD+=(--residency "${RESIDENCY}")
 [[ -n "${PROMPT}" ]] && CMD+=(--set "prompt=${PROMPT}")

@@ -811,8 +811,6 @@ impl RegisteredRecipe for MossImageI2IRegistered {
                 recipe: self.id().to_string(),
                 residency: "dit_resident".to_string(),
                 models: default_models_val,
-                devices: None,
-                parallel: None,
             },
             default_params: default_params_val,
         }

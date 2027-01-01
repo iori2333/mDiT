@@ -9,10 +9,11 @@ source "${SCRIPT_DIR}/../_common.sh"
 mdit_resolve_bin "${REPO_ROOT}"
 
 REQUEST_FILE="${REQUEST_FILE:-${SCRIPT_DIR}/request_i2i.json}"
-DEVICE="${DEVICE:-0}"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/models}"
 RESIDENCY="${RESIDENCY:-stage_partitioned}"
 OUTPUT="${OUTPUT:-${REPO_ROOT}/output/moss_image_i2i.png}"
+DP="${DP:-}"
+PP="${PP:-}"
 
 # Comma-separated or single image path(s) (1-4 images in edit mode), e.g. REF_IMAGES=a.png or REF_IMAGES="a.png,b.png"
 REF_IMAGES="${REF_IMAGES:-${INPUT_IMAGE:-}}"
@@ -70,10 +71,12 @@ fi
 CMD=(
   "${MDIT_BIN}" generate
   --request "${REQUEST_FILE}"
-  --device "${DEVICE}"
   --models-dir "${MODELS_DIR}"
   --output "${OUTPUT}"
 )
+
+[[ -n "${DP}" ]] && CMD+=(--dp "${DP}")
+[[ -n "${PP}" ]] && CMD+=(--pp "${PP}")
 
 [[ -n "${RESIDENCY}" ]] && CMD+=(--residency "${RESIDENCY}")
 if [[ -n "${REF_IMAGES}" ]]; then
