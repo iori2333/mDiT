@@ -132,7 +132,8 @@ std::vector<float> compute_shifted_sigmas(int steps, float shift);
 class T2VRecipe {
 public:
   T2VRecipe(DeviceId dev, T2VRecipeConfig config);
-  ~T2VRecipe() = default;
+  T2VRecipe(std::vector<DeviceId> devices, T2VRecipeConfig config);
+  ~T2VRecipe();
 
   T2VRecipe(const T2VRecipe &) = delete;
   T2VRecipe &operator=(const T2VRecipe &) = delete;
@@ -142,18 +143,30 @@ public:
                      const CancelCheck &is_cancelled = nullptr,
                      const VideoCallback &on_video = nullptr);
 
+  // Thread-safe concurrent entry point for Multi-GPU Pipeline Parallelism.
+  T2VResult generate_pp(const T2VRequest &req,
+                        const ProgressCallback &on_progress = nullptr,
+                        const CancelCheck &is_cancelled = nullptr,
+                        const VideoCallback &on_video = nullptr) const;
+
   const T2VRecipeConfig &config() const { return cfg_; }
   double startup_load_ms() const { return startup_load_ms_; }
   DeviceId device() const noexcept { return dev_; }
+  const std::vector<DeviceId> &devices() const noexcept { return devices_; }
+  bool is_pp() const noexcept { return pp_ != nullptr; }
   cudaStream_t stream() const noexcept { return stream_.get(); }
 
 private:
+  struct PpEngine;
+
   DeviceId dev_;
+  std::vector<DeviceId> devices_;
   T2VRecipeConfig cfg_;
   gpu::Stream stream_;
   gpu::CublasHandle blas_;
 
   std::unique_ptr<models::minimax_h3::DiT> dit_;
+  std::unique_ptr<PpEngine> pp_;
   models::HostPromptCache prompt_cache_;
   double startup_load_ms_ = 0.0;
 };

@@ -268,6 +268,62 @@
   word-break: break-word;
 }
 
+.queueStrip {
+  padding: 9px 10px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-subtle;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition:
+    border-color $dur-fast $ease-out,
+    background-color $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $accent-ring;
+    background: $bg-hover;
+  }
+
+  &:focus-visible {
+    @include focus-ring;
+  }
+}
+
+.queueStripHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: $text-xs;
+}
+
+.queueStripMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: $text-primary;
+}
+
+.queueStripDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: $accent;
+  @include motion-pulse;
+}
+
+.queueStripLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: $accent;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
 .progressBox {
   display: flex;
   flex-direction: column;

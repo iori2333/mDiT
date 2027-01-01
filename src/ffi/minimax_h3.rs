@@ -230,10 +230,28 @@ pub mod ffi {
             residency: i32,
         ) -> Result<UniquePtr<MiniMaxH3T2VHandle>>;
 
+        #[allow(clippy::too_many_arguments)]
+        fn create_minimax_h3_t2v_pp(
+            device_ids: &[i32],
+            qwen3vl_path: &str,
+            dit_path: &str,
+            video_vae_path: &str,
+            audio_vae_path: &str,
+            latent_upscaler_path: &str,
+            loras: &[LoraSpecFfi],
+            residency: i32,
+        ) -> Result<UniquePtr<MiniMaxH3T2VHandle>>;
+
         fn startup_load_ms(self: &MiniMaxH3T2VHandle) -> f64;
 
         fn generate(
             self: Pin<&mut MiniMaxH3T2VHandle>,
+            req: &T2VRequestFfi,
+            sink: &mut ProgressSink,
+        ) -> Result<T2VResultFfi>;
+
+        fn generate_pp(
+            self: &MiniMaxH3T2VHandle,
             req: &T2VRequestFfi,
             sink: &mut ProgressSink,
         ) -> Result<T2VResultFfi>;
@@ -242,3 +260,12 @@ pub mod ffi {
 
 pub struct SendMiniMaxH3Handle(pub cxx::UniquePtr<ffi::MiniMaxH3T2VHandle>);
 unsafe impl Send for SendMiniMaxH3Handle {}
+
+pub struct SyncMiniMaxH3Handle(pub cxx::UniquePtr<ffi::MiniMaxH3T2VHandle>);
+unsafe impl Send for SyncMiniMaxH3Handle {}
+unsafe impl Sync for SyncMiniMaxH3Handle {}
+
+pub enum H3Handle {
+    Single(std::sync::Mutex<SendMiniMaxH3Handle>),
+    Pp(SyncMiniMaxH3Handle),
+}

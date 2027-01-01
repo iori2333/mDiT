@@ -12,6 +12,12 @@ pub struct LoadRecipeRequest {
     /// Recipe-defined model mapping (validated & resolved by the target recipe).
     #[serde(default = "default_empty_obj")]
     pub models: Value,
+    /// Optional device ordinals override (e.g. `[0, 1]`). Omit to inherit server/CLI devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<i32>>,
+    /// Optional parallel execution mode override (`"auto" | "dp" | "pp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<String>,
 }
 
 fn default_residency() -> String {
@@ -55,6 +61,8 @@ impl MditRequestFile {
             recipe: self.recipe.clone(),
             residency: self.residency.clone(),
             models: self.models.clone(),
+            devices: None,
+            parallel: None,
         }
     }
 

@@ -22,8 +22,9 @@ export interface ComposerPanelProps {
   outputs?: OutputItem[];
   isLoaded: boolean;
   isLoadingRecipe: boolean;
-  isGenerating: boolean;
-  isCancelling: boolean;
+  isSubmitting?: boolean;
+  runningCount?: number;
+  queuedCount?: number;
   canGenerate: boolean;
   batchCount?: number;
   batchSize?: number;
@@ -34,8 +35,8 @@ export interface ComposerPanelProps {
   elapsedSec: number;
   generationError?: string | null;
   onDismissError?: () => void;
-  onGenerate: () => void;
-  onCancel: () => void;
+  onSubmitTask: () => void;
+  onOpenQueue?: () => void;
   isPolishingPrompt?: boolean;
   polishingField?: string | null;
   onPolishPrompt?: (fieldKey: string, currentText: string) => void;
@@ -59,8 +60,9 @@ export function ComposerPanel({
   outputs = [],
   isLoaded,
   isLoadingRecipe,
-  isGenerating,
-  isCancelling,
+  isSubmitting = false,
+  runningCount = 0,
+  queuedCount = 0,
   canGenerate,
   batchCount = 1,
   batchSize = 1,
@@ -71,8 +73,8 @@ export function ComposerPanel({
   elapsedSec,
   generationError = null,
   onDismissError,
-  onGenerate,
-  onCancel,
+  onSubmitTask,
+  onOpenQueue,
   isPolishingPrompt = false,
   polishingField = null,
   onPolishPrompt,
@@ -144,8 +146,8 @@ export function ComposerPanel({
   });
 
   const canQuickGenerate =
-    canGenerate && isLoaded && !isGenerating && !isPolishingPrompt && hasRequiredFilled;
-  const canPolishPrompt = canGenerate && !isGenerating && !isLoadingRecipe;
+    canGenerate && isLoaded && !isSubmitting && !isPolishingPrompt && hasRequiredFilled;
+  const canPolishPrompt = canGenerate && runningCount === 0 && !isLoadingRecipe;
   const panelWidth = width ?? 344;
 
   const renderFields = (fields: typeof schema) =>
@@ -160,7 +162,7 @@ export function ComposerPanel({
         negOpen={negOpen}
         onSetNegOpen={setNegOpen}
         canQuickGenerate={canQuickGenerate}
-        onGenerate={onGenerate}
+        onGenerate={onSubmitTask}
         canPolishPrompt={canPolishPrompt}
         isPolishingPrompt={isPolishingPrompt}
         polishingField={polishingField}
@@ -234,8 +236,9 @@ export function ComposerPanel({
       <ComposerFooter
         isLoaded={isLoaded}
         isLoadingRecipe={isLoadingRecipe}
-        isGenerating={isGenerating}
-        isCancelling={isCancelling}
+        isSubmitting={isSubmitting}
+        runningCount={runningCount}
+        queuedCount={queuedCount}
         canGenerate={canGenerate && !isPolishingPrompt}
         hasRequiredFilled={hasRequiredFilled}
         batchCount={storyboardField ? 1 : batchCount}
@@ -247,8 +250,8 @@ export function ComposerPanel({
         elapsedSec={elapsedSec}
         generationError={generationError}
         onDismissError={onDismissError}
-        onGenerate={onGenerate}
-        onCancel={onCancel}
+        onSubmitTask={onSubmitTask}
+        onOpenQueue={onOpenQueue}
       />
 
       {onResizeWidth && (

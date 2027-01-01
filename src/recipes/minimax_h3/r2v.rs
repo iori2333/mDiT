@@ -3,7 +3,7 @@ use super::t2v::{
     deserialize_fps, duration_to_native_frames, serialize_fps_str,
 };
 use crate::ffi::minimax_h3::{
-    ffi as h3_ffi, ProgressEvent, ProgressSink, SendMiniMaxH3Handle,
+    ffi as h3_ffi, H3Handle, ProgressEvent, ProgressSink, SendMiniMaxH3Handle, SyncMiniMaxH3Handle,
 };
 use crate::image_input::{decode_image_spec, resize_cover_to_rgb8, resize_to_rgb8};
 use crate::media_input::{decode_audio_spec, decode_video_spec};
@@ -900,6 +900,8 @@ impl RegisteredRecipe for MiniMaxH3R2VRegistered {
                 recipe: self.id().to_string(),
                 residency: "stage_partitioned".to_string(),
                 models: serde_json::to_value(&default_models).unwrap_or_else(|_| json!({})),
+                devices: None,
+                parallel: None,
             },
             default_params: serde_json::to_value(MiniMaxH3R2VParams::default())
                 .unwrap_or_else(|_| json!({})),
@@ -1023,7 +1025,146 @@ impl RegisteredRecipe for MiniMaxH3R2VRegistered {
         let device_arch = crate::ffi::core::ffi::query_device_arch(device_id).unwrap_or(120);
 
         Ok(Box::new(LoadedMiniMaxH3R2V {
-            handle: Mutex::new(SendMiniMaxH3Handle(ptr)),
+            handle: H3Handle::Single(Mutex::new(SendMiniMaxH3Handle(ptr))),
+            tokenizer,
+            residency: residency_norm,
+            models_cfg: serde_json::to_value(&models).unwrap_or_else(|_| json!({})),
+            te_path,
+            dit_path,
+            video_vae_path: vvae_path,
+            audio_vae_path: avae_path,
+            upscaler_path,
+            resolved_loras,
+            device_arch,
+            startup_load_ms,
+        }))
+    }
+
+    fn supports_pp(&self) -> bool {
+        true
+    }
+
+    fn load_pp(
+        &self,
+        devices: &[i32],
+        models_dir: &Path,
+        req: LoadRecipeRequest,
+        allow_absolute_paths: bool,
+    ) -> Result<Box<dyn LoadedRecipe>> {
+        if devices.len() < 2 {
+            return self.load(devices[0], models_dir, req, allow_absolute_paths);
+        }
+        let mut models: MiniMaxH3R2VModels = if req.models.is_null() {
+            MiniMaxH3R2VModels::default()
+        } else {
+            serde_json::from_value(req.models)
+                .map_err(|e| anyhow!("Invalid minimax_h3/r2v models config: {e}"))?
+        };
+        let defaults = Self::detect_default_models(models_dir);
+        if models.text_encoder.trim().is_empty() {
+            models.text_encoder = defaults.text_encoder;
+        }
+        if models.dit.trim().is_empty() {
+            models.dit = defaults.dit;
+        }
+        if models.video_vae.trim().is_empty() {
+            models.video_vae = defaults.video_vae;
+        }
+        if models.audio_vae.trim().is_empty() {
+            models.audio_vae = defaults.audio_vae;
+        }
+        if models.latent_upscaler.trim().is_empty() {
+            models.latent_upscaler = defaults.latent_upscaler;
+        }
+        if models.text_encoder.is_empty()
+            || models.dit.is_empty()
+            || models.video_vae.is_empty()
+            || models.audio_vae.is_empty()
+        {
+            bail!(
+                "minimax_h3/r2v requires text_encoder, dit (ref2va), video_vae, and audio_vae paths."
+            );
+        }
+
+        let te_path = resolve_model_path(
+            models_dir,
+            "text_encoders",
+            &models.text_encoder,
+            allow_absolute_paths,
+        )?;
+        let dit_path = resolve_model_path(
+            models_dir,
+            "diffusion_models",
+            &models.dit,
+            allow_absolute_paths,
+        )?;
+        let vvae_path = resolve_model_path(
+            models_dir,
+            "vae",
+            &models.video_vae,
+            allow_absolute_paths,
+        )?;
+        let avae_path = resolve_model_path(
+            models_dir,
+            "vae",
+            &models.audio_vae,
+            allow_absolute_paths,
+        )?;
+        let upscaler_path = if !models.latent_upscaler.trim().is_empty() {
+            Some(resolve_model_path(
+                models_dir,
+                "latent_upscale_models",
+                &models.latent_upscaler,
+                allow_absolute_paths,
+            )?)
+        } else {
+            None
+        };
+
+        let mut lora_specs = Vec::with_capacity(models.loras.len());
+        let mut resolved_loras = Vec::with_capacity(models.loras.len());
+        for entry in &models.loras {
+            if entry.path.trim().is_empty() || entry.strength.abs() <= 1e-6 {
+                continue;
+            }
+            let p = resolve_model_path(models_dir, "loras", &entry.path, allow_absolute_paths)?;
+            lora_specs.push(h3_ffi::LoraSpecFfi {
+                path: p.to_string_lossy().into_owned(),
+                strength: entry.strength,
+            });
+            resolved_loras.push((p, entry.strength));
+        }
+
+        let res_code = parse_h3_residency_i32(&req.residency)?;
+        let residency_norm = if res_code == 1 {
+            "dit_resident".to_string()
+        } else {
+            "stage_partitioned".to_string()
+        };
+
+        let tokenizer = MiniMaxH3Tokenizer::from_embedded()?;
+        let up_str = upscaler_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let ptr = h3_ffi::create_minimax_h3_t2v_pp(
+            devices,
+            &te_path.to_string_lossy(),
+            &dit_path.to_string_lossy(),
+            &vvae_path.to_string_lossy(),
+            &avae_path.to_string_lossy(),
+            &up_str,
+            &lora_specs,
+            res_code,
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+
+        let startup_load_ms = ptr.startup_load_ms();
+        let device_arch = crate::ffi::core::ffi::query_device_arch(devices[0]).unwrap_or(120);
+
+        Ok(Box::new(LoadedMiniMaxH3R2V {
+            handle: H3Handle::Pp(SyncMiniMaxH3Handle(ptr)),
             tokenizer,
             residency: residency_norm,
             models_cfg: serde_json::to_value(&models).unwrap_or_else(|_| json!({})),
@@ -1040,7 +1181,7 @@ impl RegisteredRecipe for MiniMaxH3R2VRegistered {
 }
 
 struct LoadedMiniMaxH3R2V {
-    handle: Mutex<SendMiniMaxH3Handle>,
+    handle: H3Handle,
     tokenizer: MiniMaxH3Tokenizer,
     residency: String,
     models_cfg: Value,
@@ -1419,29 +1560,6 @@ impl LoadedRecipe for LoadedMiniMaxH3R2V {
             guides: guides_ffi,
         };
 
-        let mut guard = self
-            .handle
-            .lock()
-            .map_err(|_| anyhow!("GPU handle mutex poisoned"))?;
-
-        if cancel.load(Ordering::SeqCst) {
-            bail!("MDIT_CANCELLED: cancelled while acquiring GPU");
-        }
-
-        emit(
-            "started",
-            json!({
-                "request_id": request_id,
-                "recipe": self.id(),
-                "width": target_w,
-                "height": target_h,
-                "frames": native_frames,
-                "fps": output_fps,
-                "steps": p.steps,
-                "seed": seed,
-            }),
-        );
-
         let emit_cb = Arc::clone(&emit);
         let req_id_s = request_id.to_string();
         let mut sink = ProgressSink::new(Arc::clone(&cancel), move |ev: ProgressEvent| {
@@ -1461,11 +1579,56 @@ impl LoadedRecipe for LoadedMiniMaxH3R2V {
             );
         });
 
-        let out = guard
-            .0
-            .pin_mut()
-            .generate(&req, &mut sink)
-            .map_err(|e| anyhow!("{e}"))?;
+        let out = match &self.handle {
+            H3Handle::Single(mu) => {
+                let mut guard = mu
+                    .lock()
+                    .map_err(|_| anyhow!("GPU handle mutex poisoned"))?;
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("MDIT_CANCELLED: cancelled while acquiring GPU");
+                }
+                emit(
+                    "started",
+                    json!({
+                        "request_id": request_id,
+                        "recipe": self.id(),
+                        "width": target_w,
+                        "height": target_h,
+                        "frames": native_frames,
+                        "fps": output_fps,
+                        "steps": p.steps,
+                        "seed": seed,
+                    }),
+                );
+                guard
+                    .0
+                    .pin_mut()
+                    .generate(&req, &mut sink)
+                    .map_err(|e| anyhow!("{e}"))?
+            }
+            H3Handle::Pp(pp_handle) => {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("MDIT_CANCELLED: cancelled before PP execution");
+                }
+                emit(
+                    "started",
+                    json!({
+                        "request_id": request_id,
+                        "recipe": self.id(),
+                        "width": target_w,
+                        "height": target_h,
+                        "frames": native_frames,
+                        "fps": output_fps,
+                        "steps": p.steps,
+                        "seed": seed,
+                    }),
+                );
+                pp_handle
+                    .0
+                    .generate_pp(&req, &mut sink)
+                    .map_err(|e| anyhow!("{e}"))?
+            }
+        };
 
         let raw_videos = sink.take_videos();
         let src_w = out.width.max(1) as usize;

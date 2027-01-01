@@ -35,10 +35,16 @@ export function isJsonRequestFile(file: Pick<File, "name" | "type">): boolean {
   return name.endsWith(".json") || type === "application/json" || type === "text/json";
 }
 
+export const QUEUE_TASK_DRAG_MIME = "application/x-mdit-queue-task";
+
 export function isInPageDrag(dt: DataTransfer | null | undefined): boolean {
   if (!dt) return false;
   const types = Array.from(dt.types ?? []);
-  return types.includes("text/uri-list") || types.includes("text/html");
+  return (
+    types.includes("text/uri-list") ||
+    types.includes("text/html") ||
+    types.includes(QUEUE_TASK_DRAG_MIME)
+  );
 }
 
 export function isExternalFileDrag(dt: DataTransfer | null | undefined): boolean {

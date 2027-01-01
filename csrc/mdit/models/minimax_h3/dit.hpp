@@ -128,6 +128,21 @@ struct DiTWorkspace {
   std::size_t total_bytes = 0;
 };
 
+// Optional contiguous layer slice for multi-GPU Pipeline Parallelism.
+// Default covers all layers [0, num_layers) with both input and output heads.
+struct StageSlice {
+  int block_start = 0;
+  int block_end = -1; // -1 => cfg.num_layers
+  bool load_input_head = true;
+  bool load_output_head = true;
+};
+
+// Mirror lightweight Conditioning metadata (`rope_cos`, `rope_sin`, `row_mod_ids`)
+// onto another CUDA device for PP stages 1..P-1 (does not copy `txt_cond`).
+Conditioning mirror_conditioning_to_device(DeviceId dst_dev,
+                                           cudaStream_t src_stream,
+                                           const Conditioning &src);
+
 // MiniMax H3 50-layer official INT8 ConvRot256 DiT with Hybrid Partial Residency
 // + Zero-Alloc Ping-Pong Pure-DMA Async Layer Streaming.
 // All 50 blocks apply exact BF16 runtime LoRAs via `Bf16LoraPatch` (never
@@ -135,9 +150,9 @@ struct DiTWorkspace {
 class DiT {
 public:
   DiT(DeviceId dev, cublasHandle_t blas, cudaStream_t stream,
-               const std::string &safetensors_path,
-               const std::vector<LoraSpec> &loras = {},
-               DiTConfig cfg = DiTConfig{});
+      const std::string &safetensors_path,
+      const std::vector<LoraSpec> &loras = {}, DiTConfig cfg = DiTConfig{},
+      StageSlice slice = StageSlice{});
   ~DiT() = default;
 
   DiT(const DiT &) = delete;
@@ -156,32 +171,56 @@ public:
                        const std::vector<RefBlockInput> &refs = {},
                        std::uint64_t cond_seed = 0ULL);
 
-  // Allocate denoising workspace and configure hybrid partial residency
-  // (keeps as many of the 50 DiT blocks resident on GPU as fit in VRAM).
-  DiTWorkspace allocate_workspace(cublasHandle_t blas,
-                                           cudaStream_t stream, int txt_len,
-                                           int latent_t, int lat_h, int lat_w,
-                                           int audio_t,
-                                           int extra_cond_tokens = 0);
+  // Preload assigned stage blocks into VRAM ahead of first generation (used by PP).
+  void preload_resident_blocks(
+      cublasHandle_t blas, cudaStream_t stream,
+      std::size_t reserve_workspace_bytes = 2560ULL * 1024ULL * 1024ULL);
 
-  // Single DiT denoising forward pass.
-  // `video_latent`: [24, latent_t, lat_h, lat_w] FP32
-  // `audio_latent`: [32, 2, audio_t] FP32
-  // Writes raw velocity predictions `video_vel_out` (data - noise) and
-  // `audio_vel_out` (data - noise), matching ComfyUI's `-_forward(...)` sign.
+  // Allocate denoising workspace and configure hybrid partial residency
+  // (keeps as many assigned DiT blocks resident on GPU as fit in VRAM).
+  DiTWorkspace allocate_workspace(cublasHandle_t blas, cudaStream_t stream,
+                                  int txt_len, int latent_t, int lat_h,
+                                  int lat_w, int audio_t,
+                                  int extra_cond_tokens = 0);
+
+  // Returns true if an existing workspace can safely execute `cond` without realloc.
+  bool workspace_fits(const DiTWorkspace &ws,
+                      const Conditioning &cond) const noexcept;
+
+  // Stage-0 input embedding: uploads AdaLN curve coords and packs
+  // [text | cond_embeds | audio | video] into `ws.h_buf`.
+  void embed_inputs(cublasHandle_t blas, cudaStream_t stream,
+                    const float *video_latent_f32,
+                    const float *audio_latent_f32, float sigma_v, float sigma_a,
+                    const Conditioning &cond, DiTWorkspace &ws);
+
+  // Execute this stage's assigned blocks [block_start, block_end) in-place on `ws.h_buf`.
+  void run_assigned_blocks(cublasHandle_t blas, cudaStream_t stream,
+                           float sigma_v, float sigma_a,
+                           const Conditioning &cond, DiTWorkspace &ws);
+
+  // Final-stage output head: converts `ws.h_buf` -> `video_vel_out_f32` & `audio_vel_out_f32`.
+  void run_final_head(cublasHandle_t blas, cudaStream_t stream,
+                      const Conditioning &cond, DiTWorkspace &ws,
+                      float *video_vel_out_f32, float *audio_vel_out_f32);
+
+  // Single-GPU full DiT denoising forward pass (embed -> all blocks -> final head).
   void forward_step(cublasHandle_t blas, cudaStream_t stream,
                     const float *video_latent_f32,
                     const float *audio_latent_f32, float sigma_v, float sigma_a,
-                    const Conditioning &cond,
-                    DiTWorkspace &ws, float *video_vel_out_f32,
-                    float *audio_vel_out_f32);
+                    const Conditioning &cond, DiTWorkspace &ws,
+                    float *video_vel_out_f32, float *audio_vel_out_f32);
 
   // Release trailing resident blocks (if needed) so at least `min_free_bytes`
   // of GPU VRAM are available for a transient stage (e.g. LatentUpscaler or a
   // larger Pass-2 workspace) without unloading the entire DiT.
   void ensure_free_vram(std::size_t min_free_bytes);
 
+  DeviceId device() const noexcept { return dev_; }
   const DiTConfig &config() const { return cfg_; }
+  int block_start() const noexcept { return block_start_; }
+  int block_end() const noexcept { return block_end_; }
+  int stage_num_layers() const noexcept { return block_end_ - block_start_; }
   int resident_blocks() const { return resident_blocks_; }
   std::size_t weight_bytes() const { return total_weight_bytes_; }
 
@@ -235,8 +274,10 @@ private:
   BlockWeights allocate_stream_slot() const;
   void stage_streamed_block(int block_idx, int slot_idx);
   void ensure_residency(cublasHandle_t blas, cudaStream_t stream,
-                        std::size_t workspace_bytes);
+                        std::size_t extra_reserve_bytes);
   void eval_adaln_curve(float t, float out8[8]) const;
+  void upload_step_adaln(cudaStream_t stream, float sigma_v, float sigma_a,
+                         DiTWorkspace &ws) const;
 
   void run_block(int block_idx, const BlockWeights &bw, cublasHandle_t blas,
                  cudaStream_t stream, const Conditioning &cond,
@@ -244,6 +285,10 @@ private:
 
   DeviceId dev_;
   DiTConfig cfg_;
+  int block_start_ = 0;
+  int block_end_ = 50;
+  bool has_input_head_ = true;
+  bool has_output_head_ = true;
   gpu::GpuArch arch_;
   SafeTensorsFile st_;
   std::unique_ptr<LoraIndex> loras_;

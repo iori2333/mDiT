@@ -1,11 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  clearActiveGenerationSession,
-  loadActiveGenerationSession,
   loadStudioDraft,
   mergeRecipeParamsWithSaved,
   sanitizeParamsForStorage,
-  saveActiveGenerationSession,
   saveStudioDraft,
 } from "../draftStorage";
 
@@ -114,44 +111,5 @@ describe("draftStorage", () => {
       seed: 12345,
       use_cuda_graph: false,
     });
-  });
-
-  it("persists, scopes by backendUrl, expires, and clears active generation sessions", () => {
-    const now = 1_700_000_000_000;
-    saveActiveGenerationSession({
-      requestId: "req_abc",
-      recipe: "krea2/t2i",
-      startedAtMs: now,
-      backendUrl: "http://127.0.0.1:8080",
-    });
-
-    expect(loadActiveGenerationSession("http://127.0.0.1:8080", now + 5000)).toEqual({
-      requestId: "req_abc",
-      recipe: "krea2/t2i",
-      startedAtMs: now,
-      backendUrl: "http://127.0.0.1:8080",
-    });
-
-    // Different backend URL does not match
-    expect(loadActiveGenerationSession("http://127.0.0.1:9090", now + 5000)).toBeNull();
-
-    // Clearing with mismatched requestId leaves current session untouched
-    clearActiveGenerationSession("other_req");
-    expect(loadActiveGenerationSession("http://127.0.0.1:8080", now + 5000)?.requestId).toBe(
-      "req_abc",
-    );
-
-    // Clearing with matching requestId removes it
-    clearActiveGenerationSession("req_abc");
-    expect(loadActiveGenerationSession("http://127.0.0.1:8080", now + 5000)).toBeNull();
-
-    // Expired (>1 hour) session is automatically discarded
-    saveActiveGenerationSession({
-      requestId: "req_old",
-      recipe: "krea2/t2i",
-      startedAtMs: now,
-      backendUrl: "",
-    });
-    expect(loadActiveGenerationSession("", now + 2 * 60 * 60 * 1000)).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import {
   IconMonitor,
   IconMoon,
   IconMore,
+  IconQueue,
   IconRefresh,
   IconSidebar,
   IconSun,
@@ -27,6 +28,11 @@ export interface HeaderBarProps {
   isLoadingRecipe: boolean;
   composerOpen: boolean;
   onToggleComposer: () => void;
+  queueOpen?: boolean;
+  onToggleQueue?: () => void;
+  runningCount?: number;
+  queuedCount?: number;
+  primaryProgress?: number | null;
   workflowOpen: boolean;
   onToggleWorkflow: () => void;
   onImportRequestJson: () => void;
@@ -46,6 +52,11 @@ export function HeaderBar({
   isLoadingRecipe,
   composerOpen,
   onToggleComposer,
+  queueOpen = false,
+  onToggleQueue,
+  runningCount = 0,
+  queuedCount = 0,
+  primaryProgress = null,
   workflowOpen,
   onToggleWorkflow,
   onImportRequestJson,
@@ -57,7 +68,7 @@ export function HeaderBar({
   heartbeatLatencyMs,
   onReconnect,
 }: HeaderBarProps) {
-  const { locale, messages, setLocale, toggleLocale, recipeLabel, residencyLabel } =
+  const { locale, messages, fmt, setLocale, toggleLocale, recipeLabel, residencyLabel } =
     useI18n();
   const { preference, resolved, setPreference, cycleTheme } = useTheme();
 
@@ -213,6 +224,44 @@ export function HeaderBar({
       </div>
 
       <div className={styles.right}>
+        {onToggleQueue && (
+          <Button
+            variant="ghost"
+            size="sm"
+            active={queueOpen}
+            className={styles.queueBtn}
+            onClick={onToggleQueue}
+            title={
+              runningCount + queuedCount > 0
+                ? fmt(messages.header.queueSummary, {
+                    running: runningCount,
+                    queued: queuedCount,
+                  })
+                : messages.queue.title
+            }
+          >
+            <IconQueue size={15} />
+            <span className={styles.hideMobile}>{messages.header.queue}</span>
+            {runningCount + queuedCount > 0 && (
+              <span
+                className={`${styles.queueBadge} ${runningCount > 0 ? styles.queueBadgeRunning : ""}`}
+              >
+                {runningCount + queuedCount}
+              </span>
+            )}
+            {runningCount > 0 && (
+              <span className={styles.queueProgressBar} aria-hidden="true">
+                <span
+                  className={styles.queueProgressFill}
+                  style={{
+                    width: `${Math.max(8, Math.min(100, Math.round((primaryProgress ?? 0.08) * 100)))}%`,
+                  }}
+                />
+              </span>
+            )}
+          </Button>
+        )}
+
         <Button
           variant="ghost"
           size="sm"

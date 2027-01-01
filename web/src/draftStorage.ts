@@ -1,21 +1,12 @@
 import type { RecipeEntry } from "./client";
 
 const DRAFT_STORAGE_KEY = "mdit_studio_draft_v1";
-const ACTIVE_GEN_STORAGE_KEY = "mdit_active_generation_v1";
-const ACTIVE_GEN_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 
 export interface StudioDraft {
   selectedRecipeId?: string;
   paramsByRecipe?: Record<string, Record<string, unknown>>;
   batchCount?: number;
   batchSize?: number;
-}
-
-export interface ActiveGenerationSession {
-  requestId: string;
-  recipe: string;
-  startedAtMs: number;
-  backendUrl: string;
 }
 
 /**
@@ -139,66 +130,5 @@ export function saveStudioDraft(draft: StudioDraft): void {
     localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // ignore storage quota / private-browsing errors
-  }
-}
-
-export function loadActiveGenerationSession(
-  backendUrl: string,
-  nowMs: number = Date.now(),
-): ActiveGenerationSession | null {
-  try {
-    const raw = localStorage.getItem(ACTIVE_GEN_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ActiveGenerationSession> | null;
-    if (
-      !parsed ||
-      typeof parsed.requestId !== "string" ||
-      !parsed.requestId.trim() ||
-      typeof parsed.backendUrl !== "string"
-    ) {
-      return null;
-    }
-    if (parsed.backendUrl !== backendUrl) return null;
-    const startedAtMs =
-      typeof parsed.startedAtMs === "number" && Number.isFinite(parsed.startedAtMs)
-        ? parsed.startedAtMs
-        : nowMs;
-    if (nowMs - startedAtMs > ACTIVE_GEN_MAX_AGE_MS) {
-      localStorage.removeItem(ACTIVE_GEN_STORAGE_KEY);
-      return null;
-    }
-    return {
-      requestId: parsed.requestId,
-      recipe: typeof parsed.recipe === "string" ? parsed.recipe : "",
-      startedAtMs,
-      backendUrl: parsed.backendUrl,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function saveActiveGenerationSession(session: ActiveGenerationSession): void {
-  try {
-    localStorage.setItem(ACTIVE_GEN_STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    // ignore
-  }
-}
-
-export function clearActiveGenerationSession(expectedRequestId?: string): void {
-  try {
-    if (expectedRequestId) {
-      const raw = localStorage.getItem(ACTIVE_GEN_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { requestId?: string } | null;
-        if (parsed?.requestId && parsed.requestId !== expectedRequestId) {
-          return;
-        }
-      }
-    }
-    localStorage.removeItem(ACTIVE_GEN_STORAGE_KEY);
-  } catch {
-    // ignore
   }
 }

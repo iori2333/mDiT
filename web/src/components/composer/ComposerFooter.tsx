@@ -1,13 +1,14 @@
 import type { GenerateProgressEvent } from "../../client";
 import { useI18n } from "../../i18n";
-import { Alert, Button, IconSpark, IconStop, NumberField } from "../../ui";
+import { Alert, Button, IconQueue, IconSpark, NumberField } from "../../ui";
 import styles from "../ComposerPanel.module.scss";
 
 export interface ComposerFooterProps {
   isLoaded: boolean;
   isLoadingRecipe: boolean;
-  isGenerating: boolean;
-  isCancelling: boolean;
+  isSubmitting?: boolean;
+  runningCount?: number;
+  queuedCount?: number;
   canGenerate: boolean;
   hasRequiredFilled: boolean;
   batchCount?: number;
@@ -19,15 +20,16 @@ export interface ComposerFooterProps {
   elapsedSec: number;
   generationError: string | null;
   onDismissError?: () => void;
-  onGenerate: () => void;
-  onCancel: () => void;
+  onSubmitTask: () => void;
+  onOpenQueue?: () => void;
 }
 
 export function ComposerFooter({
   isLoaded,
   isLoadingRecipe,
-  isGenerating,
-  isCancelling,
+  isSubmitting = false,
+  runningCount = 0,
+  queuedCount = 0,
   canGenerate,
   hasRequiredFilled,
   batchCount = 1,
@@ -39,31 +41,30 @@ export function ComposerFooter({
   elapsedSec,
   generationError,
   onDismissError,
-  onGenerate,
-  onCancel,
+  onSubmitTask,
+  onOpenQueue,
 }: ComposerFooterProps) {
   const { messages, fmt, stageLabel } = useI18n();
 
   const totalImages = Math.max(1, batchCount) * Math.max(1, batchSize);
+  const hasRunning = runningCount > 0;
+  const hasActiveQueue = runningCount > 0 || queuedCount > 0;
+
   const pct = Math.max(
     0,
-    Math.min(100, Math.round((progress?.progress ?? (isGenerating ? 0.05 : 0)) * 100)),
+    Math.min(100, Math.round((progress?.progress ?? (hasRunning ? 0.05 : 0)) * 100)),
   );
-  const baseStageText = isCancelling
-    ? messages.composer.interrupting
-    : activeStage
-      ? stageLabel(activeStage)
-      : messages.common.loading;
+  const baseStageText = activeStage ? stageLabel(activeStage) : messages.common.loading;
 
   const isStoryboardShot =
-    !isCancelling &&
+    hasRunning &&
     progress != null &&
     (progress.shot_count ?? 0) > 1 &&
     typeof progress.shot_index === "number" &&
     typeof progress.shot_progress === "number";
 
   const isMultiBatch =
-    !isCancelling &&
+    hasRunning &&
     !isStoryboardShot &&
     progress != null &&
     (progress.shot_count ?? 0) <= 1 &&
@@ -86,30 +87,40 @@ export function ComposerFooter({
     ? Math.max(0, Math.min(100, Math.round(subProgressFraction * 100)))
     : 0;
 
-  const overallLabel = isStoryboardShot && progress
-    ? fmt(messages.composer.storyboardOverall, {
-        shot: (progress.shot_index ?? 0) + 1,
-        shots: progress.shot_count ?? 1,
-      })
-    : isMultiBatch && progress
-      ? fmt(messages.composer.batchOverall, {
-          batch: (progress.batch_index ?? 0) + 1,
-          batches: progress.batch_count ?? 1,
+  const overallLabel =
+    isStoryboardShot && progress
+      ? fmt(messages.composer.storyboardOverall, {
+          shot: (progress.shot_index ?? 0) + 1,
+          shots: progress.shot_count ?? 1,
         })
-      : baseStageText;
+      : isMultiBatch && progress
+        ? fmt(messages.composer.batchOverall, {
+            batch: (progress.batch_index ?? 0) + 1,
+            batches: progress.batch_count ?? 1,
+          })
+        : baseStageText;
 
   const isStepStage =
     (progress?.stage === "denoise" || progress?.stage === "refine") &&
     progress.step > 0 &&
     progress.total_steps > 0;
 
-  const subInternalStat = isStepStage && progress
-    ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
-    : `${subPct}%`;
+  const subInternalStat =
+    isStepStage && progress
+      ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
+      : `${subPct}%`;
+
+  const submitLabel = !isLoaded
+    ? messages.composer.loadFirst
+    : isSubmitting
+      ? messages.composer.submittingTask
+      : totalImages > 1
+        ? fmt(messages.composer.submitBatch, { total: totalImages })
+        : messages.composer.submitTask;
 
   return (
     <div className={styles.footer}>
-      {generationError && !isGenerating && (
+      {generationError && (
         <Alert
           tone="error"
           title={messages.composer.generationErrorTitle}
@@ -121,7 +132,7 @@ export function ComposerFooter({
         </Alert>
       )}
 
-      {!isGenerating && onChangeBatchCount && onChangeBatchSize && (
+      {onChangeBatchCount && onChangeBatchSize && (
         <div className={styles.batchBar}>
           <div className={styles.batchGrid}>
             <div className={styles.batchField}>
@@ -160,79 +171,98 @@ export function ComposerFooter({
         </div>
       )}
 
-      {isGenerating && (
-        <div className={styles.progressBox}>
-          {hasDualProgress && progress ? (
-            <>
-              <div className={styles.progressTop}>
-                <span className={styles.progressStage}>{overallLabel}</span>
-                <span className={styles.progressStat}>
-                  {`${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
-                </span>
-              </div>
-              <div className={styles.progressTrack}>
-                <div className={styles.progressFill} style={{ width: `${pct}%` }} />
-              </div>
-              <div className={styles.subProgress} data-testid="sub-item-progress">
-                <div className={styles.subProgressTop}>
-                  <span className={styles.subProgressStage}>{baseStageText}</span>
-                  <span className={styles.progressStat}>{subInternalStat}</span>
-                </div>
-                <div className={styles.subProgressTrack}>
-                  <div className={styles.subProgressFill} style={{ width: `${subPct}%` }} />
-                </div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className={styles.progressTop}>
-                <span className={styles.progressStage}>{baseStageText}</span>
-                <span className={styles.progressStat}>
-                  {isStepStage && progress
-                    ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
-                    : `${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
-                </span>
-              </div>
-              <div className={styles.progressTrack}>
-                <div className={styles.progressFill} style={{ width: `${pct}%` }} />
-              </div>
-            </>
+      {hasActiveQueue && (
+        <div
+          className={styles.queueStrip}
+          role={onOpenQueue ? "button" : undefined}
+          tabIndex={onOpenQueue ? 0 : undefined}
+          onClick={onOpenQueue}
+          onKeyDown={(e) => {
+            if (onOpenQueue && (e.key === "Enter" || e.key === " ")) {
+              e.preventDefault();
+              onOpenQueue();
+            }
+          }}
+        >
+          <div className={styles.queueStripHead}>
+            <span className={styles.queueStripMeta}>
+              <i className={styles.queueStripDot} aria-hidden="true" />
+              {fmt(messages.composer.activeQueueHint, {
+                running: runningCount,
+                queued: queuedCount,
+              })}
+            </span>
+            {onOpenQueue && (
+              <span className={styles.queueStripLink}>
+                <IconQueue size={12} />
+                <span>{messages.composer.viewQueue}</span>
+              </span>
+            )}
+          </div>
+
+          {hasRunning && (
+            <div className={styles.progressBox}>
+              {hasDualProgress && progress ? (
+                <>
+                  <div className={styles.progressTop}>
+                    <span className={styles.progressStage}>{overallLabel}</span>
+                    <span className={styles.progressStat}>
+                      {`${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
+                    </span>
+                  </div>
+                  <div className={styles.progressTrack}>
+                    <div className={styles.progressFill} style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className={styles.subProgress} data-testid="sub-item-progress">
+                    <div className={styles.subProgressTop}>
+                      <span className={styles.subProgressStage}>{baseStageText}</span>
+                      <span className={styles.progressStat}>{subInternalStat}</span>
+                    </div>
+                    <div className={styles.subProgressTrack}>
+                      <div
+                        className={styles.subProgressFill}
+                        style={{ width: `${subPct}%` }}
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className={styles.progressTop}>
+                    <span className={styles.progressStage}>{baseStageText}</span>
+                    <span className={styles.progressStat}>
+                      {isStepStage && progress
+                        ? `${progress.step}/${progress.total_steps} · ${(progress.step_ms / 1000).toFixed(2)}s`
+                        : `${pct}% · ${fmt(messages.composer.elapsed, { sec: elapsedSec.toFixed(1) })}`}
+                    </span>
+                  </div>
+                  <div className={styles.progressTrack}>
+                    <div className={styles.progressFill} style={{ width: `${pct}%` }} />
+                  </div>
+                </>
+              )}
+            </div>
           )}
         </div>
       )}
 
-      {isGenerating ? (
-        <Button
-          variant="danger"
-          size="lg"
-          fullWidth
-          disabled={isCancelling}
-          onClick={onCancel}
-        >
-          <IconStop size={14} />
-          <span>
-            {isCancelling ? messages.composer.cancelling : messages.composer.cancelGeneration}
-          </span>
-        </Button>
-      ) : (
-        <Button
-          variant="primary"
-          size="lg"
-          fullWidth
-          disabled={!canGenerate || !isLoaded || isLoadingRecipe || !hasRequiredFilled}
-          onClick={onGenerate}
-        >
-          <IconSpark size={15} />
-          <span>
-            {!isLoaded
-              ? messages.composer.loadFirst
-              : totalImages > 1
-                ? fmt(messages.composer.generateBatch, { total: totalImages })
-                : messages.composer.generate}
-          </span>
-          {isLoaded && <kbd className={styles.kbd}>Ctrl↵</kbd>}
-        </Button>
-      )}
+      <Button
+        variant="primary"
+        size="lg"
+        fullWidth
+        disabled={
+          !canGenerate ||
+          !isLoaded ||
+          isLoadingRecipe ||
+          isSubmitting ||
+          !hasRequiredFilled
+        }
+        onClick={onSubmitTask}
+      >
+        <IconSpark size={15} />
+        <span>{submitLabel}</span>
+        {isLoaded && !isSubmitting && <kbd className={styles.kbd}>Ctrl↵</kbd>}
+      </Button>
     </div>
   );
 }

@@ -6,7 +6,7 @@ import {
   groupOutputsIntoBatches,
 } from "../batchGroups";
 import { buildReusePlan } from "../outputMeta";
-import type { OutputItem, RecipeEntry, ScannedModels } from "../client";
+import type { OutputItem, QueueSnapshot, RecipeEntry, ScannedModels } from "../client";
 import { CanvasStage } from "../components/CanvasStage";
 import { ComposerPanel } from "../components/ComposerPanel";
 import { computeVisibleThumbRange, GalleryStrip } from "../components/GalleryStrip";
@@ -16,9 +16,11 @@ import {
   computeFlipTransformFromRects,
   Lightbox,
 } from "../components/Lightbox";
+import { TaskQueueDrawer } from "../components/queue/TaskQueueDrawer";
 import { RecipeConfigModal } from "../components/RecipeConfigModal";
 import { WorkflowDrawer } from "../components/WorkflowDrawer";
 import { I18nProvider, type Locale } from "../i18n";
+import { isInPageDrag, QUEUE_TASK_DRAG_MIME } from "../requestValidation";
 import { ThemeProvider } from "../theme";
 import { Button, Dialog, DropdownMenu, ScrollArea } from "../ui";
 
@@ -98,8 +100,9 @@ const SCANNED: ScannedModels = {
 };
 
 describe("Modular Studio UI components & i18n", () => {
-  it("ComposerPanel renders arbitrary recipe schemas, zero native selects, and supports cancel", () => {
-    const onCancel = vi.fn();
+  it("ComposerPanel renders arbitrary recipe schemas, keeps Submit Task unlocked while running, and opens queue", () => {
+    const onSubmitTask = vi.fn();
+    const onOpenQueue = vi.fn();
     const onChangeParams = vi.fn();
 
     const { rerender } = wrap(
@@ -109,14 +112,14 @@ describe("Modular Studio UI components & i18n", () => {
         onChangeParams={onChangeParams}
         isLoaded={true}
         isLoadingRecipe={false}
-        isGenerating={false}
-        isCancelling={false}
+        runningCount={0}
+        queuedCount={0}
         canGenerate={true}
         progress={null}
         activeStage={null}
         elapsedSec={0}
-        onGenerate={vi.fn()}
-        onCancel={onCancel}
+        onSubmitTask={onSubmitTask}
+        onOpenQueue={onOpenQueue}
         onOpenRecipeConfig={vi.fn()}
       />,
       "en",
@@ -129,6 +132,9 @@ describe("Modular Studio UI components & i18n", () => {
     fireEvent.click(screen.getByText("Advanced"));
     expect(screen.getByText("Tiled Mode")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByText("Submit Task"));
+    expect(onSubmitTask).toHaveBeenCalledTimes(1);
+
     rerender(
       <ThemeProvider>
         <I18nProvider initialLocale="en">
@@ -138,22 +144,28 @@ describe("Modular Studio UI components & i18n", () => {
             onChangeParams={onChangeParams}
             isLoaded={true}
             isLoadingRecipe={false}
-            isGenerating={true}
-            isCancelling={false}
+            runningCount={1}
+            queuedCount={2}
             canGenerate={true}
             progress={{ stage: "denoise", step: 2, total_steps: 8, step_ms: 1200, progress: 0.3 }}
             activeStage="denoise"
             elapsedSec={3.4}
-            onGenerate={vi.fn()}
-            onCancel={onCancel}
+            onSubmitTask={onSubmitTask}
+            onOpenQueue={onOpenQueue}
             onOpenRecipeConfig={vi.fn()}
           />
         </I18nProvider>
       </ThemeProvider>,
     );
 
-    fireEvent.click(screen.getByText("Stop Generation"));
-    expect(onCancel).toHaveBeenCalledTimes(1);
+    // Submit Task remains unlocked even while tasks are actively running & queued
+    fireEvent.click(screen.getByText("Submit Task"));
+    expect(onSubmitTask).toHaveBeenCalledTimes(2);
+
+    // Active queue status strip opens queue drawer on click
+    expect(screen.getByText("1 running · 2 queued")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("View Queue"));
+    expect(onOpenQueue).toHaveBeenCalledTimes(1);
   });
 
   it("ComposerPanel renders dual progress bars for storyboard shots and multi-batch generation", () => {
@@ -164,8 +176,8 @@ describe("Modular Studio UI components & i18n", () => {
         onChangeParams={vi.fn()}
         isLoaded={true}
         isLoadingRecipe={false}
-        isGenerating={true}
-        isCancelling={false}
+        runningCount={1}
+        queuedCount={0}
         canGenerate={true}
         progress={{
           stage: "refine",
@@ -182,8 +194,8 @@ describe("Modular Studio UI components & i18n", () => {
         }}
         activeStage="refine"
         elapsedSec={215.3}
-        onGenerate={vi.fn()}
-        onCancel={vi.fn()}
+        onSubmitTask={vi.fn()}
+        onOpenQueue={vi.fn()}
         onOpenRecipeConfig={vi.fn()}
       />,
       "zh-CN",
@@ -204,8 +216,8 @@ describe("Modular Studio UI components & i18n", () => {
             onChangeParams={vi.fn()}
             isLoaded={true}
             isLoadingRecipe={false}
-            isGenerating={true}
-            isCancelling={false}
+            runningCount={1}
+            queuedCount={0}
             canGenerate={true}
             progress={{
               stage: "denoise",
@@ -220,8 +232,8 @@ describe("Modular Studio UI components & i18n", () => {
             }}
             activeStage="denoise"
             elapsedSec={18.2}
-            onGenerate={vi.fn()}
-            onCancel={vi.fn()}
+            onSubmitTask={vi.fn()}
+            onOpenQueue={vi.fn()}
             onOpenRecipeConfig={vi.fn()}
           />
         </I18nProvider>
@@ -246,14 +258,14 @@ describe("Modular Studio UI components & i18n", () => {
         onChangeParams={vi.fn()}
         isLoaded={true}
         isLoadingRecipe={false}
-        isGenerating={false}
-        isCancelling={false}
+        runningCount={0}
+        queuedCount={0}
         canGenerate={true}
         progress={null}
         activeStage={null}
         elapsedSec={0}
-        onGenerate={vi.fn()}
-        onCancel={vi.fn()}
+        onSubmitTask={vi.fn()}
+        onOpenQueue={vi.fn()}
         onOpenRecipeConfig={vi.fn()}
         width={344}
         minWidth={268}
@@ -412,6 +424,192 @@ describe("Modular Studio UI components & i18n", () => {
     expect(screen.getByText("5/25")).toBeInTheDocument();
   });
 
+  it("TaskQueueDrawer supports running/queued/history sections, reorder, drag isolation, cancel, and restore", () => {
+    const now = 1_700_000_010_000;
+    const queue: QueueSnapshot = {
+      running: [
+        {
+          request_id: "run_1",
+          recipe: "minimax_h3/t2v",
+          status: "running",
+          stage: "denoise",
+          queue_position: null,
+          submitted_at_ms: now - 8000,
+          started_at_ms: now - 5200,
+          finished_at_ms: null,
+          batch_count: 1,
+          batch_size: 1,
+          worker_label: "PP cuda:0+1",
+          summary: { prompt: "Neon rain over Tokyo alley", width: 1280, height: 720, steps: 8, seed: 42 },
+          progress: { stage: "denoise", step: 4, total_steps: 8, step_ms: 2100, progress: 0.5 },
+          first_filename: null,
+          output_filenames: [],
+          error: null,
+        },
+      ],
+      queued: [
+        {
+          request_id: "q_1",
+          recipe: "flux3_klein/t2i",
+          status: "queued",
+          stage: "queued",
+          queue_position: 1,
+          submitted_at_ms: now - 3000,
+          started_at_ms: null,
+          finished_at_ms: null,
+          batch_count: 2,
+          batch_size: 1,
+          worker_label: null,
+          summary: { prompt: "First queued prompt", width: 1024, height: 1024, steps: 16 },
+          progress: null,
+          first_filename: null,
+          output_filenames: [],
+          error: null,
+        },
+        {
+          request_id: "q_2",
+          recipe: "flux3_klein/t2i",
+          status: "queued",
+          stage: "queued",
+          queue_position: 2,
+          submitted_at_ms: now - 2000,
+          started_at_ms: null,
+          finished_at_ms: null,
+          batch_count: 1,
+          batch_size: 1,
+          worker_label: null,
+          summary: { prompt: "Second queued prompt", width: 1024, height: 1024, steps: 16 },
+          progress: null,
+          first_filename: null,
+          output_filenames: [],
+          error: null,
+        },
+      ],
+      history: [
+        {
+          request_id: "done_1",
+          recipe: "krea2/t2i",
+          status: "completed",
+          stage: "completed",
+          queue_position: null,
+          submitted_at_ms: now - 20000,
+          started_at_ms: now - 19000,
+          finished_at_ms: now - 15000,
+          batch_count: 1,
+          batch_size: 1,
+          worker_label: "cuda:0",
+          summary: { prompt: "Completed alpine sunset", width: 1024, height: 1024 },
+          progress: null,
+          first_filename: "alpine_01.png",
+          output_filenames: ["alpine_01.png"],
+          error: null,
+        },
+      ],
+      counts: { running: 1, queued: 2, history: 1 },
+    };
+
+    const onCancelTask = vi.fn();
+    const onCancelAll = vi.fn();
+    const onReorderPending = vi.fn();
+    const onRestoreParams = vi.fn();
+    const onClearHistory = vi.fn();
+    const onViewOutput = vi.fn();
+
+    wrap(
+      <TaskQueueDrawer
+        open={true}
+        onClose={vi.fn()}
+        queue={queue}
+        serverInfo={{
+          status: "ok",
+          device: 0,
+          devices: [0, 1],
+          parallel_mode: "pp",
+          concurrency: 4,
+          recipe: "minimax_h3/t2v",
+          residency: "dit_resident",
+          startup_load_ms: 1000,
+          loading_recipe: null,
+          busy: true,
+          active_requests: 1,
+          models_dir: "models",
+          output_dir: "output",
+          active_models: {},
+          pipeline: null,
+          available_recipes: [],
+        }}
+        nowMs={now}
+        onCancelTask={onCancelTask}
+        onCancelAll={onCancelAll}
+        onReorderPending={onReorderPending}
+        onRestoreParams={onRestoreParams}
+        onClearHistory={onClearHistory}
+        onViewOutput={onViewOutput}
+      />,
+      "en",
+    );
+
+    // Running, queued, and history items render with worker label & progress
+    expect(screen.getByText("PP cuda:0+1")).toBeInTheDocument();
+    expect(screen.getByText("4/8 · 2.10s")).toBeInTheDocument();
+    expect(screen.getByText("First queued prompt")).toBeInTheDocument();
+    expect(screen.getByText("Completed alpine sunset")).toBeInTheDocument();
+
+    // Move second queued task up -> reorderPending(["q_2", "q_1"])
+    const q2Card = screen.getByTestId("queue-task-q_2");
+    fireEvent.click(within(q2Card).getByLabelText("Move up"));
+    expect(onReorderPending).toHaveBeenCalledWith(["q_2", "q_1"]);
+
+    // Drag start sets isolated QUEUE_TASK_DRAG_MIME so global Request JSON drop ignores it
+    const store: Record<string, string> = {};
+    const dt = {
+      effectAllowed: "",
+      dropEffect: "",
+      types: [QUEUE_TASK_DRAG_MIME],
+      setData: (type: string, val: string) => {
+        store[type] = val;
+      },
+      getData: (type: string) => store[type] ?? "",
+    };
+    fireEvent.dragStart(q2Card, { dataTransfer: dt });
+    expect(store[QUEUE_TASK_DRAG_MIME]).toBe("q_2");
+    expect(isInPageDrag(dt as unknown as DataTransfer)).toBe(true);
+
+    const q1Card = screen.getByTestId("queue-task-q_1");
+    vi.spyOn(q1Card, "getBoundingClientRect").mockReturnValue({
+      top: 100,
+      bottom: 180,
+      left: 0,
+      right: 360,
+      width: 360,
+      height: 80,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+    onReorderPending.mockClear();
+    fireEvent.dragOver(q1Card, { dataTransfer: dt, clientY: 110 });
+    fireEvent.drop(q1Card, { dataTransfer: dt });
+    expect(onReorderPending).toHaveBeenCalledTimes(1);
+    expect(onReorderPending).toHaveBeenLastCalledWith(["q_2", "q_1"]);
+
+    // Cancel running task, restore params, view output, cancel all, clear history
+    const runCard = screen.getByTestId("queue-task-run_1");
+    fireEvent.click(within(runCard).getByLabelText("Cancel task"));
+    expect(onCancelTask).toHaveBeenCalledWith("run_1");
+
+    const doneCard = screen.getByTestId("queue-task-done_1");
+    fireEvent.click(within(doneCard).getByLabelText("Restore parameters"));
+    expect(onRestoreParams).toHaveBeenCalledWith("done_1");
+    fireEvent.click(within(doneCard).getByLabelText("View output"));
+    expect(onViewOutput).toHaveBeenCalledWith("alpine_01.png");
+
+    fireEvent.click(screen.getByText("Cancel All"));
+    expect(onCancelAll).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("Clear History"));
+    expect(onClearHistory).toHaveBeenCalledTimes(1);
+  });
+
   it("HeaderBar switches locale between en and zh-CN and cycles theme", () => {
     wrap(
       <HeaderBar
@@ -435,6 +633,11 @@ describe("Modular Studio UI components & i18n", () => {
         isLoadingRecipe={false}
         composerOpen={true}
         onToggleComposer={vi.fn()}
+        queueOpen={false}
+        onToggleQueue={vi.fn()}
+        runningCount={1}
+        queuedCount={2}
+        primaryProgress={0.5}
         workflowOpen={false}
         onToggleWorkflow={vi.fn()}
         onImportRequestJson={vi.fn()}
@@ -449,8 +652,11 @@ describe("Modular Studio UI components & i18n", () => {
     );
 
     expect(screen.getByText("Pipeline")).toBeInTheDocument();
+    expect(screen.getByText("Queue")).toBeInTheDocument();
+    expect(screen.getByText("3")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Language"));
     expect(screen.getByText("管线")).toBeInTheDocument();
+    expect(screen.getByText("队列")).toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText("外观主题"));
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
@@ -1238,8 +1444,8 @@ describe("Modular Studio UI components & i18n", () => {
         onChangeParams={vi.fn()}
         isLoaded={true}
         isLoadingRecipe={false}
-        isGenerating={false}
-        isCancelling={false}
+        runningCount={0}
+        queuedCount={0}
         canGenerate={true}
         batchCount={2}
         batchSize={3}
@@ -1248,15 +1454,15 @@ describe("Modular Studio UI components & i18n", () => {
         progress={null}
         activeStage={null}
         elapsedSec={0}
-        onGenerate={vi.fn()}
-        onCancel={vi.fn()}
+        onSubmitTask={vi.fn()}
+        onOpenQueue={vi.fn()}
         onOpenRecipeConfig={vi.fn()}
       />,
       "en",
     );
     expect(screen.getByLabelText("Batches")).toHaveValue(2);
     expect(screen.getByLabelText("Batch size")).toHaveValue(3);
-    expect(screen.getByText("Generate (6)")).toBeInTheDocument();
+    expect(screen.getByText("Submit Batch (6)")).toBeInTheDocument();
   });
 
   it("buildReusePlan populates recipe models/residency/params and flags modal load when unloaded or mismatched", () => {

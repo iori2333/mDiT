@@ -50,6 +50,8 @@ export interface Messages {
     configureModel: string;
     loadRecipe: string;
     loadingRecipe: string;
+    queue: string;
+    queueSummary: string;
     pipeline: string;
     toggleComposer: string;
     showComposer: string;
@@ -95,6 +97,11 @@ export interface Messages {
     samplingSection: string;
     advancedSection: string;
     generate: string;
+    submitTask: string;
+    submittingTask: string;
+    submitBatch: string;
+    viewQueue: string;
+    activeQueueHint: string;
     loadFirst: string;
     cancelGeneration: string;
     cancelling: string;
@@ -262,6 +269,44 @@ export interface Messages {
     nodeDetails: string;
     noLoras: string;
     pipelineFlow: string;
+  };
+
+  // Generation Task Queue drawer
+  queue: {
+    title: string;
+    subtitle: string;
+    emptyTitle: string;
+    emptyHint: string;
+    sectionRunning: string;
+    sectionQueued: string;
+    sectionHistory: string;
+    cancelAll: string;
+    clearHistory: string;
+    cancelTask: string;
+    restoreParams: string;
+    moveUp: string;
+    moveDown: string;
+    dragToReorder: string;
+    viewOutput: string;
+    statusQueued: string;
+    statusRunning: string;
+    statusCompleted: string;
+    statusCancelled: string;
+    statusFailed: string;
+    positionBadge: string;
+    batchTag: string;
+    shotsTag: string;
+    noPrompt: string;
+    taskSubmitted: string;
+    taskSubmittedQueued: string;
+    taskCompleted: string;
+    taskCancelled: string;
+    taskFailed: string;
+    paramsRestored: string;
+    paramsRestoreFailed: string;
+    paramsRestoredDifferentRecipe: string;
+    reorderFailed: string;
+    clearedHistory: string;
   };
 
   // Lightbox

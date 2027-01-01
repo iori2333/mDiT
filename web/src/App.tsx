@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LoadRecipePayload, OutputItem, OutputMetaPatch } from "./client";
+import type {
+  LoadRecipePayload,
+  OutputItem,
+  OutputMetaPatch,
+  QueueTaskSummary,
+} from "./client";
 import { CanvasStage } from "./components/CanvasStage";
 import { ComposerPanel } from "./components/ComposerPanel";
 import { HeaderBar } from "./components/HeaderBar";
 import { Lightbox, type FlipRect } from "./components/Lightbox";
+import { TaskQueueDrawer } from "./components/queue/TaskQueueDrawer";
 import { RecipeConfigModal } from "./components/RecipeConfigModal";
 import { WorkflowDrawer } from "./components/WorkflowDrawer";
-import { useGeneration } from "./hooks/useGeneration";
+import { mergeRecipeParamsWithSaved } from "./draftStorage";
 import { usePromptAssist } from "./hooks/usePromptAssist";
 import { useRequestJsonIO } from "./hooks/useRequestJsonIO";
 import { useStudioBackend } from "./hooks/useStudioBackend";
+import { useTaskQueue } from "./hooks/useTaskQueue";
 import { useToasts } from "./hooks/useToasts";
 import { useI18n } from "./i18n";
 import { copyImageToClipboard, saveImageAs } from "./imageActions";
@@ -50,6 +57,7 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
+  const [queueOpen, setQueueOpen] = useState(false);
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [isLoadingRecipe, setIsLoadingRecipe] = useState(false);
@@ -66,33 +74,24 @@ export function App() {
   const canvasImageRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
   const galleryAnchorGetterRef = useRef<((filename: string) => FlipRect | null) | null>(null);
 
-  const handleBatchCompleted = useCallback(
-    (firstFilename?: string) => {
-      if (firstFilename) studio.setSelectedFilename(firstFilename);
-    },
-    [studio.setSelectedFilename],
-  );
-
-  const handleGenerated = useCallback(
-    async (filename?: string) => {
-      if (filename) studio.setSelectedFilename(filename);
-      await studio.loadOutputs(filename);
+  const handleTaskCompleted = useCallback(
+    async (task: QueueTaskSummary) => {
+      const targetFilename = task.first_filename ?? task.output_filenames?.[0];
+      if (targetFilename) studio.setSelectedFilename(targetFilename);
+      await studio.loadOutputs(targetFilename);
     },
     [studio.loadOutputs, studio.setSelectedFilename],
   );
 
-  const gen = useGeneration({
+  const taskQueue = useTaskQueue({
     client: studio.client,
-    backendUrl: studio.backendUrl,
     connectionState: studio.connectionState,
-    activeServerJob: studio.serverInfo?.active_job ?? null,
     selectedRecipe: studio.selectedRecipe,
     isSelectedLoaded: studio.isSelectedLoaded,
     currentParams: studio.currentParams,
     batchCount: studio.batchCount,
     batchSize: studio.batchSize,
-    onBatchCompleted: handleBatchCompleted,
-    onGenerated: handleGenerated,
+    onTaskCompleted: handleTaskCompleted,
     pushToast,
   });
 
@@ -126,8 +125,8 @@ export function App() {
     selectedRecipeId: studio.selectedRecipeId,
     currentLoadDraft: studio.currentLoadDraft,
     currentParams: studio.currentParams,
-    isGenerating: gen.isGenerating,
-    interruptGeneration: gen.interrupt,
+    isGenerating: taskQueue.hasActive,
+    interruptGeneration: taskQueue.cancelAll,
     setSelectedRecipeId: studio.setSelectedRecipeId,
     setParamsByRecipe: studio.setParamsByRecipe,
     setLoadDraftByRecipe: studio.setLoadDraftByRecipe,
@@ -201,10 +200,10 @@ export function App() {
 
   const handleLoadRecipe = async (payload: LoadRecipePayload) => {
     setIsLoadingRecipe(true);
-    gen.setGenerationError(null);
-    if (gen.isGenerating) {
+    taskQueue.setSubmitError(null);
+    if (taskQueue.hasActive) {
       pushToast("info", messages.toasts.switchingRecipe);
-      await gen.interrupt();
+      await taskQueue.cancelAll();
     }
     try {
       const info = await studio.client.loadRecipe(payload);
@@ -228,8 +227,8 @@ export function App() {
 
   const handleUnloadRecipe = async () => {
     setIsLoadingRecipe(true);
-    gen.setGenerationError(null);
-    if (gen.isGenerating) await gen.interrupt();
+    taskQueue.setSubmitError(null);
+    if (taskQueue.hasActive) await taskQueue.cancelAll();
     try {
       const info = await studio.client.unloadRecipe();
       studio.hydrateFromServerInfo(info);
@@ -240,6 +239,49 @@ export function App() {
     } finally {
       setIsLoadingRecipe(false);
     }
+  };
+
+  const handleRestoreTaskParams = async (requestId: string) => {
+    try {
+      const res = await taskQueue.getTaskParams(requestId);
+      const recipes = studio.serverInfo?.available_recipes ?? [];
+      const targetRecipe = recipes.find((r) => r.id === res.recipe) ?? null;
+      const mergedParams = targetRecipe
+        ? mergeRecipeParamsWithSaved(targetRecipe, res.params)
+        : res.params;
+
+      studio.setSelectedRecipeId(res.recipe);
+      studio.setParamsByRecipe((prev) => ({
+        ...prev,
+        [res.recipe]: mergedParams,
+      }));
+      studio.setBatchCount(Math.max(1, Math.min(64, res.batch_count || 1)));
+      studio.setBatchSize(Math.max(1, Math.min(16, res.batch_size || 1)));
+      setComposerOpen(true);
+      setQueueOpen(false);
+
+      if (studio.serverInfo?.recipe !== res.recipe) {
+        pushToast(
+          "info",
+          fmt(messages.queue.paramsRestoredDifferentRecipe, { recipe: res.recipe }),
+        );
+        jsonIO.clearImportFeedback();
+        openRecipeConfig();
+      } else {
+        pushToast("info", messages.queue.paramsRestored);
+      }
+    } catch (err) {
+      pushToast(
+        "error",
+        err instanceof Error ? err.message : messages.queue.paramsRestoreFailed,
+      );
+    }
+  };
+
+  const handleViewTaskOutput = (filename: string) => {
+    studio.setSelectedFilename(filename);
+    void studio.loadOutputs(filename);
+    setQueueOpen(false);
   };
 
   const handleCopy = async (item: OutputItem) => {
@@ -510,8 +552,25 @@ export function App() {
         isLoadingRecipe={isLoadingRecipe || Boolean(studio.serverInfo?.loading_recipe)}
         composerOpen={composerOpen}
         onToggleComposer={() => setComposerOpen((v) => !v)}
+        queueOpen={queueOpen}
+        onToggleQueue={() => {
+          setQueueOpen((v) => {
+            const next = !v;
+            if (next) setWorkflowOpen(false);
+            return next;
+          });
+        }}
+        runningCount={taskQueue.runningCount}
+        queuedCount={taskQueue.queuedCount}
+        primaryProgress={taskQueue.primaryProgress?.progress ?? null}
         workflowOpen={workflowOpen}
-        onToggleWorkflow={() => setWorkflowOpen((v) => !v)}
+        onToggleWorkflow={() => {
+          setWorkflowOpen((v) => {
+            const next = !v;
+            if (next) setQueueOpen(false);
+            return next;
+          });
+        }}
         onImportRequestJson={() => importInputRef.current?.click()}
         onExportRequestJson={jsonIO.exportJson}
         backendUrl={studio.backendUrl}
@@ -538,20 +597,24 @@ export function App() {
           outputs={studio.outputs}
           isLoaded={studio.isSelectedLoaded}
           isLoadingRecipe={isLoadingRecipe}
-          isGenerating={gen.isGenerating}
-          isCancelling={gen.isCancelling}
+          isSubmitting={taskQueue.isSubmitting}
+          runningCount={taskQueue.runningCount}
+          queuedCount={taskQueue.queuedCount}
           canGenerate={studio.connectionState === "online"}
           batchCount={studio.batchCount}
           batchSize={studio.batchSize}
           onChangeBatchCount={studio.setBatchCount}
           onChangeBatchSize={studio.setBatchSize}
-          progress={gen.progress}
-          activeStage={gen.activeStage}
-          elapsedSec={gen.elapsedSec}
-          generationError={gen.generationError}
-          onDismissError={() => gen.setGenerationError(null)}
-          onGenerate={() => void gen.generate()}
-          onCancel={() => void gen.cancel()}
+          progress={taskQueue.primaryProgress}
+          activeStage={taskQueue.activeStage}
+          elapsedSec={taskQueue.elapsedSec}
+          generationError={taskQueue.submitError}
+          onDismissError={() => taskQueue.setSubmitError(null)}
+          onSubmitTask={() => void taskQueue.submitTask()}
+          onOpenQueue={() => {
+            setWorkflowOpen(false);
+            setQueueOpen(true);
+          }}
           isPolishingPrompt={promptAssist.isPolishing}
           polishingField={promptAssist.polishingField}
           onPolishPrompt={(fieldKey, text) => void promptAssist.polish(fieldKey, text)}
@@ -573,11 +636,11 @@ export function App() {
           client={studio.client}
           canTranslate={
             studio.connectionState === "online" &&
-            !gen.isGenerating &&
+            !taskQueue.hasRunning &&
             !promptAssist.isPolishing
           }
           onToast={pushToast}
-          isGenerating={gen.isGenerating}
+          isGenerating={taskQueue.hasRunning}
           hideImage={lightboxOpen || lightboxMounted}
           galleryExpanded={galleryExpanded}
           imageRef={canvasImageRef}
@@ -606,15 +669,29 @@ export function App() {
         />
       </main>
 
+      <TaskQueueDrawer
+        open={queueOpen}
+        onClose={() => setQueueOpen(false)}
+        queue={taskQueue.queue}
+        serverInfo={studio.serverInfo}
+        nowMs={taskQueue.nowMs}
+        onCancelTask={(id) => void taskQueue.cancelTask(id)}
+        onCancelAll={() => void taskQueue.cancelAll()}
+        onReorderPending={(ids) => void taskQueue.reorderPending(ids)}
+        onRestoreParams={(id) => void handleRestoreTaskParams(id)}
+        onClearHistory={() => void taskQueue.clearHistory()}
+        onViewOutput={handleViewTaskOutput}
+      />
+
       <WorkflowDrawer
         open={workflowOpen}
         onClose={() => setWorkflowOpen(false)}
         recipe={studio.selectedRecipe}
         params={studio.currentParams}
-        activeStage={gen.activeStage}
-        isGenerating={gen.isGenerating}
-        progress={gen.progress}
-        lastTimings={gen.lastTimings ?? studio.selectedItem?.meta?.timings ?? null}
+        activeStage={taskQueue.activeStage}
+        isGenerating={taskQueue.hasRunning}
+        progress={taskQueue.primaryProgress}
+        lastTimings={studio.selectedItem?.meta?.timings ?? null}
         onOpenRecipeConfig={openRecipeConfig}
       />
 
@@ -627,7 +704,7 @@ export function App() {
           scanned={studio.scannedModels}
           draftsByRecipe={studio.loadDraftByRecipe}
           isLoading={isLoadingRecipe}
-          isGenerating={gen.isGenerating}
+          isGenerating={taskQueue.hasActive}
           importErrors={jsonIO.importErrors}
           importSuccess={jsonIO.importSuccess}
           onUpdateDraft={(recipeId, draft) =>
@@ -654,7 +731,7 @@ export function App() {
         client={studio.client}
         canTranslate={
           studio.connectionState === "online" &&
-          !gen.isGenerating &&
+          !taskQueue.hasRunning &&
           !promptAssist.isPolishing
         }
         onToast={pushToast}

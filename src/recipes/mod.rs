@@ -196,6 +196,22 @@ pub trait RegisteredRecipe: Send + Sync {
         req: LoadRecipeRequest,
         allow_absolute_paths: bool,
     ) -> Result<Box<dyn LoadedRecipe>>;
+
+    /// Whether this recipe natively supports multi-GPU Pipeline Parallelism (PP).
+    fn supports_pp(&self) -> bool {
+        false
+    }
+
+    /// Load a multi-GPU Pipeline Parallel instance spanning `devices`.
+    fn load_pp(
+        &self,
+        _devices: &[i32],
+        _models_dir: &Path,
+        _req: LoadRecipeRequest,
+        _allow_absolute_paths: bool,
+    ) -> Result<Box<dyn LoadedRecipe>> {
+        bail!("Recipe '{}' does not support Pipeline Parallelism", self.id())
+    }
 }
 
 pub struct RecipeRegistry {

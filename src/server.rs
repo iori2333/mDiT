@@ -4,9 +4,13 @@ use crate::prompt_assist::{
 };
 use crate::ratings::{self, ImageAnnotation};
 use crate::recipes::{
-    is_cancelled_err, GenerateContext, LoadedRecipe, RecipeRegistry, StoryboardPlan,
+    is_cancelled_err, GenerateContext, GeneratedOutput, LoadedRecipe, RecipeRegistry, StoryboardPlan,
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest, MditRequestFile};
+use crate::scheduler::{
+    validate_devices_against_count, LoadedPool, ParallelMode, QueueTask, QueueTaskStatus,
+    QueuedTaskPayload, TaskQueue, WorkerLease,
+};
 
 use anyhow::{bail, Result};
 use axum::body::{Body, Bytes};
@@ -30,11 +34,14 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncSeekExt};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{
+    broadcast, mpsc, Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, RwLock as AsyncRwLock,
+    Semaphore,
+};
 use tower_http::cors::{Any, CorsLayer};
 
 const DEFAULT_THUMB_SIZE: u32 = 160;
@@ -46,8 +53,8 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const THUMB_CACHE_MAX_ENTRIES: usize = 1024;
 const THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const THUMB_MAX_CONCURRENT_DECODES: usize = 4;
-const WS_DISCONNECT_GRACE_SECS: u64 = 30;
-const FINISHED_JOB_TTL_SECS: u64 = 60;
+const MAX_CONCURRENT_ENCODES: usize = 2;
+const QUEUE_PROGRESS_THROTTLE_MS: u64 = 120;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
@@ -557,6 +564,9 @@ struct LoadedSnapshot {
     recipe_id: String,
     residency: String,
     startup_load_ms: f64,
+    devices: Vec<i32>,
+    parallel_mode: String,
+    concurrency: usize,
     models: Value,
     pipeline: Value,
 }
@@ -566,112 +576,8 @@ struct JobEntry {
     notify: Arc<Notify>,
 }
 
-struct GenerateJobState {
-    stage: String,
-    last_progress: Option<Value>,
-    first_batch_filename: Option<String>,
-    terminal: Option<(String, Value)>,
-    attached_conns: usize,
-    watchdog_gen: u64,
-}
-
-struct GenerateJob {
-    request_id: String,
-    recipe: String,
-    batch_count: u32,
-    batch_size: u32,
-    started_at_ms: u64,
-    events: broadcast::Sender<(String, Value)>,
-    state: StdMutex<GenerateJobState>,
-}
-
-impl GenerateJob {
-    fn new(request_id: String, recipe: String, batch_count: u32, batch_size: u32) -> Self {
-        let started_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let (events, _) = broadcast::channel(128);
-        Self {
-            request_id,
-            recipe,
-            batch_count,
-            batch_size,
-            started_at_ms,
-            events,
-            state: StdMutex::new(GenerateJobState {
-                stage: "accepted".to_string(),
-                last_progress: None,
-                first_batch_filename: None,
-                terminal: None,
-                attached_conns: 1,
-                watchdog_gen: 0,
-            }),
-        }
-    }
-
-    fn record_event(&self, ev_name: &str, mut payload: Value) {
-        if ev_name == "accepted" {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("started_at_ms".into(), json!(self.started_at_ms));
-            }
-        }
-        if let Ok(mut st) = self.state.lock() {
-            match ev_name {
-                "accepted" | "queued" | "started" => {
-                    st.stage = ev_name.to_string();
-                }
-                "progress" => {
-                    if let Some(stage) = payload.get("stage").and_then(|v| v.as_str()) {
-                        st.stage = stage.to_string();
-                    }
-                    st.last_progress = Some(payload.clone());
-                }
-                "batch_completed" => {
-                    if payload.get("batch_index").and_then(|v| v.as_u64()) == Some(0) {
-                        if let Some(fname) =
-                            payload.get("first_filename").and_then(|v| v.as_str())
-                        {
-                            st.first_batch_filename = Some(fname.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let _ = self.events.send((ev_name.to_string(), payload));
-    }
-
-    fn mark_terminal(&self, ev_name: &str, payload: &Value) {
-        if let Ok(mut st) = self.state.lock() {
-            st.terminal = Some((ev_name.to_string(), payload.clone()));
-        }
-    }
-
-    fn emit_terminal(&self, ev_name: &str, payload: Value) {
-        let _ = self.events.send((ev_name.to_string(), payload));
-    }
-
-    fn summary_json(&self) -> Option<Value> {
-        let st = self.state.lock().ok()?;
-        if st.terminal.is_some() {
-            return None;
-        }
-        Some(json!({
-            "request_id": self.request_id,
-            "recipe": self.recipe,
-            "stage": st.stage,
-            "started_at_ms": self.started_at_ms,
-            "batch_count": self.batch_count,
-            "batch_size": self.batch_size,
-            "progress": st.last_progress,
-            "first_batch_filename": st.first_batch_filename,
-            "attached_clients": st.attached_conns,
-        }))
-    }
-}
-
 struct CachedLlm {
+    device_id: i32,
     model_path: PathBuf,
     arch: String,
     handle: SendLlmSessionHandle,
@@ -679,17 +585,22 @@ struct CachedLlm {
 
 pub struct ServerState {
     pub registry: Arc<RecipeRegistry>,
-    pub device_id: i32,
+    pub devices: Vec<i32>,
+    pub default_parallel: ParallelMode,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     ratings_lock: StdMutex<()>,
-    gpu_slot: AsyncMutex<Option<Arc<dyn LoadedRecipe>>>,
+    recipe_pool: Arc<AsyncRwLock<Option<Arc<LoadedPool>>>>,
+    standalone_llm_lock: AsyncMutex<()>,
     cached_llm: StdMutex<Option<CachedLlm>>,
     snapshot: RwLock<Option<LoadedSnapshot>>,
     loading_recipe: RwLock<Option<String>>,
-    jobs: StdMutex<HashMap<String, JobEntry>>,
-    generate_jobs: StdMutex<HashMap<String, Arc<GenerateJob>>>,
-    ws_disconnect_grace: Duration,
+    /// Ephemeral jobs (`prompt_assist`) cancelled immediately if owning WS disconnects.
+    ephemeral_jobs: StdMutex<HashMap<String, JobEntry>>,
+    /// Persistent multi-GPU generation task queue (survives WS disconnects).
+    pub queue: Arc<TaskQueue>,
+    encode_sem: Arc<Semaphore>,
+    dispatcher_started: AtomicBool,
     thumb_cache: StdMutex<ThumbCache>,
     thumb_sem: Arc<Semaphore>,
     ws_broadcast: broadcast::Sender<String>,
@@ -698,12 +609,32 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    #[cfg(test)]
     pub fn new(
         registry: RecipeRegistry,
         device_id: i32,
         models_dir: PathBuf,
         output_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::with_devices(
+            registry,
+            vec![device_id],
+            ParallelMode::Auto,
+            models_dir,
+            output_dir,
+        )
+    }
+
+    pub fn with_devices(
+        registry: RecipeRegistry,
+        devices: Vec<i32>,
+        default_parallel: ParallelMode,
+        models_dir: PathBuf,
+        output_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        if devices.is_empty() {
+            bail!("At least one CUDA device must be configured.");
+        }
         let output_dir = match output_dir {
             Some(d) => {
                 fs::create_dir_all(&d)?;
@@ -712,20 +643,23 @@ impl ServerState {
             None => None,
         };
         let models_dir = models_dir.canonicalize().unwrap_or(models_dir);
-        let (ws_broadcast, _) = broadcast::channel(64);
+        let (ws_broadcast, _) = broadcast::channel(128);
         Ok(Self {
             registry: Arc::new(registry),
-            device_id,
+            devices,
+            default_parallel,
             models_dir,
             output_dir,
             ratings_lock: StdMutex::new(()),
-            gpu_slot: AsyncMutex::new(None),
+            recipe_pool: Arc::new(AsyncRwLock::new(None)),
+            standalone_llm_lock: AsyncMutex::new(()),
             cached_llm: StdMutex::new(None),
             snapshot: RwLock::new(None),
             loading_recipe: RwLock::new(None),
-            jobs: StdMutex::new(HashMap::new()),
-            generate_jobs: StdMutex::new(HashMap::new()),
-            ws_disconnect_grace: Duration::from_secs(WS_DISCONNECT_GRACE_SECS),
+            ephemeral_jobs: StdMutex::new(HashMap::new()),
+            queue: Arc::new(TaskQueue::new()),
+            encode_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ENCODES)),
+            dispatcher_started: AtomicBool::new(false),
             thumb_cache: StdMutex::new(ThumbCache::new()),
             thumb_sem: Arc::new(Semaphore::new(THUMB_MAX_CONCURRENT_DECODES)),
             ws_broadcast,
@@ -743,6 +677,20 @@ impl ServerState {
         self.broadcast_ws("server_info", self.info_json());
     }
 
+    pub fn broadcast_queue_snapshot(&self) {
+        self.broadcast_ws("queue_snapshot", self.queue.snapshot_json());
+    }
+
+    fn broadcast_queue_progress(&self, request_id: &str, progress: Value) {
+        self.broadcast_ws(
+            "queue_progress",
+            json!({
+                "request_id": request_id,
+                "progress": progress,
+            }),
+        );
+    }
+
     pub fn broadcast_outputs_changed(&self) {
         self.broadcast_ws("outputs_changed", self.outputs_json());
     }
@@ -755,10 +703,10 @@ impl ServerState {
         })
     }
 
-    fn register_job(&self, request_id: &str) -> (Arc<AtomicBool>, Arc<Notify>) {
+    fn register_ephemeral_job(&self, request_id: &str) -> (Arc<AtomicBool>, Arc<Notify>) {
         let cancel = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
-        if let Ok(mut map) = self.jobs.lock() {
+        if let Ok(mut map) = self.ephemeral_jobs.lock() {
             map.insert(
                 request_id.to_string(),
                 JobEntry {
@@ -770,31 +718,46 @@ impl ServerState {
         (cancel, notify)
     }
 
-    fn unregister_job(&self, request_id: &str) {
-        if let Ok(mut map) = self.jobs.lock() {
+    fn unregister_ephemeral_job(&self, request_id: &str) {
+        if let Ok(mut map) = self.ephemeral_jobs.lock() {
             map.remove(request_id);
         }
     }
 
     pub fn cancel_job(&self, request_id: &str) -> bool {
-        if let Ok(map) = self.jobs.lock() {
+        let mut found = false;
+        if let Ok(map) = self.ephemeral_jobs.lock() {
             if let Some(entry) = map.get(request_id) {
                 entry.cancel.store(true, Ordering::SeqCst);
                 entry.notify.notify_waiters();
-                return true;
+                found = true;
             }
         }
-        false
+        let (q_found, _) = self.queue.cancel_task(request_id, "Cancelled by user");
+        if q_found {
+            found = true;
+            self.broadcast_queue_snapshot();
+            self.broadcast_server_info();
+            self.queue.wake();
+        }
+        found
     }
 
     pub fn cancel_all(&self, reason: &str) -> usize {
         let mut count = 0;
-        if let Ok(map) = self.jobs.lock() {
+        if let Ok(map) = self.ephemeral_jobs.lock() {
             for entry in map.values() {
                 entry.cancel.store(true, Ordering::SeqCst);
                 entry.notify.notify_waiters();
                 count += 1;
             }
+        }
+        let q_count = self.queue.cancel_all(reason);
+        count += q_count;
+        if q_count > 0 {
+            self.broadcast_queue_snapshot();
+            self.broadcast_server_info();
+            self.queue.wake();
         }
         if count > 0 {
             println!("[mdit-server] cancelling {count} active/queued request(s): {reason}");
@@ -802,65 +765,207 @@ impl ServerState {
         count
     }
 
-    fn active_job_count(&self) -> usize {
-        self.jobs.lock().map(|m| m.len()).unwrap_or(0)
+    fn active_ephemeral_count(&self) -> usize {
+        self.ephemeral_jobs.lock().map(|m| m.len()).unwrap_or(0)
     }
 
-    fn try_register_generate_job(
-        &self,
-        request_id: &str,
-        recipe: &str,
-        batch_count: u32,
-        batch_size: u32,
-    ) -> std::result::Result<Arc<GenerateJob>, (String, Option<String>)> {
+    pub fn ensure_dispatcher_started(self: &Arc<Self>) {
+        if self.dispatcher_started.swap(true, Ordering::SeqCst) {
+            self.queue.wake();
+            return;
+        }
+        let st = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let notified = st.queue.notified();
+                tokio::pin!(notified);
+
+                if st.try_dispatch_one() {
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = st.shutdown_notify.notified() => break,
+                    _ = notified => {}
+                }
+            }
+        });
+    }
+
+    fn try_dispatch_one(self: &Arc<Self>) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) || self.queue.pending_len() == 0 {
+            return false;
+        }
+        let Ok(pool_read) = Arc::clone(&self.recipe_pool).try_read_owned() else {
+            return false;
+        };
+        let Some(pool) = pool_read.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        let Some(lease) = pool.try_acquire_lease() else {
+            return false;
+        };
+        let Some(task) = self.queue.pop_next_pending(lease.label.clone()) else {
+            return false;
+        };
+
+        self.broadcast_queue_snapshot();
+        self.broadcast_server_info();
+
+        let st = Arc::clone(self);
+        tokio::spawn(async move {
+            let req_id = task.request_id.clone();
+            let last_bcast = Arc::new(StdMutex::new((
+                Instant::now() - Duration::from_secs(1),
+                String::new(),
+                -1i64,
+            )));
+            let st_ev = Arc::clone(&st);
+            let task_ev = Arc::clone(&task);
+            let req_ev = req_id.clone();
+            let last_bcast_ev = Arc::clone(&last_bcast);
+
+            let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev_name, payload| {
+                task_ev.record_event(ev_name, payload.clone());
+                if ev_name == "progress" {
+                    let stage = payload
+                        .get("stage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let step = payload.get("step").and_then(|v| v.as_i64()).unwrap_or(-1);
+                    let should_bcast = if let Ok(mut guard) = last_bcast_ev.lock() {
+                        let now = Instant::now();
+                        let changed = guard.1 != stage || guard.2 != step;
+                        if changed
+                            || now.duration_since(guard.0)
+                                >= Duration::from_millis(QUEUE_PROGRESS_THROTTLE_MS)
+                        {
+                            *guard = (now, stage, step);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if should_bcast {
+                        st_ev.broadcast_queue_progress(&req_ev, payload);
+                    }
+                } else if ev_name == "batch_completed" || ev_name == "started" {
+                    st_ev.broadcast_queue_snapshot();
+                }
+            });
+
+            let outcome = Arc::clone(&st)
+                .execute_queued_task(Arc::clone(&task), pool_read, pool, lease, emit)
+                .await;
+
+            let (status, term_ev, term_payload, err_opt) = match outcome {
+                Ok(val) => (QueueTaskStatus::Completed, "result", val, None),
+                Err(e) if is_cancelled_err(&e) => {
+                    let msg = format_err_chain(&e);
+                    (
+                        QueueTaskStatus::Cancelled,
+                        "cancelled",
+                        json!({ "request_id": req_id, "reason": msg }),
+                        Some(msg),
+                    )
+                }
+                Err(e) => {
+                    let msg = format_err_chain(&e);
+                    (
+                        QueueTaskStatus::Failed,
+                        "error",
+                        json!({ "request_id": req_id, "error": msg }),
+                        Some(msg),
+                    )
+                }
+            };
+
+            st.queue
+                .finish_task(&req_id, status, term_ev, term_payload, err_opt);
+            st.broadcast_queue_snapshot();
+            st.broadcast_server_info();
+            st.queue.wake();
+        });
+
+        true
+    }
+
+    pub fn submit_generate_task(
+        self: &Arc<Self>,
+        body: GenerateApiBody,
+    ) -> std::result::Result<
+        (Arc<QueueTask>, usize, broadcast::Receiver<(String, Value)>),
+        (StatusCode, String),
+    > {
+        body.validate_envelope()
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server is shutting down.".to_string(),
+            ));
+        }
         if let Ok(lr) = self.loading_recipe.read() {
             if let Some(ref loading) = *lr {
                 return Err((
+                    StatusCode::CONFLICT,
                     format!("Recipe '{loading}' is currently loading. Please wait."),
-                    None,
                 ));
             }
         }
-        let mut map = self.generate_jobs.lock().map_err(|_| {
-            ("Server job registry lock poisoned.".to_string(), None)
-        })?;
-        for existing in map.values() {
-            let is_running = existing
-                .state
-                .lock()
-                .map(|s| s.terminal.is_none())
-                .unwrap_or(false);
-            if is_running {
-                return Err((
-                    "Another generation is already in progress.".to_string(),
-                    Some(existing.request_id.clone()),
-                ));
+        {
+            let snap = self.snapshot.read().ok().and_then(|g| g.clone());
+            match snap {
+                None => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "No recipe is currently loaded. Select and load a recipe first."
+                            .to_string(),
+                    ));
+                }
+                Some(ref s) if s.recipe_id != body.recipe => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Loaded recipe '{}' does not match requested recipe '{}'. Switch recipe first.",
+                            s.recipe_id, body.recipe
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
-        let job = Arc::new(GenerateJob::new(
-            request_id.to_string(),
-            recipe.to_string(),
-            batch_count,
-            batch_size,
-        ));
-        map.insert(request_id.to_string(), Arc::clone(&job));
-        Ok(job)
-    }
+        if let Ok(pool_guard) = self.recipe_pool.try_read() {
+            if let Some(ref pool) = *pool_guard {
+                pool.primary_recipe()
+                    .validate_params(&body.params)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format_err_chain(&e)))?;
+            }
+        }
 
-    fn active_generate_job_json(&self) -> Option<Value> {
-        let map = self.generate_jobs.lock().ok()?;
-        let mut active: Vec<Arc<GenerateJob>> = map
-            .values()
-            .filter(|j| {
-                j.state
-                    .lock()
-                    .map(|s| s.terminal.is_none())
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        active.sort_by_key(|j| j.started_at_ms);
-        active.into_iter().find_map(|j| j.summary_json())
+        let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
+        let payload = QueuedTaskPayload {
+            recipe: body.recipe,
+            params: body.params,
+            return_base64: body.return_base64,
+            save_name: body.save_name,
+            batch_count: body.batch_count.max(1),
+            batch_size: body.batch_size.max(1),
+        };
+        let (task, pos, ev_rx) = self
+            .queue
+            .submit_and_subscribe(request_id, payload)
+            .map_err(|m| (StatusCode::TOO_MANY_REQUESTS, m))?;
+        self.ensure_dispatcher_started();
+        self.broadcast_queue_snapshot();
+        self.broadcast_server_info();
+        Ok((task, pos, ev_rx))
     }
 
     fn spawn_generate_forwarder(
@@ -900,28 +1005,13 @@ impl ServerState {
         request_id: Option<&str>,
         correlation_id: Option<String>,
         tx: mpsc::UnboundedSender<String>,
-        conn_jobs: &Arc<StdMutex<ConnJobs>>,
     ) {
-        let job_opt: Option<Arc<GenerateJob>> = self.generate_jobs.lock().ok().and_then(|map| {
-            if let Some(req_id) = request_id {
-                map.get(req_id).cloned()
-            } else {
-                let mut running: Vec<Arc<GenerateJob>> = map
-                    .values()
-                    .filter(|j| {
-                        j.state
-                            .lock()
-                            .map(|s| s.terminal.is_none())
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect();
-                running.sort_by_key(|j| j.started_at_ms);
-                running.into_iter().next()
-            }
-        });
+        let task_opt = match request_id {
+            Some(req_id) => self.queue.get_task(req_id),
+            None => self.queue.first_active_task(),
+        };
 
-        let Some(job) = job_opt else {
+        let Some(task) = task_opt else {
             let _ = tx.send(ws_generate_event(
                 correlation_id.as_deref(),
                 "not_found",
@@ -930,49 +1020,22 @@ impl ServerState {
             return;
         };
 
-        let (ev_rx, snapshot_stage, snapshot_progress, first_batch_filename, terminal) = {
-            let Ok(mut st) = job.state.lock() else {
-                let _ = tx.send(ws_generate_event(
-                    correlation_id.as_deref(),
-                    "not_found",
-                    json!({ "request_id": job.request_id }),
-                ));
-                return;
-            };
-            let rx = job.events.subscribe();
-            if let Some(ref term) = st.terminal {
-                (rx, st.stage.clone(), None, None, Some(term.clone()))
-            } else {
-                let newly_attached = conn_jobs
-                    .lock()
-                    .map(|mut cj| cj.attached_gen.insert(job.request_id.clone()))
-                    .unwrap_or(false);
-                if newly_attached {
-                    st.attached_conns += 1;
-                    st.watchdog_gen = st.watchdog_gen.wrapping_add(1);
-                }
-                (
-                    rx,
-                    st.stage.clone(),
-                    st.last_progress.clone(),
-                    st.first_batch_filename.clone(),
-                    None,
-                )
-            }
-        };
+        let ev_rx = task.events.subscribe();
+        let (terminal, last_progress, started_at_ms) = task.replay_snapshot();
+        let status = task.status();
 
         let _ = tx.send(ws_generate_event(
             correlation_id.as_deref(),
             "accepted",
             json!({
-                "request_id": job.request_id,
-                "recipe": job.recipe,
-                "batch_count": job.batch_count,
-                "batch_size": job.batch_size,
-                "started_at_ms": job.started_at_ms,
+                "request_id": task.request_id,
+                "recipe": task.recipe,
+                "batch_count": task.batch_count,
+                "batch_size": task.batch_size,
+                "started_at_ms": started_at_ms,
                 "attached": true,
                 "finished": terminal.is_some(),
-                "first_batch_filename": first_batch_filename,
+                "status": status.as_str(),
             }),
         ));
 
@@ -985,98 +1048,37 @@ impl ServerState {
             return;
         }
 
-        if let Some(progress) = snapshot_progress {
+        if let Some(progress) = last_progress {
             let _ = tx.send(ws_generate_event(
                 correlation_id.as_deref(),
                 "progress",
                 progress,
             ));
-        } else if snapshot_stage == "queued" {
+        } else if status == QueueTaskStatus::Queued {
             let _ = tx.send(ws_generate_event(
                 correlation_id.as_deref(),
                 "queued",
-                json!({ "request_id": job.request_id }),
+                json!({ "request_id": task.request_id }),
             ));
-        } else if snapshot_stage == "started" {
+        } else if status == QueueTaskStatus::Running {
             let _ = tx.send(ws_generate_event(
                 correlation_id.as_deref(),
                 "started",
-                json!({ "request_id": job.request_id }),
+                json!({ "request_id": task.request_id }),
             ));
         }
 
         Self::spawn_generate_forwarder(ev_rx, tx, correlation_id);
     }
 
-    fn detach_generate_job(self: &Arc<Self>, request_id: &str) {
-        let job_opt = self
-            .generate_jobs
-            .lock()
-            .ok()
-            .and_then(|map| map.get(request_id).cloned());
-        let Some(job) = job_opt else {
-            return;
-        };
-
-        let watchdog_gen = {
-            let Ok(mut st) = job.state.lock() else {
-                return;
-            };
-            st.attached_conns = st.attached_conns.saturating_sub(1);
-            if st.attached_conns > 0 || st.terminal.is_some() {
-                return;
-            }
-            st.watchdog_gen = st.watchdog_gen.wrapping_add(1);
-            st.watchdog_gen
-        };
-
-        let st_c = Arc::clone(self);
-        let req_id = request_id.to_string();
-        let grace = self.ws_disconnect_grace;
-        println!(
-            "[mdit-server] client disconnected during generation '{req_id}'; starting {:.0}s watchdog",
-            grace.as_secs_f64()
-        );
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(grace) => {}
-                _ = st_c.shutdown_notify.notified() => return,
-            }
-            let should_cancel = job
-                .state
-                .lock()
-                .map(|s| {
-                    s.attached_conns == 0
-                        && s.watchdog_gen == watchdog_gen
-                        && s.terminal.is_none()
-                })
-                .unwrap_or(false);
-            if should_cancel {
-                println!(
-                    "[mdit-server] watchdog expired ({:.0}s without client): cancelling generation '{req_id}'",
-                    grace.as_secs_f64()
-                );
-                st_c.cancel_job(&req_id);
-            }
-        });
-    }
-
-    fn schedule_generate_job_cleanup(self: &Arc<Self>, request_id: String) {
-        let st_c = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(FINISHED_JOB_TTL_SECS)) => {}
-                _ = st_c.shutdown_notify.notified() => return,
-            }
-            if let Ok(mut map) = st_c.generate_jobs.lock() {
-                map.remove(&request_id);
-            }
-        });
-    }
-
-    fn clear_cached_llm(&self) {
+    fn clear_cached_llm(&self, device_filter: Option<i32>) {
         if let Ok(mut guard) = self.cached_llm.lock() {
-            if guard.take().is_some() {
+            let should_clear = match (guard.as_ref(), device_filter) {
+                (Some(c), Some(dev)) => c.device_id == dev,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_clear && guard.take().is_some() {
                 println!("[mdit-server] released cached prompt-assist LLM from VRAM");
             }
         }
@@ -1090,8 +1092,25 @@ impl ServerState {
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
         }
-        // Validate recipe exists in registry before interrupting active requests.
-        let _ = self.registry.get(&req.recipe)?;
+        // Validate recipe exists, device list, and parallel mode before interrupting active requests.
+        let desc = self.registry.get(&req.recipe)?;
+        let target_devices = match req.devices.as_ref().filter(|d| !d.is_empty()) {
+            Some(list) => list.clone(),
+            None => self.devices.clone(),
+        };
+        let dev_count = core_ffi::cuda_device_count()?;
+        validate_devices_against_count(&target_devices, dev_count)?;
+        let requested_mode = match req.parallel.as_deref() {
+            Some(raw) => ParallelMode::parse(raw)?,
+            None => self.default_parallel,
+        };
+        let prefer_pp = req.recipe.starts_with("minimax_h3/");
+        let effective_mode = crate::scheduler::resolve_parallel_mode(
+            requested_mode,
+            &target_devices,
+            desc.supports_pp(),
+            prefer_pp,
+        )?;
 
         // Atomically claim the loading_recipe slot so concurrent tabs cannot stack
         // duplicate multi-GB weight reloads.
@@ -1118,87 +1137,107 @@ impl ServerState {
         }
         let _loading_guard = LoadingGuard { state: self };
 
-        // Interrupt all running / queued generation requests before acquiring GPU slot.
+        // Interrupt all running / queued generation requests before acquiring exclusive pool lock.
         let cancelled = self.cancel_all(&format!("switching/loading recipe '{}'", req.recipe));
         if cancelled > 0 {
             println!("[mdit-server] waiting for {cancelled} cancelled request(s) to unwind...");
         }
         self.broadcast_server_info();
 
-        let mut slot = self.gpu_slot.lock().await;
+        let mut pool_guard = self.recipe_pool.write().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
         }
 
-        // Release any cached standalone LLM and previous recipe before loading new weights.
-        self.clear_cached_llm();
-        if slot.is_some() {
-            println!("[mdit-server] unloading previous recipe to release VRAM...");
-            *slot = None;
+        // Release any cached standalone LLM and previous recipe pool before loading new weights.
+        self.clear_cached_llm(None);
+        if pool_guard.is_some() {
+            println!("[mdit-server] unloading previous recipe pool to release VRAM...");
+            *pool_guard = None;
             if let Ok(mut snap) = self.snapshot.write() {
                 *snap = None;
             }
         }
 
         println!(
-            "[mdit-server] loading recipe={} residency={} on cuda:{}...",
-            req.recipe, req.residency, self.device_id
+            "[mdit-server] loading recipe={} residency={} devices={:?} parallel={}...",
+            req.recipe,
+            req.residency,
+            target_devices,
+            effective_mode.as_str()
         );
 
         let registry = Arc::clone(&self.registry);
-        let device_id = self.device_id;
+        let devices_c = target_devices.clone();
         let models_dir = self.models_dir.clone();
         let req_clone = req.clone();
-        let loaded_box = tokio::task::spawn_blocking(move || {
-            let desc = registry.get(&req_clone.recipe)?;
-            desc.load(device_id, &models_dir, req_clone, allow_absolute_paths)
+        let pool = tokio::task::spawn_blocking(move || {
+            LoadedPool::load(
+                &registry,
+                &devices_c,
+                effective_mode,
+                &models_dir,
+                req_clone,
+                allow_absolute_paths,
+            )
         })
         .await??;
 
-        let loaded: Arc<dyn LoadedRecipe> = Arc::from(loaded_box);
+        let primary = pool.primary_recipe();
         let snap = LoadedSnapshot {
-            recipe_id: loaded.id().to_string(),
-            residency: loaded.residency().to_string(),
-            startup_load_ms: loaded.startup_load_ms(),
-            models: loaded.models_json(),
-            pipeline: loaded.pipeline_spec(self.output_dir.as_deref()),
+            recipe_id: primary.id().to_string(),
+            residency: primary.residency().to_string(),
+            startup_load_ms: primary.startup_load_ms(),
+            devices: pool.devices().to_vec(),
+            parallel_mode: pool.mode_label().to_string(),
+            concurrency: pool.concurrency(),
+            models: primary.models_json(),
+            pipeline: primary.pipeline_spec(self.output_dir.as_deref()),
         };
 
         println!(
-            "[mdit-server] recipe '{}' ready in {:.2}s",
+            "[mdit-server] recipe '{}' ready on {:?} (mode={}, concurrency={}) in {:.2}s",
             snap.recipe_id,
+            snap.devices,
+            snap.parallel_mode,
+            snap.concurrency,
             snap.startup_load_ms / 1000.0
         );
 
-        *slot = Some(loaded);
+        *pool_guard = Some(Arc::new(pool));
         if let Ok(mut s) = self.snapshot.write() {
             *s = Some(snap);
         }
-        drop(slot);
+        drop(pool_guard);
         drop(_loading_guard);
+        self.ensure_dispatcher_started();
+        self.broadcast_queue_snapshot();
 
         Ok(self.info_json())
     }
 
     pub async fn unload_recipe(self: &Arc<Self>) -> Value {
         self.cancel_all("unloading recipe");
-        let mut slot = self.gpu_slot.lock().await;
-        self.clear_cached_llm();
-        if slot.is_some() {
-            println!("[mdit-server] recipe unloaded; VRAM released");
+        let mut pool_guard = self.recipe_pool.write().await;
+        self.clear_cached_llm(None);
+        if pool_guard.is_some() {
+            println!("[mdit-server] recipe pool unloaded; VRAM released");
         }
-        *slot = None;
+        *pool_guard = None;
         if let Ok(mut s) = self.snapshot.write() {
             *s = None;
         }
-        drop(slot);
+        drop(pool_guard);
         let info = self.info_json();
         self.broadcast_ws("server_info", info.clone());
+        self.broadcast_queue_snapshot();
         info
     }
 
     pub fn info_json(&self) -> Value {
-        let active_requests = self.active_job_count();
+        let (q_running, q_queued, q_history) = self.queue.counts();
+        let active_ephemeral = self.active_ephemeral_count();
+        let active_requests = q_running + q_queued + active_ephemeral;
         let loading = self.loading_recipe.read().ok().and_then(|g| g.clone());
         let snap = self.snapshot.read().ok().and_then(|g| g.clone());
         let descriptors = self.registry.descriptors(&self.models_dir);
@@ -1208,6 +1247,11 @@ impl ServerState {
             .map(|d| {
                 let is_active = snap.as_ref().map(|s| s.recipe_id == d.id).unwrap_or(false);
                 let active_meta = if is_active { snap.as_ref() } else { None };
+                let supports_pp = self
+                    .registry
+                    .get(&d.id)
+                    .map(|r| r.supports_pp())
+                    .unwrap_or(false);
                 json!({
                     "id": d.id,
                     "family": d.family,
@@ -1215,6 +1259,7 @@ impl ServerState {
                     "description": d.description,
                     "active": is_active,
                     "loaded": is_active,
+                    "supports_pp": supports_pp,
                     "residency_options": d.residency_options,
                     "model_schema": d.model_schema,
                     "request_schema": d.request_schema,
@@ -1228,19 +1273,46 @@ impl ServerState {
             })
             .collect();
 
-        let active_job = self.active_generate_job_json();
+        let active_job = self.queue.first_running_legacy_json();
+        let devices = snap
+            .as_ref()
+            .map(|s| s.devices.as_slice())
+            .unwrap_or(self.devices.as_slice());
+        let parallel_mode = snap
+            .as_ref()
+            .map(|s| s.parallel_mode.as_str())
+            .unwrap_or_else(|| {
+                if self.devices.len() <= 1 {
+                    "single"
+                } else {
+                    self.default_parallel.as_str()
+                }
+            });
+        let concurrency = snap
+            .as_ref()
+            .map(|s| s.concurrency)
+            .unwrap_or(self.devices.len());
 
         json!({
             "status": "ok",
             "runtime": "rust+cxx",
-            "device": self.device_id,
+            "device": devices.first().copied().unwrap_or(0),
+            "devices": devices,
+            "default_devices": &self.devices,
+            "parallel_mode": parallel_mode,
+            "concurrency": concurrency,
             "recipe": snap.as_ref().map(|s| s.recipe_id.as_str()),
             "residency": snap.as_ref().map(|s| s.residency.as_str()),
             "startup_load_ms": snap.as_ref().map(|s| (s.startup_load_ms * 100.0).round() / 100.0).unwrap_or(0.0),
             "loading_recipe": loading,
-            "busy": active_requests > 0,
+            "busy": q_running > 0 || active_ephemeral > 0,
             "active_requests": active_requests,
             "active_job": active_job,
+            "queue_counts": {
+                "running": q_running,
+                "queued": q_queued,
+                "history": q_history,
+            },
             "models_dir": self.models_dir.display().to_string(),
             "output_dir": self.output_dir.as_ref().map(|d| d.display().to_string()),
             "active_models": snap.as_ref().map(|s| &s.models),
@@ -1629,16 +1701,22 @@ impl ServerState {
     async fn execute_storyboard(
         self: &Arc<Self>,
         request_id: String,
-        body: GenerateApiBody,
-        loaded: Arc<dyn LoadedRecipe>,
+        save_name: Option<String>,
+        pool_read: OwnedRwLockReadGuard<Option<Arc<LoadedPool>>>,
+        pool: Arc<LoadedPool>,
+        lease: WorkerLease,
         plan: StoryboardPlan,
         cancel: Arc<AtomicBool>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<Value> {
         let Some(ref out_dir) = self.output_dir else {
+            drop(lease);
+            drop(pool_read);
+            self.queue.wake();
             bail!("Storyboard generation requires an output directory.");
         };
 
+        let loaded = Arc::clone(&lease.recipe);
         let models_cfg = loaded.models_json();
         let residency = loaded.residency().to_string();
         let recipe_id = loaded.id().to_string();
@@ -1651,7 +1729,7 @@ impl ServerState {
         let short_id = &request_id[..request_id.len().min(4)];
         let prefix = recipe_id.replace('/', "_");
         let folder_name = build_output_folder_name(
-            body.save_name.as_deref(),
+            save_name.as_deref(),
             &prefix,
             &ts,
             short_id,
@@ -1671,6 +1749,631 @@ impl ServerState {
 
         let sb_batch_id = request_id.clone();
         let t_total0 = Instant::now();
+
+        struct ShotCompleted {
+            idx: usize,
+            width: i32,
+            height: i32,
+            fps: i32,
+            seed: u64,
+            entry_json: Value,
+            stitch_spec: crate::video_encode::StitchShotSpec,
+            poster_bytes: Option<Vec<u8>>,
+            thumb_bytes: Option<Bytes>,
+        }
+
+        let encode_and_save_shot = {
+            let st_enc = Arc::clone(self);
+            let req_id_enc = request_id.clone();
+            let sb_batch_enc = sb_batch_id.clone();
+            let folder_enc = folder_name.clone();
+            let sb_dir_enc = sb_dir.clone();
+            let recipe_enc = recipe_id.clone();
+            let residency_enc = residency.clone();
+            let models_enc = models_cfg.clone();
+            let emit_enc = Arc::clone(&emit);
+            let cancel_enc = Arc::clone(&cancel);
+            move |i: usize, shot_index: usize, gen_out: GeneratedOutput| {
+                let st = Arc::clone(&st_enc);
+                let request_id = req_id_enc.clone();
+                let sb_batch_id = sb_batch_enc.clone();
+                let folder_name = folder_enc.clone();
+                let sb_dir = sb_dir_enc.clone();
+                let recipe_id = recipe_enc.clone();
+                let residency = residency_enc.clone();
+                let models_cfg = models_enc.clone();
+                let emit = Arc::clone(&emit_enc);
+                let cancel = Arc::clone(&cancel_enc);
+                async move {
+                    if cancel.load(Ordering::SeqCst) || st.shutting_down.load(Ordering::SeqCst) {
+                        bail!("MDIT_CANCELLED: cancelled after shot {shot_index}");
+                    }
+                    let _enc_permit = st
+                        .encode_sem
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Encode semaphore closed"))?;
+                    let Some(vid) = gen_out.videos.into_iter().next() else {
+                        bail!("Storyboard shot #{shot_index} produced no video output");
+                    };
+                    let width = gen_out.width;
+                    let height = gen_out.height;
+                    let src_fps = vid.fps.max(1);
+                    let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
+                    let width_u32 = width as u32;
+                    let height_u32 = height as u32;
+                    let shot_frames = vid.frames;
+                    let shot_dur = (shot_frames as f64) / (src_fps as f64);
+                    let has_audio = !vid.audio_pcm_f32.is_empty();
+                    let shot_seed = vid.seed;
+                    let shot_audio_sr = vid.audio_sample_rate;
+                    let shot_audio_ch = vid.audio_channels;
+
+                    let encode_overall =
+                        (((i as f64) + 0.99) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
+                    emit(
+                        "progress",
+                        json!({
+                            "request_id": request_id,
+                            "stage": "image_encode",
+                            "step": 0,
+                            "total_steps": 0,
+                            "step_ms": 0.0,
+                            "progress": encode_overall,
+                            "shot_index": i,
+                            "shot_count": shot_count,
+                            "shot_progress": 0.99,
+                            "batch_index": i,
+                            "batch_count": shot_count,
+                            "batch_size": 1,
+                        }),
+                    );
+
+                    let shot_file = format!("shot_{:02}.{vid_ext}", shot_index);
+                    let rel_shot = format!("{folder_name}/{shot_file}");
+                    let shot_dest = sb_dir.join(&shot_file);
+
+                    let created_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let mut per_params = gen_out.resolved_params.clone();
+                    if let Some(obj) = per_params.as_object_mut() {
+                        obj.insert("seed".into(), json!(shot_seed));
+                    }
+                    let mut shot_meta = serde_json::to_value(MditRequestFile {
+                        recipe: recipe_id.clone(),
+                        residency: residency.clone(),
+                        models: models_cfg.clone(),
+                        params: per_params,
+                    })?;
+                    if let Some(obj) = shot_meta.as_object_mut() {
+                        obj.insert("width".into(), json!(width));
+                        obj.insert("height".into(), json!(height));
+                        obj.insert("frames".into(), json!(shot_frames));
+                        obj.insert("fps".into(), json!(out_fps));
+                        obj.insert("duration_sec".into(), json!(shot_dur));
+                        obj.insert("audio_sample_rate".into(), json!(shot_audio_sr));
+                        obj.insert("audio_channels".into(), json!(shot_audio_ch));
+                        obj.insert("timings".into(), gen_out.timings.clone());
+                        obj.insert("created_at_ms".into(), json!(created_ms));
+                        obj.insert(
+                            "batch".into(),
+                            json!({
+                                "id": sb_batch_id,
+                                "index": i + 1,
+                                "size": total_items,
+                                "batch_index": i,
+                                "batch_count": shot_count,
+                            }),
+                        );
+                        obj.insert(
+                            "storyboard".into(),
+                            json!({
+                                "role": "shot",
+                                "shot_index": shot_index,
+                                "shot_count": shot_count,
+                                "folder": folder_name,
+                            }),
+                        );
+                    }
+
+                    let shot_meta_c = shot_meta.clone();
+                    let (video_bytes, poster_jpg, thumb_bytes) =
+                        tokio::task::spawn_blocking(move || {
+                            let encoded = crate::video_encode::encode_video_bytes(
+                                &vid.rgb_u8,
+                                width_u32,
+                                height_u32,
+                                shot_frames as u32,
+                                src_fps as u32,
+                                out_fps as u32,
+                                &vid.audio_pcm_f32,
+                                shot_audio_sr as u32,
+                                shot_audio_ch as u32,
+                                &vid.video_encode,
+                                Some(&shot_meta_c),
+                            )?;
+                            let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
+                            let (poster, th) = if vid.rgb_u8.len() >= frame0_len {
+                                let f0 = &vid.rgb_u8[..frame0_len];
+                                let p = encode_image_bytes(
+                                    f0, width_u32, height_u32, "jpeg", 1, 88, None,
+                                )
+                                .ok()
+                                .map(|(b, _)| b);
+                                let t = encode_square_thumbnail_from_rgb(
+                                    f0.to_vec(),
+                                    width_u32,
+                                    height_u32,
+                                    DEFAULT_THUMB_SIZE,
+                                )
+                                .ok()
+                                .map(Bytes::from);
+                                (p, t)
+                            } else {
+                                (None, None)
+                            };
+                            Ok::<_, anyhow::Error>((encoded, poster, th))
+                        })
+                        .await??;
+
+                    fs::write(&shot_dest, &video_bytes)?;
+                    if let Some(ref pbytes) = poster_jpg {
+                        write_sidecar_atomic(&poster_path_for(&shot_dest), pbytes);
+                    }
+                    if let Some(ref tbytes) = thumb_bytes {
+                        write_sidecar_atomic(&thumb_path_for(&shot_dest), tbytes);
+                    }
+
+                    let mut mtime_ms = created_ms;
+                    if let Ok(md) = fs::metadata(&shot_dest) {
+                        mtime_ms = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(created_ms);
+                        if let Some(ref tb) = thumb_bytes {
+                            st.put_cached_thumb(
+                                ThumbCacheKey {
+                                    filename: rel_shot.clone(),
+                                    mtime_ms,
+                                    size_bytes: md.len(),
+                                    size: DEFAULT_THUMB_SIZE,
+                                },
+                                tb.clone(),
+                            );
+                        }
+                    }
+
+                    let enc_shot = encode_url_segment(&rel_shot);
+                    let entry_json = json!({
+                        "width": width,
+                        "height": height,
+                        "seed": shot_seed,
+                        "mime_type": vid_mime,
+                        "image_bytes": video_bytes.len(),
+                        "frames": shot_frames,
+                        "fps": out_fps,
+                        "duration_sec": shot_dur,
+                        "batch_id": sb_batch_id,
+                        "batch_index": i,
+                        "image_index": i + 1,
+                        "saved_path": shot_dest.display().to_string(),
+                        "filename": rel_shot,
+                        "url": format!("/v1/outputs/{enc_shot}"),
+                        "thumb_url": format!("/v1/outputs/{enc_shot}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"),
+                        "poster_url": format!("/v1/outputs/{enc_shot}?poster=1&v={mtime_ms}"),
+                    });
+
+                    st.broadcast_outputs_changed();
+                    emit(
+                        "batch_completed",
+                        json!({
+                            "request_id": request_id,
+                            "batch_index": i,
+                            "batch_count": shot_count,
+                            "batch_size": 1,
+                            "batch_id": sb_batch_id,
+                            "filenames": [rel_shot],
+                            "first_filename": rel_shot,
+                        }),
+                    );
+
+                    Ok::<_, anyhow::Error>(ShotCompleted {
+                        idx: i,
+                        width,
+                        height,
+                        fps: out_fps,
+                        seed: shot_seed,
+                        entry_json,
+                        stitch_spec: crate::video_encode::StitchShotSpec {
+                            filename: shot_file,
+                            duration_sec: shot_dur,
+                            has_audio,
+                        },
+                        poster_bytes: poster_jpg,
+                        thumb_bytes,
+                    })
+                }
+            }
+        };
+
+        let mut completed_shots: Vec<ShotCompleted> = Vec::with_capacity(shot_count);
+
+        if plan.continue_shots || shot_count <= 1 || pool.concurrency() <= 1 {
+            let mut primary_lease = Some(lease);
+            let mut pool_read_opt = Some(pool_read);
+            let mut prev_last_frame_url: Option<String> = None;
+            let mut encode_tasks: tokio::task::JoinSet<Result<ShotCompleted>> =
+                tokio::task::JoinSet::new();
+
+            for (i, shot) in plan.shots.iter().enumerate() {
+                if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                    drop(primary_lease.take());
+                    drop(pool_read_opt.take());
+                    self.queue.wake();
+                    bail!("MDIT_CANCELLED: cancelled before shot {}", shot.shot_index);
+                }
+
+                let shot_start_overall =
+                    ((i as f64) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
+                emit(
+                    "progress",
+                    json!({
+                        "request_id": request_id,
+                        "stage": "started",
+                        "step": 0,
+                        "total_steps": 0,
+                        "step_ms": 0.0,
+                        "progress": shot_start_overall,
+                        "shot_index": i,
+                        "shot_count": shot_count,
+                        "shot_progress": 0.0,
+                        "batch_index": i,
+                        "batch_count": shot_count,
+                        "batch_size": 1,
+                    }),
+                );
+
+                let req_id_c = request_id.clone();
+                let mut shot_params_c = shot.params.clone();
+                if plan.continue_shots {
+                    if let Some(ref prev_url) = prev_last_frame_url {
+                        if let Some(obj) = shot_params_c.as_object_mut() {
+                            let has_explicit = obj
+                                .get("first_frame")
+                                .and_then(|v| v.as_str())
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                            if !has_explicit {
+                                obj.insert("first_frame".into(), json!(prev_url));
+                            }
+                        }
+                    }
+                }
+                let gen_ctx = GenerateContext {
+                    output_dir: self.output_dir.clone(),
+                    allow_local_image_paths: false,
+                    batch_seeds: Vec::new(),
+                };
+                let cancel_c = Arc::clone(&cancel);
+                let loaded_c = Arc::clone(&loaded);
+                let emit_c = Arc::clone(&emit);
+                let emit_mapped: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                    Arc::new(move |ev, mut v| {
+                        if ev == "progress" {
+                            if let Some(obj) = v.as_object_mut() {
+                                let sub = obj
+                                    .get("progress")
+                                    .and_then(|p| p.as_f64())
+                                    .unwrap_or(0.0)
+                                    .clamp(0.0, 1.0);
+                                let overall = ((i as f64) + sub) / ((shot_count as f64) + 0.08);
+                                obj.insert("progress".into(), json!(overall.clamp(0.0, 0.96)));
+                                obj.insert("shot_index".into(), json!(i));
+                                obj.insert("shot_count".into(), json!(shot_count));
+                                obj.insert("shot_progress".into(), json!(sub));
+                                obj.insert("batch_index".into(), json!(i));
+                                obj.insert("batch_count".into(), json!(shot_count));
+                                obj.insert("batch_size".into(), json!(1));
+                            }
+                            emit_c(ev, v);
+                        } else if ev == "started" && i == 0 {
+                            emit_c(ev, v);
+                        }
+                    });
+
+                let gen_out_res = tokio::task::spawn_blocking(move || {
+                    loaded_c.generate(&req_id_c, &shot_params_c, &gen_ctx, cancel_c, emit_mapped)
+                })
+                .await?;
+
+                let gen_out = match gen_out_res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        drop(primary_lease.take());
+                        drop(pool_read_opt.take());
+                        self.queue.wake();
+                        return Err(e);
+                    }
+                };
+
+                if plan.continue_shots {
+                    if let Some(vid) = gen_out.videos.first() {
+                        let w = gen_out.width as u32;
+                        let h = gen_out.height as u32;
+                        if vid.frames > 0 {
+                            let frame_bytes = (w as usize) * (h as usize) * 3;
+                            let last_off = ((vid.frames - 1) as usize) * frame_bytes;
+                            if last_off + frame_bytes <= vid.rgb_u8.len() {
+                                prev_last_frame_url = Some(
+                                    crate::image_input::encode_rgb8_to_data_url(
+                                        &vid.rgb_u8[last_off..last_off + frame_bytes],
+                                        w,
+                                        h,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Release GPU immediately after the final shot finishes GPU inference
+                // (before final shot video encoding & ffmpeg stitching!).
+                if i + 1 == shot_count {
+                    drop(primary_lease.take());
+                    drop(pool_read_opt.take());
+                    self.queue.wake();
+                }
+
+                encode_tasks.spawn(encode_and_save_shot(i, shot.shot_index, gen_out));
+            }
+            drop(primary_lease.take());
+            drop(pool_read_opt.take());
+            self.queue.wake();
+
+            while let Some(res) = encode_tasks.join_next().await {
+                completed_shots.push(res??);
+            }
+        } else {
+            // Non-chained multi-shot storyboard on multi-GPU pool: fan out shots across
+            // primary lease + opportunistic idle peer leases (yield peer leases whenever
+            // another user task enters the queue).
+            let next_idx = Arc::new(AtomicUsize::new(0));
+            let shot_progress = Arc::new(StdMutex::new(vec![0.0f64; shot_count]));
+            let worker_abort = Arc::new(AtomicBool::new(false));
+            let shots_arc = Arc::new(plan.shots.clone());
+            let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<(usize, usize, GeneratedOutput)>();
+
+            let mut gpu_tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+            let extra_workers = pool.concurrency().saturating_sub(1).min(shot_count.saturating_sub(1));
+
+            // Primary GPU worker (holds primary lease until all shots are claimed).
+            {
+                let st = Arc::clone(self);
+                let next_idx = Arc::clone(&next_idx);
+                let shot_progress = Arc::clone(&shot_progress);
+                let shots = Arc::clone(&shots_arc);
+                let cancel = Arc::clone(&cancel);
+                let worker_abort = Arc::clone(&worker_abort);
+                let emit = Arc::clone(&emit);
+                let req_id = request_id.clone();
+                let raw_tx = raw_tx.clone();
+                gpu_tasks.spawn(async move {
+                    let _primary_lease = lease;
+                    loop {
+                        if cancel.load(Ordering::SeqCst)
+                            || worker_abort.load(Ordering::SeqCst)
+                            || st.shutting_down.load(Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        let i = next_idx.fetch_add(1, Ordering::SeqCst);
+                        if i >= shot_count {
+                            break;
+                        }
+                        let shot = &shots[i];
+                        let shot_index = shot.shot_index;
+                        let shot_params_c = shot.params.clone();
+                        let gen_ctx = GenerateContext {
+                            output_dir: st.output_dir.clone(),
+                            allow_local_image_paths: false,
+                            batch_seeds: Vec::new(),
+                        };
+                        let cancel_c = Arc::clone(&cancel);
+                        let loaded_c = Arc::clone(&_primary_lease.recipe);
+                        let emit_c = Arc::clone(&emit);
+                        let prog_c = Arc::clone(&shot_progress);
+                        let req_id_c = req_id.clone();
+                        let emit_mapped: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                            Arc::new(move |ev, mut v| {
+                                if ev == "progress" {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        let sub = obj
+                                            .get("progress")
+                                            .and_then(|p| p.as_f64())
+                                            .unwrap_or(0.0)
+                                            .clamp(0.0, 1.0);
+                                        let overall = if let Ok(mut vec) = prog_c.lock() {
+                                            vec[i] = sub;
+                                            vec.iter().sum::<f64>() / ((shot_count as f64) + 0.08)
+                                        } else {
+                                            ((i as f64) + sub) / ((shot_count as f64) + 0.08)
+                                        };
+                                        obj.insert("progress".into(), json!(overall.clamp(0.0, 0.96)));
+                                        obj.insert("shot_index".into(), json!(i));
+                                        obj.insert("shot_count".into(), json!(shot_count));
+                                        obj.insert("shot_progress".into(), json!(sub));
+                                        obj.insert("batch_index".into(), json!(i));
+                                        obj.insert("batch_count".into(), json!(shot_count));
+                                        obj.insert("batch_size".into(), json!(1));
+                                    }
+                                    emit_c(ev, v);
+                                } else if ev == "started" && i == 0 {
+                                    emit_c(ev, v);
+                                }
+                            });
+                        let gen_out = tokio::task::spawn_blocking(move || {
+                            loaded_c.generate(
+                                &req_id_c,
+                                &shot_params_c,
+                                &gen_ctx,
+                                cancel_c,
+                                emit_mapped,
+                            )
+                        })
+                        .await??;
+                        let _ = raw_tx.send((i, shot_index, gen_out));
+                    }
+                    Ok(())
+                });
+            }
+
+            // Opportunistic peer GPU workers (acquire 1-shot lease only when queue is idle).
+            for _ in 0..extra_workers {
+                let st = Arc::clone(self);
+                let pool = Arc::clone(&pool);
+                let next_idx = Arc::clone(&next_idx);
+                let shot_progress = Arc::clone(&shot_progress);
+                let shots = Arc::clone(&shots_arc);
+                let cancel = Arc::clone(&cancel);
+                let worker_abort = Arc::clone(&worker_abort);
+                let emit = Arc::clone(&emit);
+                let req_id = request_id.clone();
+                let raw_tx = raw_tx.clone();
+                gpu_tasks.spawn(async move {
+                    loop {
+                        if cancel.load(Ordering::SeqCst)
+                            || worker_abort.load(Ordering::SeqCst)
+                            || st.shutting_down.load(Ordering::SeqCst)
+                            || next_idx.load(Ordering::SeqCst) >= shot_count
+                            || st.queue.pending_len() > 0
+                        {
+                            break;
+                        }
+                        let Some(peer_lease) = pool.try_acquire_lease() else {
+                            break;
+                        };
+                        let i = next_idx.fetch_add(1, Ordering::SeqCst);
+                        if i >= shot_count {
+                            drop(peer_lease);
+                            st.queue.wake();
+                            break;
+                        }
+                        let shot = &shots[i];
+                        let shot_index = shot.shot_index;
+                        let shot_params_c = shot.params.clone();
+                        let gen_ctx = GenerateContext {
+                            output_dir: st.output_dir.clone(),
+                            allow_local_image_paths: false,
+                            batch_seeds: Vec::new(),
+                        };
+                        let cancel_c = Arc::clone(&cancel);
+                        let loaded_c = Arc::clone(&peer_lease.recipe);
+                        let emit_c = Arc::clone(&emit);
+                        let prog_c = Arc::clone(&shot_progress);
+                        let req_id_c = req_id.clone();
+                        let emit_mapped: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                            Arc::new(move |ev, mut v| {
+                                if ev == "progress" {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        let sub = obj
+                                            .get("progress")
+                                            .and_then(|p| p.as_f64())
+                                            .unwrap_or(0.0)
+                                            .clamp(0.0, 1.0);
+                                        let overall = if let Ok(mut vec) = prog_c.lock() {
+                                            vec[i] = sub;
+                                            vec.iter().sum::<f64>() / ((shot_count as f64) + 0.08)
+                                        } else {
+                                            ((i as f64) + sub) / ((shot_count as f64) + 0.08)
+                                        };
+                                        obj.insert("progress".into(), json!(overall.clamp(0.0, 0.96)));
+                                        obj.insert("shot_index".into(), json!(i));
+                                        obj.insert("shot_count".into(), json!(shot_count));
+                                        obj.insert("shot_progress".into(), json!(sub));
+                                        obj.insert("batch_index".into(), json!(i));
+                                        obj.insert("batch_count".into(), json!(shot_count));
+                                        obj.insert("batch_size".into(), json!(1));
+                                    }
+                                    emit_c(ev, v);
+                                }
+                            });
+                        let res = tokio::task::spawn_blocking(move || {
+                            loaded_c.generate(
+                                &req_id_c,
+                                &shot_params_c,
+                                &gen_ctx,
+                                cancel_c,
+                                emit_mapped,
+                            )
+                        })
+                        .await;
+                        drop(peer_lease);
+                        st.queue.wake();
+                        let gen_out = res??;
+                        let _ = raw_tx.send((i, shot_index, gen_out));
+                    }
+                    Ok(())
+                });
+            }
+            drop(raw_tx);
+
+            let mut encode_tasks: tokio::task::JoinSet<Result<ShotCompleted>> =
+                tokio::task::JoinSet::new();
+            let mut first_gpu_err: Option<anyhow::Error> = None;
+
+            // Pump completed raw shots into async CPU encoding while draining all GPU tasks.
+            loop {
+                tokio::select! {
+                    Some((i, shot_index, gen_out)) = raw_rx.recv() => {
+                        encode_tasks.spawn(encode_and_save_shot(i, shot_index, gen_out));
+                    }
+                    Some(joined) = gpu_tasks.join_next() => {
+                        match joined {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                worker_abort.store(true, Ordering::SeqCst);
+                                if first_gpu_err.is_none() {
+                                    first_gpu_err = Some(e);
+                                }
+                            }
+                            Err(e) => {
+                                worker_abort.store(true, Ordering::SeqCst);
+                                if first_gpu_err.is_none() {
+                                    first_gpu_err = Some(anyhow::anyhow!("GPU worker failed: {e}"));
+                                }
+                            }
+                        }
+                        if gpu_tasks.is_empty() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+            while let Ok((i, shot_index, gen_out)) = raw_rx.try_recv() {
+                encode_tasks.spawn(encode_and_save_shot(i, shot_index, gen_out));
+            }
+            // All GPU workers have exited; release pool_read and wake next queued task BEFORE encoding/stitching finishes!
+            drop(pool_read);
+            self.queue.wake();
+
+            if let Some(err) = first_gpu_err {
+                return Err(err);
+            }
+            while let Some(res) = encode_tasks.join_next().await {
+                completed_shots.push(res??);
+            }
+        }
+
+        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            bail!("MDIT_CANCELLED: cancelled before storyboard stitch");
+        }
+
+        completed_shots.sort_by_key(|s| s.idx);
         let mut shot_entries_json: Vec<Value> = Vec::with_capacity(shot_count);
         let mut stitch_specs: Vec<crate::video_encode::StitchShotSpec> =
             Vec::with_capacity(shot_count);
@@ -1681,308 +2384,18 @@ impl ServerState {
         let mut first_seed = 0u64;
         let mut first_poster_bytes: Option<Vec<u8>> = None;
         let mut first_thumb_bytes: Option<Bytes> = None;
-        let mut prev_last_frame_url: Option<String> = None;
-
-        for (i, shot) in plan.shots.iter().enumerate() {
-            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-                bail!("MDIT_CANCELLED: cancelled before shot {}", shot.shot_index);
+        for (idx, sc) in completed_shots.into_iter().enumerate() {
+            total_width = sc.width;
+            total_height = sc.height;
+            fps_common = sc.fps;
+            if idx == 0 {
+                first_seed = sc.seed;
+                first_poster_bytes = sc.poster_bytes;
+                first_thumb_bytes = sc.thumb_bytes;
             }
-
-            let shot_start_overall =
-                ((i as f64) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
-            emit(
-                "progress",
-                json!({
-                    "request_id": request_id,
-                    "stage": "started",
-                    "step": 0,
-                    "total_steps": 0,
-                    "step_ms": 0.0,
-                    "progress": shot_start_overall,
-                    "shot_index": i,
-                    "shot_count": shot_count,
-                    "shot_progress": 0.0,
-                    "batch_index": i,
-                    "batch_count": shot_count,
-                    "batch_size": 1,
-                }),
-            );
-
-            let req_id_c = request_id.clone();
-            let mut shot_params_c = shot.params.clone();
-            if plan.continue_shots {
-                if let Some(ref prev_url) = prev_last_frame_url {
-                    if let Some(obj) = shot_params_c.as_object_mut() {
-                        let has_explicit = obj
-                            .get("first_frame")
-                            .and_then(|v| v.as_str())
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false);
-                        if !has_explicit {
-                            obj.insert("first_frame".into(), json!(prev_url));
-                        }
-                    }
-                }
-            }
-            let gen_ctx = GenerateContext {
-                output_dir: self.output_dir.clone(),
-                allow_local_image_paths: false,
-                batch_seeds: Vec::new(),
-            };
-            let cancel_c = Arc::clone(&cancel);
-            let loaded_c = Arc::clone(&loaded);
-            let emit_c = Arc::clone(&emit);
-            let emit_mapped: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |ev, mut v| {
-                if ev == "progress" {
-                    if let Some(obj) = v.as_object_mut() {
-                        let sub = obj
-                            .get("progress")
-                            .and_then(|p| p.as_f64())
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 1.0);
-                        let overall = ((i as f64) + sub) / ((shot_count as f64) + 0.08);
-                        obj.insert("progress".into(), json!(overall.clamp(0.0, 0.96)));
-                        obj.insert("shot_index".into(), json!(i));
-                        obj.insert("shot_count".into(), json!(shot_count));
-                        obj.insert("shot_progress".into(), json!(sub));
-                        obj.insert("batch_index".into(), json!(i));
-                        obj.insert("batch_count".into(), json!(shot_count));
-                        obj.insert("batch_size".into(), json!(1));
-                    }
-                    emit_c(ev, v);
-                } else if ev == "started" && i == 0 {
-                    emit_c(ev, v);
-                }
-            });
-
-            let gen_out = tokio::task::spawn_blocking(move || {
-                loaded_c.generate(&req_id_c, &shot_params_c, &gen_ctx, cancel_c, emit_mapped)
-            })
-            .await??;
-
-            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-                bail!("MDIT_CANCELLED: cancelled after shot {}", shot.shot_index);
-            }
-
-            let Some(vid) = gen_out.videos.into_iter().next() else {
-                bail!("Storyboard shot #{} produced no video output", shot.shot_index);
-            };
-
-            total_width = gen_out.width;
-            total_height = gen_out.height;
-            let src_fps = vid.fps.max(1);
-            let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
-            fps_common = out_fps;
-            if i == 0 {
-                first_seed = vid.seed;
-            }
-
-            let width_u32 = gen_out.width as u32;
-            let height_u32 = gen_out.height as u32;
-            let shot_frames = vid.frames;
-            if plan.continue_shots && shot_frames > 0 {
-                let frame_bytes = (width_u32 as usize) * (height_u32 as usize) * 3;
-                let last_off = ((shot_frames - 1) as usize) * frame_bytes;
-                if last_off + frame_bytes <= vid.rgb_u8.len() {
-                    prev_last_frame_url = Some(crate::image_input::encode_rgb8_to_data_url(
-                        &vid.rgb_u8[last_off..last_off + frame_bytes],
-                        width_u32,
-                        height_u32,
-                    )?);
-                }
-            }
-            let shot_fps = out_fps;
-            let shot_dur = (shot_frames as f64) / (src_fps as f64);
-            let has_audio = !vid.audio_pcm_f32.is_empty();
-            let shot_seed = vid.seed;
-            let shot_audio_sr = vid.audio_sample_rate;
-            let shot_audio_ch = vid.audio_channels;
-
-            let encode_overall =
-                (((i as f64) + 0.99) / ((shot_count as f64) + 0.08)).clamp(0.0, 0.96);
-            emit(
-                "progress",
-                json!({
-                    "request_id": request_id,
-                    "stage": "image_encode",
-                    "step": 0,
-                    "total_steps": 0,
-                    "step_ms": 0.0,
-                    "progress": encode_overall,
-                    "shot_index": i,
-                    "shot_count": shot_count,
-                    "shot_progress": 0.99,
-                    "batch_index": i,
-                    "batch_count": shot_count,
-                    "batch_size": 1,
-                }),
-            );
-
-            let shot_file = format!("shot_{:02}.{vid_ext}", shot.shot_index);
-            let rel_shot = format!("{folder_name}/{shot_file}");
-            let shot_dest = sb_dir.join(&shot_file);
-
-            let created_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let mut per_params = gen_out.resolved_params.clone();
-            if let Some(obj) = per_params.as_object_mut() {
-                obj.insert("seed".into(), json!(shot_seed));
-            }
-            let mut shot_meta = serde_json::to_value(MditRequestFile {
-                recipe: recipe_id.clone(),
-                residency: residency.clone(),
-                models: models_cfg.clone(),
-                params: per_params,
-            })?;
-            if let Some(obj) = shot_meta.as_object_mut() {
-                obj.insert("width".into(), json!(total_width));
-                obj.insert("height".into(), json!(total_height));
-                obj.insert("frames".into(), json!(shot_frames));
-                obj.insert("fps".into(), json!(shot_fps));
-                obj.insert("duration_sec".into(), json!(shot_dur));
-                obj.insert("audio_sample_rate".into(), json!(shot_audio_sr));
-                obj.insert("audio_channels".into(), json!(shot_audio_ch));
-                obj.insert("timings".into(), gen_out.timings.clone());
-                obj.insert("created_at_ms".into(), json!(created_ms));
-                obj.insert(
-                    "batch".into(),
-                    json!({
-                        "id": sb_batch_id,
-                        "index": i + 1,
-                        "size": total_items,
-                        "batch_index": i,
-                        "batch_count": shot_count,
-                    }),
-                );
-                obj.insert(
-                    "storyboard".into(),
-                    json!({
-                        "role": "shot",
-                        "shot_index": shot.shot_index,
-                        "shot_count": shot_count,
-                        "folder": folder_name,
-                    }),
-                );
-            }
-
-            let shot_meta_c = shot_meta.clone();
-            let (video_bytes, poster_jpg, thumb_bytes) = tokio::task::spawn_blocking(move || {
-                let encoded = crate::video_encode::encode_video_bytes(
-                    &vid.rgb_u8,
-                    width_u32,
-                    height_u32,
-                    shot_frames as u32,
-                    src_fps as u32,
-                    out_fps as u32,
-                    &vid.audio_pcm_f32,
-                    shot_audio_sr as u32,
-                    shot_audio_ch as u32,
-                    &vid.video_encode,
-                    Some(&shot_meta_c),
-                )?;
-                let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
-                let (poster, th) = if vid.rgb_u8.len() >= frame0_len {
-                    let f0 = &vid.rgb_u8[..frame0_len];
-                    let p = encode_image_bytes(f0, width_u32, height_u32, "jpeg", 1, 88, None)
-                        .ok()
-                        .map(|(b, _)| b);
-                    let t = encode_square_thumbnail_from_rgb(
-                        f0.to_vec(),
-                        width_u32,
-                        height_u32,
-                        DEFAULT_THUMB_SIZE,
-                    )
-                    .ok()
-                    .map(Bytes::from);
-                    (p, t)
-                } else {
-                    (None, None)
-                };
-                Ok::<_, anyhow::Error>((encoded, poster, th))
-            })
-            .await??;
-
-            fs::write(&shot_dest, &video_bytes)?;
-            if let Some(ref pbytes) = poster_jpg {
-                write_sidecar_atomic(&poster_path_for(&shot_dest), pbytes);
-                if i == 0 {
-                    first_poster_bytes = Some(pbytes.clone());
-                }
-            }
-            if let Some(ref tbytes) = thumb_bytes {
-                write_sidecar_atomic(&thumb_path_for(&shot_dest), tbytes);
-                if i == 0 {
-                    first_thumb_bytes = Some(tbytes.clone());
-                }
-            }
-
-            let mut mtime_ms = created_ms;
-            if let Ok(md) = fs::metadata(&shot_dest) {
-                mtime_ms = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(created_ms);
-                if let Some(tb) = thumb_bytes {
-                    self.put_cached_thumb(
-                        ThumbCacheKey {
-                            filename: rel_shot.clone(),
-                            mtime_ms,
-                            size_bytes: md.len(),
-                            size: DEFAULT_THUMB_SIZE,
-                        },
-                        tb,
-                    );
-                }
-            }
-
-            let enc_shot = encode_url_segment(&rel_shot);
-            shot_entries_json.push(json!({
-                "width": total_width,
-                "height": total_height,
-                "seed": shot_seed,
-                "mime_type": vid_mime,
-                "image_bytes": video_bytes.len(),
-                "frames": shot_frames,
-                "fps": shot_fps,
-                "duration_sec": shot_dur,
-                "batch_id": sb_batch_id,
-                "batch_index": i,
-                "image_index": i + 1,
-                "saved_path": shot_dest.display().to_string(),
-                "filename": rel_shot,
-                "url": format!("/v1/outputs/{enc_shot}"),
-                "thumb_url": format!("/v1/outputs/{enc_shot}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"),
-                "poster_url": format!("/v1/outputs/{enc_shot}?poster=1&v={mtime_ms}"),
-            }));
-
-            stitch_specs.push(crate::video_encode::StitchShotSpec {
-                filename: shot_file.clone(),
-                duration_sec: shot_dur,
-                has_audio,
-            });
-            shot_seeds.push(shot_seed);
-
-            self.broadcast_outputs_changed();
-            emit(
-                "batch_completed",
-                json!({
-                    "request_id": request_id,
-                    "batch_index": i,
-                    "batch_count": shot_count,
-                    "batch_size": 1,
-                    "batch_id": sb_batch_id,
-                    "filenames": [rel_shot],
-                    "first_filename": rel_shot,
-                }),
-            );
-        }
-
-        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-            bail!("MDIT_CANCELLED: cancelled before storyboard stitch");
+            shot_entries_json.push(sc.entry_json);
+            stitch_specs.push(sc.stitch_spec);
+            shot_seeds.push(sc.seed);
         }
 
         emit(
@@ -2190,16 +2603,19 @@ impl ServerState {
         Ok(result)
     }
 
-    async fn execute_generate(
+    async fn execute_queued_task(
         self: Arc<Self>,
-        request_id: String,
-        body: GenerateApiBody,
-        cancel: Arc<AtomicBool>,
-        notify: Arc<Notify>,
+        task: Arc<QueueTask>,
+        pool_read: OwnedRwLockReadGuard<Option<Arc<LoadedPool>>>,
+        pool: Arc<LoadedPool>,
+        lease: WorkerLease,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<Value> {
-        let batch_count = body.batch_count.max(1);
-        let batch_size = body.batch_size.max(1);
+        let request_id = task.request_id.clone();
+        let cancel = Arc::clone(&task.cancel);
+        let payload = task.payload.clone();
+        let batch_count = payload.batch_count.max(1);
+        let batch_size = payload.batch_size.max(1);
         let is_multi_image = batch_count > 1 || batch_size > 1;
         let total_planned_images = (batch_count as usize) * (batch_size as usize);
         let shared_batch_id: Option<String> = if is_multi_image {
@@ -2212,66 +2628,60 @@ impl ServerState {
             "accepted",
             json!({
                 "request_id": request_id,
-                "recipe": body.recipe,
+                "recipe": payload.recipe,
                 "batch_count": batch_count,
                 "batch_size": batch_size,
+                "worker_label": lease.label,
             }),
         );
 
         if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-            bail!("MDIT_CANCELLED: cancelled before queueing");
-        }
-
-        // Fast check whether GPU is currently busy so we can emit `queued`.
-        let mut slot_guard = Some(match self.gpu_slot.try_lock() {
-            Ok(g) => g,
-            Err(_) => {
-                emit("queued", json!({ "request_id": request_id }));
-                tokio::select! {
-                    biased;
-                    _ = notify.notified() => {
-                        bail!("MDIT_CANCELLED: cancelled while queued");
-                    }
-                    guard = self.gpu_slot.lock() => guard,
-                }
-            }
-        });
-
-        if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            drop(lease);
+            drop(pool_read);
+            self.queue.wake();
             bail!("MDIT_CANCELLED: cancelled before GPU execution");
         }
 
-        let Some(loaded) = slot_guard.as_ref().and_then(|g| g.as_ref().map(Arc::clone)) else {
-            bail!("No recipe is currently loaded. Please load a recipe first.");
-        };
-        if loaded.id() != body.recipe {
+        let loaded = Arc::clone(&lease.recipe);
+        if loaded.id() != payload.recipe {
+            drop(lease);
+            drop(pool_read);
+            self.queue.wake();
             bail!(
                 "Loaded recipe is '{}', but request requires '{}'. Switch recipe first.",
                 loaded.id(),
-                body.recipe
+                payload.recipe
             );
         }
 
-        loaded.validate_params(&body.params)?;
+        if let Err(e) = loaded.validate_params(&payload.params) {
+            drop(lease);
+            drop(pool_read);
+            self.queue.wake();
+            return Err(e);
+        }
 
-        // Reclaim any cached standalone prompt-assist LLM weights before starting
-        // generation so diffusion/VAE have full VRAM headroom.
-        self.clear_cached_llm();
+        // Reclaim any cached standalone prompt-assist LLM weights on the target device(s)
+        // before starting generation so diffusion/VAE have full VRAM headroom.
+        match pool.parallel_mode() {
+            ParallelMode::Pp => self.clear_cached_llm(None),
+            ParallelMode::Dp | ParallelMode::Auto => self.clear_cached_llm(Some(lease.device_id)),
+        }
 
         // Native multi-shot storyboard + folder packaging + ffmpeg stitching
-        if let Some(plan) = loaded.storyboard_plan(&body.params)? {
-            let res = self
+        if let Some(plan) = loaded.storyboard_plan(&payload.params)? {
+            return self
                 .execute_storyboard(
                     request_id,
-                    body,
-                    loaded,
+                    payload.save_name,
+                    pool_read,
+                    pool,
+                    lease,
                     plan,
                     cancel,
                     emit,
                 )
                 .await;
-            drop(slot_guard.take());
-            return res;
         }
 
         let models_cfg = loaded.models_json();
@@ -2281,7 +2691,8 @@ impl ServerState {
         // Every generation (bs=1 image, multi-image batch, or single-shot video) gets its own
         // dedicated folder under output_dir, keeping media, sidecars, and ratings.json together.
         let output_folder: Option<(String, PathBuf)> =
-            if let (Some(ref save_name), Some(ref out_dir)) = (&body.save_name, &self.output_dir) {
+            if let (Some(ref save_name), Some(ref out_dir)) = (&payload.save_name, &self.output_dir)
+            {
                 let run_ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
                 let short_id = &request_id[..request_id.len().min(4)];
                 let prefix = recipe_id.replace('/', "_");
@@ -2299,476 +2710,713 @@ impl ServerState {
                 None
             };
 
-        let mut request_json_written = false;
-        let mut all_images_json: Vec<Value> =
-            Vec::with_capacity((batch_count as usize) * (batch_size as usize));
-        let mut last_timings = json!({});
-        let mut first_image_summary: Option<(
-            i32,
-            i32,
-            u64,
-            &'static str,
-            usize,
-            Option<String>,
-            Option<String>,
-            Option<u64>,
-            Option<Vec<u8>>,
-        )> = None;
-
-        for batch_idx in 0..batch_count {
-            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-                bail!("MDIT_CANCELLED: cancelled before batch {batch_idx}");
-            }
-
-            let batch_seeds: Vec<u64> = if is_multi_image {
-                let mut rng = rand::rng();
-                (0..batch_size)
-                    .map(|_| rng.next_u64() & 0x7FFF_FFFF_FFFF_FFFF)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let batch_id = shared_batch_id.clone();
-
-            if batch_count > 1 {
-                emit(
-                    "progress",
-                    json!({
-                        "request_id": request_id,
-                        "stage": "started",
-                        "step": 0,
-                        "total_steps": 0,
-                        "step_ms": 0.0,
-                        "batch_index": batch_idx,
-                        "batch_count": batch_count,
-                        "batch_size": batch_size,
-                        "batch_progress": 0.0,
-                        "progress": (batch_idx as f64) / (batch_count as f64),
-                    }),
-                );
-            }
-
-            let req_id_c = request_id.clone();
-            let params_c = body.params.clone();
-            let gen_ctx = GenerateContext {
-                output_dir: self.output_dir.clone(),
-                allow_local_image_paths: false,
-                batch_seeds,
-            };
-            let cancel_c = Arc::clone(&cancel);
-            let emit_outer = Arc::clone(&emit);
-            let emit_batch: Arc<dyn Fn(&str, Value) + Send + Sync> =
-                Arc::new(move |ev_name, mut payload| {
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("batch_index".into(), json!(batch_idx));
-                        obj.insert("batch_count".into(), json!(batch_count));
-                        if !obj.contains_key("batch_size") {
-                            obj.insert("batch_size".into(), json!(batch_size));
-                        }
-                        if ev_name == "progress" {
-                            let local_p = obj
-                                .get("progress")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0)
-                                .clamp(0.0, 1.0);
-                            let overall =
-                                ((batch_idx as f64) + local_p * 0.98) / (batch_count as f64);
-                            obj.insert("batch_progress".into(), json!(local_p));
-                            obj.insert("progress".into(), json!(overall));
-                        }
-                    }
-                    emit_outer(ev_name, payload);
-                });
-            let loaded_c = Arc::clone(&loaded);
-
-            let gen_out = tokio::task::spawn_blocking(move || {
-                loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_batch)
-            })
-            .await??;
-
-            // Release GPU slot immediately after the final batch's GPU inference finishes.
-            if batch_idx + 1 == batch_count {
-                slot_guard.take();
-            }
-
-            if cancel.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
-                bail!("MDIT_CANCELLED: cancelled before image encode");
-            }
-
-            emit(
-                "progress",
-                json!({
-                    "request_id": request_id,
-                    "stage": "image_encode",
-                    "step": 0,
-                    "total_steps": gen_out.images.len() + gen_out.videos.len(),
-                    "step_ms": 0.0,
-                    "batch_index": batch_idx,
-                    "batch_count": batch_count,
-                    "batch_size": batch_size,
-                    "batch_progress": 0.99,
-                    "image_index": 0,
-                    "progress": ((batch_idx as f64) + 0.99) / (batch_count as f64),
-                }),
-            );
-
-            let created_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-
-            let t_enc0 = Instant::now();
-            let fmt = gen_out.image_format.clone();
-            let png_comp = gen_out.png_compress;
-            let jpg_q = gen_out.jpeg_quality;
-            let width_u32 = gen_out.width as u32;
-            let height_u32 = gen_out.height as u32;
-            let will_save = body.save_name.is_some() && self.output_dir.is_some();
-            let base_params = gen_out.resolved_params.clone();
-            let batch_timings = gen_out.timings.clone();
-            let recipe_id_c = recipe_id.clone();
-            let residency_c = residency.clone();
-            let models_cfg_c = models_cfg.clone();
-            let batch_id_c = batch_id.clone();
-            let images_raw = gen_out.images;
-            let videos_raw = gen_out.videos;
-            let is_video_output = !videos_raw.is_empty();
-
-            let encoded_items = tokio::task::spawn_blocking(move || {
-                let mut out = Vec::with_capacity(images_raw.len() + videos_raw.len());
-                for (img_idx, img) in images_raw.into_iter().enumerate() {
-                    let global_idx = (batch_idx as usize) * (batch_size as usize) + img_idx;
-                    let mut per_params = base_params.clone();
-                    if let Some(obj) = per_params.as_object_mut() {
-                        obj.insert("seed".into(), json!(img.seed));
-                    }
-                    let req_record = MditRequestFile {
-                        recipe: recipe_id_c.clone(),
-                        residency: residency_c.clone(),
-                        models: models_cfg_c.clone(),
-                        params: per_params,
-                    };
-                    let mut embed_meta = serde_json::to_value(&req_record)?;
-                    if let Some(obj) = embed_meta.as_object_mut() {
-                        obj.insert("timings".into(), batch_timings.clone());
-                        obj.insert("created_at_ms".into(), json!(created_ms));
-                        if let Some(ref bid) = batch_id_c {
-                            obj.insert(
-                                "batch".into(),
-                                json!({
-                                    "id": bid,
-                                    "index": global_idx,
-                                    "size": total_planned_images,
-                                    "batch_index": batch_idx,
-                                    "batch_count": batch_count,
-                                }),
-                            );
-                        }
-                    }
-                    let (bytes, mime) = encode_image_bytes(
-                        &img.rgb_u8,
-                        width_u32,
-                        height_u32,
-                        &fmt,
-                        png_comp,
-                        jpg_q,
-                        Some(&embed_meta),
-                    )?;
-                    let thumb = if will_save {
-                        encode_square_thumbnail_from_rgb(
-                            img.rgb_u8,
-                            width_u32,
-                            height_u32,
-                            DEFAULT_THUMB_SIZE,
-                        )
-                        .ok()
-                        .map(Bytes::from)
+        let request_json_written = Arc::new(AtomicBool::new(false));
+        let all_batch_seeds: Arc<Vec<Vec<u64>>> = Arc::new(
+            (0..batch_count)
+                .map(|_| {
+                    if is_multi_image {
+                        let mut rng = rand::rng();
+                        (0..batch_size)
+                            .map(|_| rng.next_u64() & 0x7FFF_FFFF_FFFF_FFFF)
+                            .collect()
                     } else {
-                        None
-                    };
-                    out.push((img_idx, img.seed, bytes, mime, thumb, None::<Vec<u8>>, embed_meta));
-                }
-                for (vid_idx, vid) in videos_raw.into_iter().enumerate() {
-                    let global_idx = (batch_idx as usize) * (batch_size as usize) + vid_idx;
-                    let mut per_params = base_params.clone();
-                    if let Some(obj) = per_params.as_object_mut() {
-                        obj.insert("seed".into(), json!(vid.seed));
+                        Vec::new()
                     }
-                    let duration_sec = (vid.frames as f64) / (vid.fps.max(1) as f64);
-                    let req_record = MditRequestFile {
-                        recipe: recipe_id_c.clone(),
-                        residency: residency_c.clone(),
-                        models: models_cfg_c.clone(),
-                        params: per_params,
-                    };
-                    let mut embed_meta = serde_json::to_value(&req_record)?;
-                    if let Some(obj) = embed_meta.as_object_mut() {
-                        obj.insert("width".into(), json!(width_u32));
-                        obj.insert("height".into(), json!(height_u32));
-                        obj.insert("frames".into(), json!(vid.frames));
-                        obj.insert("fps".into(), json!(vid.fps));
-                        obj.insert("duration_sec".into(), json!(duration_sec));
-                        obj.insert("audio_sample_rate".into(), json!(vid.audio_sample_rate));
-                        obj.insert("audio_channels".into(), json!(vid.audio_channels));
-                        obj.insert("timings".into(), batch_timings.clone());
-                        obj.insert("created_at_ms".into(), json!(created_ms));
-                        if let Some(ref bid) = batch_id_c {
-                            obj.insert(
-                                "batch".into(),
-                                json!({
-                                    "id": bid,
-                                    "index": global_idx,
-                                    "size": total_planned_images,
-                                    "batch_index": batch_idx,
-                                    "batch_count": batch_count,
-                                }),
-                            );
-                        }
+                })
+                .collect(),
+        );
+
+        struct BatchEncoded {
+            batch_idx: u32,
+            timings: Value,
+            entries: Vec<Value>,
+            first_summary: Option<(
+                i32,
+                i32,
+                u64,
+                &'static str,
+                usize,
+                Option<String>,
+                Option<String>,
+                Option<u64>,
+                Option<Vec<u8>>,
+            )>,
+        }
+
+        let encode_batch = {
+            let st_enc = Arc::clone(&self);
+            let req_id_enc = request_id.clone();
+            let recipe_enc = recipe_id.clone();
+            let residency_enc = residency.clone();
+            let models_enc = models_cfg.clone();
+            let batch_id_enc = shared_batch_id.clone();
+            let folder_enc = output_folder.clone();
+            let req_json_written = Arc::clone(&request_json_written);
+            let cancel_enc = Arc::clone(&cancel);
+            let emit_enc = Arc::clone(&emit);
+            let return_base64 = payload.return_base64;
+            let will_save = payload.save_name.is_some() && self.output_dir.is_some();
+            move |batch_idx: u32, gen_out: GeneratedOutput| {
+                let st = Arc::clone(&st_enc);
+                let request_id = req_id_enc.clone();
+                let recipe_id = recipe_enc.clone();
+                let residency = residency_enc.clone();
+                let models_cfg = models_enc.clone();
+                let batch_id = batch_id_enc.clone();
+                let output_folder = folder_enc.clone();
+                let request_json_written = Arc::clone(&req_json_written);
+                let cancel = Arc::clone(&cancel_enc);
+                let emit = Arc::clone(&emit_enc);
+                async move {
+                    if cancel.load(Ordering::SeqCst) || st.shutting_down.load(Ordering::SeqCst) {
+                        bail!("MDIT_CANCELLED: cancelled before image encode");
                     }
-                    let src_fps = vid.fps.max(1);
-                    let out_fps = if vid.output_fps > 0 { vid.output_fps } else { src_fps };
-                    let vid_mime = vid.video_encode.mime_type();
-                    let video_bytes = crate::video_encode::encode_video_bytes(
-                        &vid.rgb_u8,
-                        width_u32,
-                        height_u32,
-                        vid.frames as u32,
-                        src_fps as u32,
-                        out_fps as u32,
-                        &vid.audio_pcm_f32,
-                        vid.audio_sample_rate as u32,
-                        vid.audio_channels as u32,
-                        &vid.video_encode,
-                        Some(&embed_meta),
-                    )?;
-                    let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
-                    let (poster_jpg, thumb) = if will_save && vid.rgb_u8.len() >= frame0_len {
-                        let frame0 = &vid.rgb_u8[..frame0_len];
-                        let poster = encode_image_bytes(
-                            frame0,
-                            width_u32,
-                            height_u32,
-                            "jpeg",
-                            1,
-                            88,
-                            None,
-                        )
-                        .ok()
-                        .map(|(b, _)| b);
-                        let th = encode_square_thumbnail_from_rgb(
-                            frame0.to_vec(),
-                            width_u32,
-                            height_u32,
-                            DEFAULT_THUMB_SIZE,
-                        )
-                        .ok()
-                        .map(Bytes::from);
-                        (poster, th)
-                    } else {
-                        (None, None)
-                    };
-                    out.push((
-                        vid_idx,
-                        vid.seed,
-                        video_bytes,
-                        vid_mime,
-                        thumb,
-                        poster_jpg,
-                        embed_meta,
-                    ));
-                }
-                Ok::<_, anyhow::Error>(out)
-            })
-            .await??;
-            let encode_img_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+                    let _enc_permit = st
+                        .encode_sem
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Encode semaphore closed"))?;
 
-            let mut timings = gen_out.timings;
-            if let Some(obj) = timings.as_object_mut() {
-                obj.insert("image_encode_ms".into(), json!(encode_img_ms));
-            }
-            last_timings = timings.clone();
+                    emit(
+                        "progress",
+                        json!({
+                            "request_id": request_id,
+                            "stage": "image_encode",
+                            "step": 0,
+                            "total_steps": gen_out.images.len() + gen_out.videos.len(),
+                            "step_ms": 0.0,
+                            "batch_index": batch_idx,
+                            "batch_count": batch_count,
+                            "batch_size": batch_size,
+                            "batch_progress": 0.99,
+                            "image_index": 0,
+                            "progress": ((batch_idx as f64) + 0.99) / (batch_count as f64),
+                        }),
+                    );
 
-            let ext = if is_video_output {
-                if encoded_items
-                    .first()
-                    .map(|it| it.3 == "video/x-matroska")
-                    .unwrap_or(false)
-                {
-                    "mkv"
-                } else {
-                    "mp4"
-                }
-            } else if gen_out.image_format == "jpeg" {
-                "jpg"
-            } else {
-                gen_out.image_format.as_str()
-            };
+                    let created_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
 
-            let mut batch_saved_filenames: Vec<String> = Vec::with_capacity(encoded_items.len());
-            for (img_idx, img_seed, img_bytes, mime_type, prebuilt_thumb, poster_jpg, mut embed_meta) in
-                encoded_items
-            {
-                let mut saved_path: Option<String> = None;
-                let mut saved_filename: Option<String> = None;
-                let mut saved_mtime_ms: Option<u64> = None;
+                    let t_enc0 = Instant::now();
+                    let fmt = gen_out.image_format.clone();
+                    let png_comp = gen_out.png_compress;
+                    let jpg_q = gen_out.jpeg_quality;
+                    let width_u32 = gen_out.width as u32;
+                    let height_u32 = gen_out.height as u32;
+                    let base_params = gen_out.resolved_params.clone();
+                    let batch_timings = gen_out.timings.clone();
+                    let recipe_id_c = recipe_id.clone();
+                    let residency_c = residency.clone();
+                    let models_cfg_c = models_cfg.clone();
+                    let batch_id_c = batch_id.clone();
+                    let images_raw = gen_out.images;
+                    let videos_raw = gen_out.videos;
+                    let is_video_output = !videos_raw.is_empty();
 
-                if let Some((ref folder_name, ref run_dir)) = output_folder {
-                    fs::create_dir_all(run_dir)?;
-                    if !request_json_written {
-                        let mut req_params = gen_out.resolved_params.clone();
-                        if !is_multi_image {
-                            if let Some(obj) = req_params.as_object_mut() {
-                                obj.insert("seed".into(), json!(img_seed));
+                    let encoded_items = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(images_raw.len() + videos_raw.len());
+                        for (img_idx, img) in images_raw.into_iter().enumerate() {
+                            let global_idx =
+                                (batch_idx as usize) * (batch_size as usize) + img_idx;
+                            let mut per_params = base_params.clone();
+                            if let Some(obj) = per_params.as_object_mut() {
+                                obj.insert("seed".into(), json!(img.seed));
                             }
-                        }
-                        let _ = MditRequestFile {
-                            recipe: recipe_id.clone(),
-                            residency: residency.clone(),
-                            models: models_cfg.clone(),
-                            params: req_params,
-                        }
-                        .write_to_dir(run_dir);
-                        request_json_written = true;
-                    }
-                    let leaf_name = if is_video_output {
-                        format!("shot_{:02}.{ext}", img_idx + 1)
-                    } else {
-                        format!("img_{:02}_{:02}.{ext}", batch_idx + 1, img_idx + 1)
-                    };
-                    let dest = safe_output_path(run_dir, &leaf_name)
-                        .map_err(|e| anyhow::anyhow!(e))?;
-                    let fname = format!("{folder_name}/{}", file_basename(&dest));
-                    fs::write(&dest, &img_bytes)?;
-
-                    if let Ok(md) = fs::metadata(&dest) {
-                        let mtime_ms = md
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        saved_mtime_ms = Some(mtime_ms);
-                        if let Some(ref thumb_bytes) = prebuilt_thumb {
-                            if is_video_output {
-                                write_sidecar_atomic(&thumb_path_for(&dest), thumb_bytes);
+                            let req_record = MditRequestFile {
+                                recipe: recipe_id_c.clone(),
+                                residency: residency_c.clone(),
+                                models: models_cfg_c.clone(),
+                                params: per_params,
+                            };
+                            let mut embed_meta = serde_json::to_value(&req_record)?;
+                            if let Some(obj) = embed_meta.as_object_mut() {
+                                obj.insert("timings".into(), batch_timings.clone());
+                                obj.insert("created_at_ms".into(), json!(created_ms));
+                                if let Some(ref bid) = batch_id_c {
+                                    obj.insert(
+                                        "batch".into(),
+                                        json!({
+                                            "id": bid,
+                                            "index": global_idx,
+                                            "size": total_planned_images,
+                                            "batch_index": batch_idx,
+                                            "batch_count": batch_count,
+                                        }),
+                                    );
+                                }
                             }
-                            self.put_cached_thumb(
-                                ThumbCacheKey {
-                                    filename: fname.clone(),
-                                    mtime_ms,
-                                    size_bytes: md.len(),
-                                    size: DEFAULT_THUMB_SIZE,
-                                },
-                                thumb_bytes.clone(),
-                            );
+                            let (bytes, mime) = encode_image_bytes(
+                                &img.rgb_u8,
+                                width_u32,
+                                height_u32,
+                                &fmt,
+                                png_comp,
+                                jpg_q,
+                                Some(&embed_meta),
+                            )?;
+                            let thumb = if will_save {
+                                encode_square_thumbnail_from_rgb(
+                                    img.rgb_u8,
+                                    width_u32,
+                                    height_u32,
+                                    DEFAULT_THUMB_SIZE,
+                                )
+                                .ok()
+                                .map(Bytes::from)
+                            } else {
+                                None
+                            };
+                            out.push((
+                                img_idx,
+                                img.seed,
+                                bytes,
+                                mime,
+                                thumb,
+                                None::<Vec<u8>>,
+                                embed_meta,
+                            ));
                         }
-                    }
-
-                    if let Some(ref pbytes) = poster_jpg {
-                        write_sidecar_atomic(&poster_path_for(&dest), pbytes);
-                    }
-
-                    // PNG, JPEG, and MP4 carry self-contained embedded metadata; keep sidecar only for WebP.
-                    if gen_out.image_format == "webp" && !is_video_output {
-                        if let Some(obj) = embed_meta.as_object_mut() {
-                            obj.insert("timings".into(), timings.clone());
+                        for (vid_idx, vid) in videos_raw.into_iter().enumerate() {
+                            let global_idx =
+                                (batch_idx as usize) * (batch_size as usize) + vid_idx;
+                            let mut per_params = base_params.clone();
+                            if let Some(obj) = per_params.as_object_mut() {
+                                obj.insert("seed".into(), json!(vid.seed));
+                            }
+                            let duration_sec = (vid.frames as f64) / (vid.fps.max(1) as f64);
+                            let req_record = MditRequestFile {
+                                recipe: recipe_id_c.clone(),
+                                residency: residency_c.clone(),
+                                models: models_cfg_c.clone(),
+                                params: per_params,
+                            };
+                            let mut embed_meta = serde_json::to_value(&req_record)?;
+                            if let Some(obj) = embed_meta.as_object_mut() {
+                                obj.insert("width".into(), json!(width_u32));
+                                obj.insert("height".into(), json!(height_u32));
+                                obj.insert("frames".into(), json!(vid.frames));
+                                obj.insert("fps".into(), json!(vid.fps));
+                                obj.insert("duration_sec".into(), json!(duration_sec));
+                                obj.insert("audio_sample_rate".into(), json!(vid.audio_sample_rate));
+                                obj.insert("audio_channels".into(), json!(vid.audio_channels));
+                                obj.insert("timings".into(), batch_timings.clone());
+                                obj.insert("created_at_ms".into(), json!(created_ms));
+                                if let Some(ref bid) = batch_id_c {
+                                    obj.insert(
+                                        "batch".into(),
+                                        json!({
+                                            "id": bid,
+                                            "index": global_idx,
+                                            "size": total_planned_images,
+                                            "batch_index": batch_idx,
+                                            "batch_count": batch_count,
+                                        }),
+                                    );
+                                }
+                            }
+                            let src_fps = vid.fps.max(1);
+                            let out_fps =
+                                if vid.output_fps > 0 { vid.output_fps } else { src_fps };
+                            let vid_mime = vid.video_encode.mime_type();
+                            let video_bytes = crate::video_encode::encode_video_bytes(
+                                &vid.rgb_u8,
+                                width_u32,
+                                height_u32,
+                                vid.frames as u32,
+                                src_fps as u32,
+                                out_fps as u32,
+                                &vid.audio_pcm_f32,
+                                vid.audio_sample_rate as u32,
+                                vid.audio_channels as u32,
+                                &vid.video_encode,
+                                Some(&embed_meta),
+                            )?;
+                            let frame0_len = (width_u32 as usize) * (height_u32 as usize) * 3;
+                            let (poster_jpg, thumb) =
+                                if will_save && vid.rgb_u8.len() >= frame0_len {
+                                    let frame0 = &vid.rgb_u8[..frame0_len];
+                                    let poster = encode_image_bytes(
+                                        frame0, width_u32, height_u32, "jpeg", 1, 88, None,
+                                    )
+                                    .ok()
+                                    .map(|(b, _)| b);
+                                    let th = encode_square_thumbnail_from_rgb(
+                                        frame0.to_vec(),
+                                        width_u32,
+                                        height_u32,
+                                        DEFAULT_THUMB_SIZE,
+                                    )
+                                    .ok()
+                                    .map(Bytes::from);
+                                    (poster, th)
+                                } else {
+                                    (None, None)
+                                };
+                            out.push((
+                                vid_idx,
+                                vid.seed,
+                                video_bytes,
+                                vid_mime,
+                                thumb,
+                                poster_jpg,
+                                embed_meta,
+                            ));
                         }
-                        fs::write(
-                            meta_path_for(&dest),
-                            serde_json::to_string_pretty(&embed_meta)?,
-                        )?;
+                        Ok::<_, anyhow::Error>(out)
+                    })
+                    .await??;
+                    let encode_img_ms = t_enc0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut timings = gen_out.timings;
+                    if let Some(obj) = timings.as_object_mut() {
+                        obj.insert("image_encode_ms".into(), json!(encode_img_ms));
                     }
 
-                    saved_path = Some(dest.display().to_string());
-                    saved_filename = Some(fname.clone());
-                    batch_saved_filenames.push(fname);
-                }
-
-                let mut entry = serde_json::Map::new();
-                entry.insert("width".into(), json!(gen_out.width));
-                entry.insert("height".into(), json!(gen_out.height));
-                entry.insert("seed".into(), json!(img_seed));
-                entry.insert("mime_type".into(), json!(mime_type));
-                entry.insert("image_bytes".into(), json!(img_bytes.len()));
-                if is_video_output {
-                    if let Some(f) = embed_meta.get("frames") {
-                        entry.insert("frames".into(), f.clone());
-                    }
-                    if let Some(r) = embed_meta.get("fps") {
-                        entry.insert("fps".into(), r.clone());
-                    }
-                    if let Some(d) = embed_meta.get("duration_sec") {
-                        entry.insert("duration_sec".into(), d.clone());
-                    }
-                }
-                entry.insert("batch_index".into(), json!(batch_idx));
-                entry.insert(
-                    "image_index".into(),
-                    json!((batch_idx as usize) * (batch_size as usize) + img_idx),
-                );
-                if let Some(ref bid) = batch_id {
-                    entry.insert("batch_id".into(), json!(bid));
-                }
-                if let (Some(ref sp), Some(ref sf)) = (&saved_path, &saved_filename) {
-                    let encoded = encode_url_segment(sf);
-                    entry.insert("saved_path".into(), json!(sp));
-                    entry.insert("filename".into(), json!(sf));
-                    entry.insert("url".into(), json!(format!("/v1/outputs/{encoded}")));
-                    if let Some(mtime_ms) = saved_mtime_ms {
-                        entry.insert(
-                            "thumb_url".into(),
-                            json!(format!(
-                                "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
-                            )),
-                        );
-                        if is_video_output {
-                            entry.insert(
-                                "poster_url".into(),
-                                json!(format!("/v1/outputs/{encoded}?poster=1&v={mtime_ms}")),
-                            );
-                        }
-                    }
-                }
-                if body.return_base64 && !is_multi_image && !is_video_output {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
-                    entry.insert("image_base64".into(), json!(b64));
-                }
-                all_images_json.push(Value::Object(entry));
-
-                if first_image_summary.is_none() {
-                    first_image_summary = Some((
-                        gen_out.width,
-                        gen_out.height,
-                        img_seed,
-                        mime_type,
-                        img_bytes.len(),
-                        saved_path,
-                        saved_filename,
-                        saved_mtime_ms,
-                        if body.return_base64 && !is_multi_image && !is_video_output {
-                            Some(img_bytes)
+                    let ext = if is_video_output {
+                        if encoded_items
+                            .first()
+                            .map(|it| it.3 == "video/x-matroska")
+                            .unwrap_or(false)
+                        {
+                            "mkv"
                         } else {
-                            None
-                        },
-                    ));
+                            "mp4"
+                        }
+                    } else if gen_out.image_format == "jpeg" {
+                        "jpg"
+                    } else {
+                        gen_out.image_format.as_str()
+                    };
+
+                    let mut batch_saved_filenames: Vec<String> =
+                        Vec::with_capacity(encoded_items.len());
+                    let mut entries: Vec<Value> = Vec::with_capacity(encoded_items.len());
+                    let mut first_summary = None;
+
+                    for (
+                        img_idx,
+                        img_seed,
+                        img_bytes,
+                        mime_type,
+                        prebuilt_thumb,
+                        poster_jpg,
+                        mut embed_meta,
+                    ) in encoded_items
+                    {
+                        let mut saved_path: Option<String> = None;
+                        let mut saved_filename: Option<String> = None;
+                        let mut saved_mtime_ms: Option<u64> = None;
+
+                        if let Some((ref folder_name, ref run_dir)) = output_folder {
+                            fs::create_dir_all(run_dir)?;
+                            if !request_json_written.swap(true, Ordering::SeqCst) {
+                                let mut req_params = gen_out.resolved_params.clone();
+                                if !is_multi_image {
+                                    if let Some(obj) = req_params.as_object_mut() {
+                                        obj.insert("seed".into(), json!(img_seed));
+                                    }
+                                }
+                                let _ = MditRequestFile {
+                                    recipe: recipe_id.clone(),
+                                    residency: residency.clone(),
+                                    models: models_cfg.clone(),
+                                    params: req_params,
+                                }
+                                .write_to_dir(run_dir);
+                            }
+                            let leaf_name = if is_video_output {
+                                format!(
+                                    "shot_{:02}.{ext}",
+                                    (batch_idx as usize) * (batch_size as usize) + img_idx + 1
+                                )
+                            } else {
+                                format!("img_{:02}_{:02}.{ext}", batch_idx + 1, img_idx + 1)
+                            };
+                            let dest = safe_output_path(run_dir, &leaf_name)
+                                .map_err(|e| anyhow::anyhow!(e))?;
+                            let fname = format!("{folder_name}/{}", file_basename(&dest));
+                            fs::write(&dest, &img_bytes)?;
+
+                            if let Ok(md) = fs::metadata(&dest) {
+                                let mtime_ms = md
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                saved_mtime_ms = Some(mtime_ms);
+                                if let Some(ref thumb_bytes) = prebuilt_thumb {
+                                    if is_video_output {
+                                        write_sidecar_atomic(&thumb_path_for(&dest), thumb_bytes);
+                                    }
+                                    st.put_cached_thumb(
+                                        ThumbCacheKey {
+                                            filename: fname.clone(),
+                                            mtime_ms,
+                                            size_bytes: md.len(),
+                                            size: DEFAULT_THUMB_SIZE,
+                                        },
+                                        thumb_bytes.clone(),
+                                    );
+                                }
+                            }
+
+                            if let Some(ref pbytes) = poster_jpg {
+                                write_sidecar_atomic(&poster_path_for(&dest), pbytes);
+                            }
+
+                            // PNG, JPEG, and MP4 carry self-contained embedded metadata; keep sidecar only for WebP.
+                            if gen_out.image_format == "webp" && !is_video_output {
+                                if let Some(obj) = embed_meta.as_object_mut() {
+                                    obj.insert("timings".into(), timings.clone());
+                                }
+                                fs::write(
+                                    meta_path_for(&dest),
+                                    serde_json::to_string_pretty(&embed_meta)?,
+                                )?;
+                            }
+
+                            saved_path = Some(dest.display().to_string());
+                            saved_filename = Some(fname.clone());
+                            batch_saved_filenames.push(fname);
+                        }
+
+                        let mut entry = serde_json::Map::new();
+                        entry.insert("width".into(), json!(gen_out.width));
+                        entry.insert("height".into(), json!(gen_out.height));
+                        entry.insert("seed".into(), json!(img_seed));
+                        entry.insert("mime_type".into(), json!(mime_type));
+                        entry.insert("image_bytes".into(), json!(img_bytes.len()));
+                        if is_video_output {
+                            if let Some(f) = embed_meta.get("frames") {
+                                entry.insert("frames".into(), f.clone());
+                            }
+                            if let Some(r) = embed_meta.get("fps") {
+                                entry.insert("fps".into(), r.clone());
+                            }
+                            if let Some(d) = embed_meta.get("duration_sec") {
+                                entry.insert("duration_sec".into(), d.clone());
+                            }
+                        }
+                        entry.insert("batch_index".into(), json!(batch_idx));
+                        entry.insert(
+                            "image_index".into(),
+                            json!((batch_idx as usize) * (batch_size as usize) + img_idx),
+                        );
+                        if let Some(ref bid) = batch_id {
+                            entry.insert("batch_id".into(), json!(bid));
+                        }
+                        if let (Some(ref sp), Some(ref sf)) = (&saved_path, &saved_filename) {
+                            let encoded = encode_url_segment(sf);
+                            entry.insert("saved_path".into(), json!(sp));
+                            entry.insert("filename".into(), json!(sf));
+                            entry.insert("url".into(), json!(format!("/v1/outputs/{encoded}")));
+                            if let Some(mtime_ms) = saved_mtime_ms {
+                                entry.insert(
+                                    "thumb_url".into(),
+                                    json!(format!(
+                                        "/v1/outputs/{encoded}?thumb={DEFAULT_THUMB_SIZE}&v={mtime_ms}"
+                                    )),
+                                );
+                                if is_video_output {
+                                    entry.insert(
+                                        "poster_url".into(),
+                                        json!(format!(
+                                            "/v1/outputs/{encoded}?poster=1&v={mtime_ms}"
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                        if return_base64 && !is_multi_image && !is_video_output {
+                            let b64 =
+                                base64::engine::general_purpose::STANDARD.encode(&img_bytes);
+                            entry.insert("image_base64".into(), json!(b64));
+                        }
+                        entries.push(Value::Object(entry));
+
+                        if first_summary.is_none() {
+                            first_summary = Some((
+                                gen_out.width,
+                                gen_out.height,
+                                img_seed,
+                                mime_type,
+                                img_bytes.len(),
+                                saved_path,
+                                saved_filename,
+                                saved_mtime_ms,
+                                if return_base64 && !is_multi_image && !is_video_output {
+                                    Some(img_bytes)
+                                } else {
+                                    None
+                                },
+                            ));
+                        }
+                    }
+
+                    if !batch_saved_filenames.is_empty() {
+                        st.broadcast_outputs_changed();
+                        emit(
+                            "batch_completed",
+                            json!({
+                                "request_id": request_id,
+                                "batch_index": batch_idx,
+                                "batch_count": batch_count,
+                                "batch_size": batch_size,
+                                "batch_id": batch_id,
+                                "filenames": batch_saved_filenames,
+                                "first_filename": batch_saved_filenames.first(),
+                            }),
+                        );
+                    }
+
+                    Ok::<_, anyhow::Error>(BatchEncoded {
+                        batch_idx,
+                        timings,
+                        entries,
+                        first_summary,
+                    })
                 }
             }
+        };
 
-            if !batch_saved_filenames.is_empty() {
-                self.broadcast_outputs_changed();
-                emit(
-                    "batch_completed",
-                    json!({
-                        "request_id": request_id,
-                        "batch_index": batch_idx,
-                        "batch_count": batch_count,
-                        "batch_size": batch_size,
-                        "batch_id": batch_id,
-                        "filenames": batch_saved_filenames,
-                        "first_filename": batch_saved_filenames.first(),
-                    }),
-                );
+        let next_batch = Arc::new(AtomicUsize::new(0));
+        let batch_progress = Arc::new(StdMutex::new(vec![0.0f64; batch_count as usize]));
+        let worker_abort = Arc::new(AtomicBool::new(false));
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<(u32, GeneratedOutput)>();
+        let mut gpu_tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+
+        // Primary GPU worker holds `lease` until all batches of this task are claimed.
+        {
+            let st = Arc::clone(&self);
+            let next_batch = Arc::clone(&next_batch);
+            let batch_progress = Arc::clone(&batch_progress);
+            let all_seeds = Arc::clone(&all_batch_seeds);
+            let cancel = Arc::clone(&cancel);
+            let worker_abort = Arc::clone(&worker_abort);
+            let emit = Arc::clone(&emit);
+            let req_id = request_id.clone();
+            let params_shared = payload.params.clone();
+            let raw_tx = raw_tx.clone();
+            gpu_tasks.spawn(async move {
+                let primary_lease = lease;
+                loop {
+                    if cancel.load(Ordering::SeqCst)
+                        || worker_abort.load(Ordering::SeqCst)
+                        || st.shutting_down.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    let idx_usize = next_batch.fetch_add(1, Ordering::SeqCst);
+                    if idx_usize >= batch_count as usize {
+                        break;
+                    }
+                    let batch_idx = idx_usize as u32;
+                    let req_id_c = req_id.clone();
+                    let params_c = params_shared.clone();
+                    let gen_ctx = GenerateContext {
+                        output_dir: st.output_dir.clone(),
+                        allow_local_image_paths: false,
+                        batch_seeds: all_seeds[idx_usize].clone(),
+                    };
+                    let cancel_c = Arc::clone(&cancel);
+                    let emit_outer = Arc::clone(&emit);
+                    let prog_c = Arc::clone(&batch_progress);
+                    let emit_batch: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                        Arc::new(move |ev_name, mut payload| {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("batch_index".into(), json!(batch_idx));
+                                obj.insert("batch_count".into(), json!(batch_count));
+                                if !obj.contains_key("batch_size") {
+                                    obj.insert("batch_size".into(), json!(batch_size));
+                                }
+                                if ev_name == "progress" {
+                                    let local_p = obj
+                                        .get("progress")
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1.0);
+                                    let overall = if let Ok(mut vec) = prog_c.lock() {
+                                        vec[idx_usize] = local_p * 0.98;
+                                        vec.iter().sum::<f64>() / (batch_count as f64)
+                                    } else {
+                                        ((batch_idx as f64) + local_p * 0.98) / (batch_count as f64)
+                                    };
+                                    obj.insert("batch_progress".into(), json!(local_p));
+                                    obj.insert("progress".into(), json!(overall));
+                                }
+                            }
+                            emit_outer(ev_name, payload);
+                        });
+                    let loaded_c = Arc::clone(&primary_lease.recipe);
+                    let gen_out = tokio::task::spawn_blocking(move || {
+                        loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_batch)
+                    })
+                    .await??;
+                    let _ = raw_tx.send((batch_idx, gen_out));
+                }
+                drop(primary_lease);
+                Ok(())
+            });
+        }
+
+        // Opportunistic peer GPU workers for `batch_count > 1` when idle GPUs/PP slots exist
+        // and no newer user task is waiting in the queue.
+        let extra_workers = if batch_count > 1 && pool.concurrency() > 1 {
+            (pool.concurrency() - 1).min((batch_count as usize) - 1)
+        } else {
+            0
+        };
+        for _ in 0..extra_workers {
+            let st = Arc::clone(&self);
+            let pool = Arc::clone(&pool);
+            let next_batch = Arc::clone(&next_batch);
+            let batch_progress = Arc::clone(&batch_progress);
+            let all_seeds = Arc::clone(&all_batch_seeds);
+            let cancel = Arc::clone(&cancel);
+            let worker_abort = Arc::clone(&worker_abort);
+            let emit = Arc::clone(&emit);
+            let req_id = request_id.clone();
+            let params_shared = payload.params.clone();
+            let raw_tx = raw_tx.clone();
+            gpu_tasks.spawn(async move {
+                loop {
+                    if cancel.load(Ordering::SeqCst)
+                        || worker_abort.load(Ordering::SeqCst)
+                        || st.shutting_down.load(Ordering::SeqCst)
+                        || next_batch.load(Ordering::SeqCst) >= batch_count as usize
+                        || st.queue.pending_len() > 0
+                    {
+                        break;
+                    }
+                    let Some(peer_lease) = pool.try_acquire_lease() else {
+                        break;
+                    };
+                    let idx_usize = next_batch.fetch_add(1, Ordering::SeqCst);
+                    if idx_usize >= batch_count as usize {
+                        drop(peer_lease);
+                        st.queue.wake();
+                        break;
+                    }
+                    if pool.parallel_mode() == ParallelMode::Dp {
+                        st.clear_cached_llm(Some(peer_lease.device_id));
+                    }
+                    let batch_idx = idx_usize as u32;
+                    let req_id_c = req_id.clone();
+                    let params_c = params_shared.clone();
+                    let gen_ctx = GenerateContext {
+                        output_dir: st.output_dir.clone(),
+                        allow_local_image_paths: false,
+                        batch_seeds: all_seeds[idx_usize].clone(),
+                    };
+                    let cancel_c = Arc::clone(&cancel);
+                    let emit_outer = Arc::clone(&emit);
+                    let prog_c = Arc::clone(&batch_progress);
+                    let emit_batch: Arc<dyn Fn(&str, Value) + Send + Sync> =
+                        Arc::new(move |ev_name, mut payload| {
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("batch_index".into(), json!(batch_idx));
+                                obj.insert("batch_count".into(), json!(batch_count));
+                                if !obj.contains_key("batch_size") {
+                                    obj.insert("batch_size".into(), json!(batch_size));
+                                }
+                                if ev_name == "progress" {
+                                    let local_p = obj
+                                        .get("progress")
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 1.0);
+                                    let overall = if let Ok(mut vec) = prog_c.lock() {
+                                        vec[idx_usize] = local_p * 0.98;
+                                        vec.iter().sum::<f64>() / (batch_count as f64)
+                                    } else {
+                                        ((batch_idx as f64) + local_p * 0.98) / (batch_count as f64)
+                                    };
+                                    obj.insert("batch_progress".into(), json!(local_p));
+                                    obj.insert("progress".into(), json!(overall));
+                                }
+                            }
+                            emit_outer(ev_name, payload);
+                        });
+                    let loaded_c = Arc::clone(&peer_lease.recipe);
+                    let res = tokio::task::spawn_blocking(move || {
+                        loaded_c.generate(&req_id_c, &params_c, &gen_ctx, cancel_c, emit_batch)
+                    })
+                    .await;
+                    drop(peer_lease);
+                    st.queue.wake();
+                    let gen_out = res??;
+                    let _ = raw_tx.send((batch_idx, gen_out));
+                }
+                Ok(())
+            });
+        }
+        drop(raw_tx);
+
+        let mut encode_tasks: tokio::task::JoinSet<Result<BatchEncoded>> =
+            tokio::task::JoinSet::new();
+        let mut first_gpu_err: Option<anyhow::Error> = None;
+
+        // Overlap CPU image/video encoding with remaining GPU batches while
+        // guaranteeing EVERY GPU task exits before `pool_read` is dropped.
+        loop {
+            tokio::select! {
+                Some((batch_idx, gen_out)) = raw_rx.recv() => {
+                    encode_tasks.spawn(encode_batch(batch_idx, gen_out));
+                }
+                Some(joined) = gpu_tasks.join_next() => {
+                    match joined {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            worker_abort.store(true, Ordering::SeqCst);
+                            if first_gpu_err.is_none() {
+                                first_gpu_err = Some(e);
+                            }
+                        }
+                        Err(e) => {
+                            worker_abort.store(true, Ordering::SeqCst);
+                            if first_gpu_err.is_none() {
+                                first_gpu_err = Some(anyhow::anyhow!("GPU worker failed: {e}"));
+                            }
+                        }
+                    }
+                    if gpu_tasks.is_empty() {
+                        break;
+                    }
+                }
+                else => break,
             }
+        }
+        while let Ok((batch_idx, gen_out)) = raw_rx.try_recv() {
+            encode_tasks.spawn(encode_batch(batch_idx, gen_out));
+        }
+
+        // Release pool_read and wake the queue IMMEDIATELY after GPU inference completes,
+        // overlapping CPU PNG/FFmpeg encoding of this task with the next task's GPU run!
+        drop(pool_read);
+        self.queue.wake();
+
+        if let Some(err) = first_gpu_err {
+            return Err(err);
+        }
+
+        let mut completed_batches: Vec<BatchEncoded> = Vec::with_capacity(batch_count as usize);
+        while let Some(res) = encode_tasks.join_next().await {
+            completed_batches.push(res??);
+        }
+        completed_batches.sort_by_key(|b| b.batch_idx);
+
+        let mut all_images_json: Vec<Value> = Vec::with_capacity(total_planned_images);
+        let mut last_timings = json!({});
+        let mut first_image_summary = None;
+        for b in completed_batches {
+            last_timings = b.timings;
+            if first_image_summary.is_none() {
+                first_image_summary = b.first_summary;
+            }
+            all_images_json.extend(b.entries);
         }
 
         let mut result = serde_json::Map::new();
@@ -2860,9 +3508,36 @@ impl ServerState {
         _notify: Arc<Notify>,
         emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     ) -> Result<Value> {
-        let Ok(slot) = self.gpu_slot.try_lock() else {
-            bail!("MDIT_GPU_BUSY: GPU is busy with an active generation or recipe operation.");
+        let Ok(pool_read) = Arc::clone(&self.recipe_pool).try_read_owned() else {
+            bail!("MDIT_GPU_BUSY: GPU is busy with an active recipe switch or load.");
         };
+
+        let mut lease_guard: Option<WorkerLease> = None;
+        let mut standalone_guard = None;
+        let active_device_id: i32;
+        let loaded_opt: Option<Arc<dyn LoadedRecipe>>;
+
+        if let Some(ref pool) = *pool_read {
+            // In PipelineParallel mode, avoid sharing VRAM while any PP task is active.
+            if pool.parallel_mode() == ParallelMode::Pp
+                && pool.available_permits() < pool.concurrency()
+            {
+                bail!("MDIT_GPU_BUSY: GPU pipeline is busy with an active generation.");
+            }
+            let Some(lease) = pool.try_acquire_lease() else {
+                bail!("MDIT_GPU_BUSY: All GPUs are busy with active generations.");
+            };
+            active_device_id = lease.device_id;
+            loaded_opt = Some(Arc::clone(&lease.recipe));
+            lease_guard = Some(lease);
+        } else {
+            let Ok(g) = self.standalone_llm_lock.try_lock() else {
+                bail!("MDIT_GPU_BUSY: GPU is busy with an active prompt-assist request.");
+            };
+            standalone_guard = Some(g);
+            active_device_id = self.devices[0];
+            loaded_opt = None;
+        }
 
         emit("accepted", json!({ "request_id": request_id }));
 
@@ -2877,7 +3552,6 @@ impl ServerState {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let loaded_opt = slot.as_ref().map(Arc::clone);
         let use_resident_recipe = match (&explicit_model, &loaded_opt) {
             (None, Some(loaded)) => loaded
                 .text_encoder_info()
@@ -2916,7 +3590,7 @@ impl ServerState {
 
         let cancel_run = Arc::clone(&cancel);
         let result = if use_resident_recipe {
-            self.clear_cached_llm();
+            self.clear_cached_llm(Some(active_device_id));
             let loaded = loaded_opt.expect("checked Some");
             let (arch, rel_model, is_resident) = loaded
                 .text_encoder_info()
@@ -2952,7 +3626,7 @@ impl ServerState {
                 self.pick_default_text_encoder()?
             };
 
-            // Reuse cached VRAM LLM session when model matches; otherwise evict
+            // Reuse cached VRAM LLM session when device + model match; otherwise evict
             // any previous cached session first and load the new one onto GPU.
             let mut cached = self
                 .cached_llm
@@ -2961,7 +3635,7 @@ impl ServerState {
                 .and_then(|mut g| g.take());
             let cache_hit = cached
                 .as_ref()
-                .map(|c| c.model_path == abs_path)
+                .map(|c| c.device_id == active_device_id && c.model_path == abs_path)
                 .unwrap_or(false);
             if !cache_hit {
                 drop(cached);
@@ -2986,14 +3660,15 @@ impl ServerState {
                 }),
             );
 
-            let device_id = self.device_id;
             let abs_for_load = abs_path.clone();
             let (gen_res, session_back) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (mut session, load_ms) = match cached {
                     Some(c) => (c.handle, 0.0),
                     None => {
-                        let raw =
-                            core_ffi::create_llm_session(device_id, &abs_for_load.to_string_lossy())?;
+                        let raw = core_ffi::create_llm_session(
+                            active_device_id,
+                            &abs_for_load.to_string_lossy(),
+                        )?;
                         let ms = raw.load_ms();
                         (SendLlmSessionHandle(raw), ms)
                     }
@@ -3004,10 +3679,11 @@ impl ServerState {
             })
             .await??;
 
-            // Keep loaded LLM session resident in VRAM until image generation / unload / shutdown.
+            // Keep loaded LLM session resident in VRAM until generation on that device / unload / shutdown.
             if !self.shutting_down.load(Ordering::SeqCst) {
                 if let Ok(mut guard) = self.cached_llm.lock() {
                     *guard = Some(CachedLlm {
+                        device_id: active_device_id,
                         model_path: abs_path,
                         arch,
                         handle: session_back,
@@ -3018,7 +3694,10 @@ impl ServerState {
             gen_res?
         };
 
-        drop(slot);
+        drop(lease_guard);
+        drop(standalone_guard);
+        drop(pool_read);
+        self.queue.wake();
 
         if result.cancelled || cancel.load(Ordering::SeqCst) {
             bail!("MDIT_CANCELLED: prompt assist cancelled");
@@ -3039,14 +3718,12 @@ impl ServerState {
     }
 }
 
-/// Tracks jobs associated with a WebSocket connection:
-/// - `ephemeral` jobs (`prompt_assist`) cancel immediately on disconnect.
-/// - `attached_gen` jobs (`generate`) detach on disconnect and enter a 30s
-///   watchdog grace period so refreshing/reconnecting tabs can seamlessly resume.
+/// Tracks ephemeral jobs (`prompt_assist`) bound to a WebSocket connection so
+/// they cancel immediately on disconnect. Generation tasks live in the
+/// persistent server `TaskQueue` and survive client disconnects.
 #[derive(Default)]
 struct ConnJobs {
     ephemeral: HashSet<String>,
-    attached_gen: HashSet<String>,
 }
 
 struct ConnJobsGuard {
@@ -3056,16 +3733,13 @@ struct ConnJobsGuard {
 
 impl Drop for ConnJobsGuard {
     fn drop(&mut self) {
-        let (ephemeral, attached_gen): (Vec<String>, Vec<String>) = self
+        let ephemeral: Vec<String> = self
             .jobs
             .lock()
-            .map(|mut cj| (cj.ephemeral.drain().collect(), cj.attached_gen.drain().collect()))
+            .map(|mut cj| cj.ephemeral.drain().collect())
             .unwrap_or_default();
         for id in ephemeral {
             self.state.cancel_job(&id);
-        }
-        for id in attached_gen {
-            self.state.detach_generate_job(&id);
         }
     }
 }
@@ -3145,6 +3819,47 @@ enum WsClientMessage {
         id: Option<String>,
         #[serde(default)]
         request_id: Option<String>,
+    },
+    QueueSubmit {
+        #[serde(default)]
+        id: Option<String>,
+        recipe: String,
+        params: Value,
+        #[serde(default)]
+        save_name: Option<String>,
+        #[serde(default)]
+        return_base64: bool,
+        #[serde(default = "default_one_u32")]
+        batch_count: u32,
+        #[serde(default = "default_one_u32")]
+        batch_size: u32,
+    },
+    QueueList {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    QueueCancel {
+        #[serde(default)]
+        id: Option<String>,
+        request_id: String,
+    },
+    QueueCancelAll {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    QueueReorder {
+        #[serde(default)]
+        id: Option<String>,
+        ordered_ids: Vec<String>,
+    },
+    QueueGetParams {
+        #[serde(default)]
+        id: Option<String>,
+        request_id: String,
+    },
+    QueueClearHistory {
+        #[serde(default)]
+        id: Option<String>,
     },
     PromptAssist {
         #[serde(default)]
@@ -3236,9 +3951,14 @@ async fn handle_ws_connection(mut socket: WebSocket, st: Arc<ServerState>) {
     // Skip immediate first tick.
     ping_interval.tick().await;
 
-    // Push initial state snapshot immediately on connect.
+    // Push initial state & queue snapshots immediately on connect.
     let initial = json!({ "type": "server_info", "data": st.info_json() }).to_string();
     if socket.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
+    let initial_queue =
+        json!({ "type": "queue_snapshot", "data": st.queue.snapshot_json() }).to_string();
+    if socket.send(Message::Text(initial_queue.into())).await.is_err() {
         return;
     }
 
@@ -3263,6 +3983,10 @@ async fn handle_ws_connection(mut socket: WebSocket, st: Arc<ServerState>) {
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let refresh = json!({ "type": "server_info", "data": st.info_json() }).to_string();
                         if socket.send(Message::Text(refresh.into())).await.is_err() {
+                            break;
+                        }
+                        let refresh_q = json!({ "type": "queue_snapshot", "data": st.queue.snapshot_json() }).to_string();
+                        if socket.send(Message::Text(refresh_q.into())).await.is_err() {
                             break;
                         }
                     }
@@ -3457,122 +4181,123 @@ fn handle_ws_text_message(
                 batch_count,
                 batch_size,
             };
-            if let Err(msg) = body.validate_envelope() {
-                let _ = tx.send(ws_generate_event(
-                    id.as_deref(),
-                    "error",
-                    json!({ "error": msg }),
-                ));
-                return;
-            }
-            if st.shutting_down.load(Ordering::SeqCst) {
-                let _ = tx.send(ws_generate_event(
-                    id.as_deref(),
-                    "error",
-                    json!({ "error": "Server is shutting down." }),
-                ));
-                return;
-            }
-
-            {
-                let snap = st.snapshot.read().ok().and_then(|g| g.clone());
-                match snap {
-                    None => {
-                        let _ = tx.send(ws_generate_event(
-                            id.as_deref(),
-                            "error",
-                            json!({
-                                "error": "No recipe is currently loaded. Select and load a recipe first."
-                            }),
-                        ));
-                        return;
-                    }
-                    Some(ref s) if s.recipe_id != body.recipe => {
-                        let _ = tx.send(ws_generate_event(
-                            id.as_deref(),
-                            "error",
-                            json!({
-                                "error": format!(
-                                    "Loaded recipe '{}' does not match requested recipe '{}'. Switch recipe first.",
-                                    s.recipe_id, body.recipe
-                                )
-                            }),
-                        ));
-                        return;
-                    }
-                    _ => {}
+            match st.submit_generate_task(body) {
+                Ok((task, pos, ev_rx)) => {
+                    let _ = tx.send(ws_generate_event(
+                        id.as_deref(),
+                        "queued",
+                        json!({
+                            "request_id": task.request_id,
+                            "queue_position": pos,
+                        }),
+                    ));
+                    ServerState::spawn_generate_forwarder(ev_rx, tx.clone(), id);
                 }
-            }
-
-            let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
-            let gen_job = match st.try_register_generate_job(
-                &request_id,
-                &body.recipe,
-                body.batch_count.max(1),
-                body.batch_size.max(1),
-            ) {
-                Ok(job) => job,
-                Err((msg, active_request_id)) => {
+                Err((_, msg)) => {
                     let _ = tx.send(ws_generate_event(
                         id.as_deref(),
                         "error",
-                        json!({
-                            "code": "BUSY",
-                            "active_request_id": active_request_id,
-                            "error": msg,
-                        }),
+                        json!({ "error": msg }),
                     ));
-                    return;
                 }
-            };
-            let (cancel, notify) = st.register_job(&request_id);
-            if let Ok(mut cj) = conn_jobs.lock() {
-                cj.attached_gen.insert(request_id.clone());
             }
-            let ev_rx = gen_job.events.subscribe();
-            ServerState::spawn_generate_forwarder(ev_rx, tx.clone(), id.clone());
-            st.broadcast_server_info();
-
-            let st_c = Arc::clone(st);
-            let jobs_c = Arc::clone(conn_jobs);
-            let req_id_c = request_id.clone();
-            let gen_job_c = Arc::clone(&gen_job);
-
-            tokio::spawn(async move {
-                let job_ev = Arc::clone(&gen_job_c);
-                let emit: Arc<dyn Fn(&str, Value) + Send + Sync> =
-                    Arc::new(move |ev_name, payload| {
-                        job_ev.record_event(ev_name, payload);
-                    });
-
-                let outcome = Arc::clone(&st_c)
-                    .execute_generate(req_id_c.clone(), body, cancel, notify, emit)
-                    .await;
-
-                st_c.unregister_job(&req_id_c);
-                if let Ok(mut cj) = jobs_c.lock() {
-                    cj.attached_gen.remove(&req_id_c);
-                }
-
-                let (term_event, term_payload) = match outcome {
-                    Ok(val) => ("result", val),
-                    Err(e) if is_cancelled_err(&e) => (
-                        "cancelled",
-                        json!({ "request_id": req_id_c, "reason": format_err_chain(&e) }),
-                    ),
-                    Err(e) => (
-                        "error",
-                        json!({ "request_id": req_id_c, "error": format_err_chain(&e) }),
-                    ),
-                };
-                gen_job_c.mark_terminal(term_event, &term_payload);
-                st_c.broadcast_server_info();
-                gen_job_c.emit_terminal(term_event, term_payload);
-                st_c.schedule_generate_job_cleanup(req_id_c);
-            });
         }
         WsClientMessage::AttachGenerate { id, request_id } => {
-            st.attach_generate_job(request_id.as_deref(), id, tx.clone(), conn_jobs);
+            st.attach_generate_job(request_id.as_deref(), id, tx.clone());
+        }
+        WsClientMessage::QueueSubmit {
+            id,
+            recipe,
+            params,
+            save_name,
+            return_base64,
+            batch_count,
+            batch_size,
+        } => {
+            let body = GenerateApiBody {
+                recipe,
+                params,
+                return_base64,
+                save_name: save_name.or_else(|| Some("auto".to_string())),
+                batch_count,
+                batch_size,
+            };
+            match st.submit_generate_task(body) {
+                Ok((task, pos, _)) => {
+                    let _ = tx.send(ws_response_ok(
+                        id,
+                        json!({
+                            "request_id": task.request_id,
+                            "status": task.status().as_str(),
+                            "queue_position": pos,
+                            "task": task.to_summary_json(Some(pos)),
+                            "queue": st.queue.snapshot_json(),
+                        }),
+                    ));
+                }
+                Err((_, msg)) => {
+                    let _ = tx.send(ws_response_err(id, msg));
+                }
+            }
+        }
+        WsClientMessage::QueueList { id } => {
+            let _ = tx.send(ws_response_ok(id, st.queue.snapshot_json()));
+        }
+        WsClientMessage::QueueCancel { id, request_id } => {
+            let found = st.cancel_job(&request_id);
+            let _ = tx.send(ws_response_ok(
+                id,
+                json!({
+                    "request_id": request_id,
+                    "cancelled": found,
+                    "queue": st.queue.snapshot_json(),
+                }),
+            ));
+        }
+        WsClientMessage::QueueCancelAll { id } => {
+            let count = st.cancel_all("WS queue_cancel_all");
+            let _ = tx.send(ws_response_ok(
+                id,
+                json!({
+                    "cancelled_count": count,
+                    "queue": st.queue.snapshot_json(),
+                }),
+            ));
+        }
+        WsClientMessage::QueueReorder { id, ordered_ids } => {
+            let next_order = st.queue.reorder_pending(&ordered_ids);
+            st.broadcast_queue_snapshot();
+            let _ = tx.send(ws_response_ok(
+                id,
+                json!({
+                    "ordered_ids": next_order,
+                    "queue": st.queue.snapshot_json(),
+                }),
+            ));
+        }
+        WsClientMessage::QueueGetParams { id, request_id } => match st.queue.get_params(&request_id)
+        {
+            Some(payload) => {
+                let _ = tx.send(ws_response_ok(id, payload));
+            }
+            None => {
+                let _ = tx.send(ws_response_err(
+                    id,
+                    format!("Task '{request_id}' not found in queue history."),
+                ));
+            }
+        },
+        WsClientMessage::QueueClearHistory { id } => {
+            let cleared = st.queue.clear_history();
+            st.broadcast_queue_snapshot();
+            st.broadcast_server_info();
+            let _ = tx.send(ws_response_ok(
+                id,
+                json!({
+                    "cleared_count": cleared,
+                    "queue": st.queue.snapshot_json(),
+                }),
+            ));
         }
         WsClientMessage::PromptAssist {
             id,
@@ -3614,7 +4339,7 @@ fn handle_ws_text_message(
             }
 
             let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
-            let (cancel, notify) = st.register_job(&request_id);
+            let (cancel, notify) = st.register_ephemeral_job(&request_id);
             if let Ok(mut cj) = conn_jobs.lock() {
                 cj.ephemeral.insert(request_id.clone());
             }
@@ -3637,7 +4362,7 @@ fn handle_ws_text_message(
                     .execute_prompt_assist(req_id_c.clone(), body, parsed_mode, cancel, notify, emit)
                     .await;
 
-                st_c.unregister_job(&req_id_c);
+                st_c.unregister_ephemeral_job(&req_id_c);
                 if let Ok(mut cj) = jobs_c.lock() {
                     cj.ephemeral.remove(&req_id_c);
                 }
@@ -3743,12 +4468,12 @@ async fn handle_prompt_assist(
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down.");
     }
     let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
-    let (cancel, notify) = st.register_job(&request_id);
+    let (cancel, notify) = st.register_ephemeral_job(&request_id);
     let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|_, _| {});
     let outcome = Arc::clone(&st)
         .execute_prompt_assist(request_id.clone(), req, parsed_mode, cancel, notify, emit)
         .await;
-    st.unregister_job(&request_id);
+    st.unregister_ephemeral_job(&request_id);
     match outcome {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(e) if is_cancelled_err(&e) || e.to_string().contains("MDIT_GPU_BUSY") => {
@@ -4240,6 +4965,85 @@ async fn handle_delete_output(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct QueueReorderBody {
+    ordered_ids: Vec<String>,
+}
+
+async fn handle_queue_list(State(st): State<Arc<ServerState>>) -> Json<Value> {
+    Json(st.queue.snapshot_json())
+}
+
+async fn handle_queue_submit(
+    State(st): State<Arc<ServerState>>,
+    body: std::result::Result<Json<GenerateApiBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(mut params) = match body {
+        Ok(b) => b,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.body_text()),
+    };
+    if params.save_name.is_none() {
+        params.save_name = Some("auto".to_string());
+    }
+    match st.submit_generate_task(params) {
+        Ok((task, pos, _)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "request_id": task.request_id,
+                "status": task.status().as_str(),
+                "queue_position": pos,
+                "task": task.to_summary_json(Some(pos)),
+                "queue": st.queue.snapshot_json(),
+            })),
+        )
+            .into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn handle_queue_reorder(
+    State(st): State<Arc<ServerState>>,
+    body: std::result::Result<Json<QueueReorderBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.body_text()),
+    };
+    let next_order = st.queue.reorder_pending(&req.ordered_ids);
+    st.broadcast_queue_snapshot();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ordered_ids": next_order,
+            "queue": st.queue.snapshot_json(),
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_queue_get_params(
+    State(st): State<Arc<ServerState>>,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    match st.queue.get_params(&request_id) {
+        Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            format!("Task '{request_id}' not found in queue history."),
+        ),
+    }
+}
+
+async fn handle_queue_clear_history(State(st): State<Arc<ServerState>>) -> Json<Value> {
+    let cleared = st.queue.clear_history();
+    st.broadcast_queue_snapshot();
+    st.broadcast_server_info();
+    Json(json!({
+        "cleared_count": cleared,
+        "queue": st.queue.snapshot_json(),
+    }))
+}
+
 async fn handle_generate(
     State(st): State<Arc<ServerState>>,
     body: std::result::Result<Json<GenerateApiBody>, axum::extract::rejection::JsonRejection>,
@@ -4248,50 +5052,65 @@ async fn handle_generate(
         Ok(b) => b,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.body_text()),
     };
-    if let Err(msg) = params.validate_envelope() {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    if st.shutting_down.load(Ordering::SeqCst) {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Server is shutting down.");
-    }
+    let (task, _pos, mut ev_rx) = match st.submit_generate_task(params) {
+        Ok(v) => v,
+        Err((status, msg)) => return json_error(status, msg),
+    };
 
-    // Fast pre-check that requested recipe matches loaded recipe.
-    {
-        let snap = st.snapshot.read().ok().and_then(|g| g.clone());
-        match snap {
-            None => {
+    loop {
+        match ev_rx.recv().await {
+            Ok((ev_name, payload)) => match ev_name.as_str() {
+                "result" => return (StatusCode::OK, Json(payload)).into_response(),
+                "cancelled" => {
+                    let msg = payload["reason"]
+                        .as_str()
+                        .unwrap_or("Generation cancelled")
+                        .to_string();
+                    return json_error(
+                        StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
+                        msg,
+                    );
+                }
+                "error" => {
+                    let msg = payload["error"]
+                        .as_str()
+                        .unwrap_or("Generation failed")
+                        .to_string();
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+                }
+                _ => {}
+            },
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let (Some((ev_name, payload)), _, _) = task.replay_snapshot() {
+                    match ev_name.as_str() {
+                        "result" => return (StatusCode::OK, Json(payload)).into_response(),
+                        "cancelled" => {
+                            let msg = payload["reason"]
+                                .as_str()
+                                .unwrap_or("Generation cancelled")
+                                .to_string();
+                            return json_error(
+                                StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
+                                msg,
+                            );
+                        }
+                        _ => {
+                            let msg = payload["error"]
+                                .as_str()
+                                .unwrap_or("Generation failed")
+                                .to_string();
+                            return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+                        }
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
                 return json_error(
-                    StatusCode::CONFLICT,
-                    "No recipe is currently loaded. Select and load a recipe first.",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Task event channel closed unexpectedly.",
                 );
             }
-            Some(ref s) if s.recipe_id != params.recipe => {
-                return json_error(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Loaded recipe '{}' does not match requested recipe '{}'. Switch recipe first.",
-                        s.recipe_id, params.recipe
-                    ),
-                );
-            }
-            _ => {}
         }
-    }
-
-    let request_id = format!("{:012x}", rand::rng().next_u64() & 0xFFFF_FFFF_FFFF);
-    let (cancel, notify) = st.register_job(&request_id);
-    let noop: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|_, _| {});
-    let res = Arc::clone(&st)
-        .execute_generate(request_id.clone(), params, cancel, notify, noop)
-        .await;
-    st.unregister_job(&request_id);
-    match res {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
-        Err(e) if is_cancelled_err(&e) => json_error(
-            StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
-            format_err_chain(&e),
-        ),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format_err_chain(&e)),
     }
 }
 
@@ -4391,6 +5210,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/v1/generate",
             post(handle_generate).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
+        .route("/v1/queue", get(handle_queue_list))
+        .route(
+            "/v1/queue/submit",
+            post(handle_queue_submit).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/v1/queue/reorder", post(handle_queue_reorder))
+        .route("/v1/queue/clear_history", post(handle_queue_clear_history))
+        .route("/v1/queue/{request_id}/params", get(handle_queue_get_params))
         .route("/v1/prompt_assist", post(handle_prompt_assist))
         .route("/v1/generate/{request_id}/cancel", post(handle_cancel_job))
         .route("/v1/cancel_all", post(handle_cancel_all))
@@ -4472,9 +5299,9 @@ pub async fn run_server(
 
     // Wait briefly for any cancelled GPU job to finish current CUDA step and release VRAM cleanly.
     let cleanup = async {
-        let mut slot = state.gpu_slot.lock().await;
-        state.clear_cached_llm();
-        *slot = None;
+        let mut pool_guard = state.recipe_pool.write().await;
+        state.clear_cached_llm(None);
+        *pool_guard = None;
     };
     let _ = tokio::time::timeout(Duration::from_secs(15), cleanup).await;
     println!("[mdit-server] shutdown complete.");
@@ -4910,8 +5737,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 8. POST /v1/prompt_assist returns 409 Conflict immediately while GPU slot is busy
-        let _busy_guard = state.gpu_slot.lock().await;
+        // 8. POST /v1/prompt_assist returns 409 Conflict immediately while GPU pool / standalone LLM is busy
+        let _busy_guard = state.standalone_llm_lock.lock().await;
         let busy_pa = app
             .oneshot(
                 Request::builder()
@@ -5009,134 +5836,296 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_root);
     }
 
+    struct MockDpRecipe {
+        active_now: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        release_gate: Arc<AtomicBool>,
+        started_count: Arc<AtomicUsize>,
+    }
+
+    impl LoadedRecipe for MockDpRecipe {
+        fn id(&self) -> &'static str {
+            "krea2/t2i"
+        }
+        fn residency(&self) -> &str {
+            "all_resident"
+        }
+        fn startup_load_ms(&self) -> f64 {
+            1.0
+        }
+        fn models_json(&self) -> Value {
+            json!({})
+        }
+        fn pipeline_spec(&self, _output_dir: Option<&Path>) -> Value {
+            json!({})
+        }
+        fn validate_params(&self, params: &Value) -> Result<()> {
+            if params.get("prompt").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                bail!("prompt is required");
+            }
+            Ok(())
+        }
+        fn generate(
+            &self,
+            request_id: &str,
+            params: &Value,
+            _ctx: &GenerateContext,
+            cancel: Arc<AtomicBool>,
+            emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
+        ) -> Result<GeneratedOutput> {
+            let cur = self.active_now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.started_count.fetch_add(1, Ordering::SeqCst);
+            let mut prev = self.max_concurrent.load(Ordering::SeqCst);
+            while cur > prev {
+                match self.max_concurrent.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(p) => prev = p,
+                }
+            }
+            emit(
+                "progress",
+                json!({
+                    "request_id": request_id,
+                    "stage": "denoise",
+                    "step": 1,
+                    "total_steps": 2,
+                    "progress": 0.5,
+                }),
+            );
+            let mut waited_ms = 0;
+            while !self.release_gate.load(Ordering::SeqCst) && waited_ms < 4000 {
+                if cancel.load(Ordering::SeqCst) {
+                    self.active_now.fetch_sub(1, Ordering::SeqCst);
+                    bail!("MDIT_CANCELLED: mock cancelled");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                waited_ms += 10;
+            }
+            self.active_now.fetch_sub(1, Ordering::SeqCst);
+            if cancel.load(Ordering::SeqCst) {
+                bail!("MDIT_CANCELLED: mock cancelled");
+            }
+            let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+            Ok(GeneratedOutput {
+                width: 16,
+                height: 16,
+                images: vec![crate::recipes::GeneratedImage {
+                    rgb_u8: vec![128u8; 16 * 16 * 3],
+                    seed,
+                }],
+                videos: Vec::new(),
+                image_format: "png".to_string(),
+                png_compress: 1,
+                jpeg_quality: 90,
+                timings: json!({ "total_ms": 5.0 }),
+                resolved_params: params.clone(),
+            })
+        }
+    }
+
     #[tokio::test]
-    async fn generate_watchdog_defers_cancel_allows_reattach_and_replays_finished_result() {
-        let (mut state_raw, tmp_root) = {
-            let (st, dir) = make_test_state();
-            (Arc::try_unwrap(st).ok().expect("unique arc"), dir)
+    async fn task_queue_dp_concurrent_execution_reorder_cancel_disconnect_and_restore() {
+        let base = std::env::temp_dir().join(format!(
+            "mdit_queue_dp_test_{}_{}",
+            std::process::id(),
+            rand::rng().next_u64()
+        ));
+        let models = base.join("models");
+        let output = base.join("output");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&output).unwrap();
+
+        let state = Arc::new(
+            ServerState::with_devices(
+                RecipeRegistry::with_compiled_recipes(),
+                vec![0, 1],
+                ParallelMode::Dp,
+                models,
+                Some(output),
+            )
+            .unwrap(),
+        );
+
+        let active_now = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let started_count = Arc::new(AtomicUsize::new(0));
+
+        let mk_worker = || -> Arc<dyn LoadedRecipe> {
+            Arc::new(MockDpRecipe {
+                active_now: Arc::clone(&active_now),
+                max_concurrent: Arc::clone(&max_concurrent),
+                release_gate: Arc::clone(&release_gate),
+                started_count: Arc::clone(&started_count),
+            })
         };
-        state_raw.ws_disconnect_grace = Duration::from_millis(80);
-        let state = Arc::new(state_raw);
+        let pool = Arc::new(LoadedPool::from_dp_workers(vec![
+            (0, mk_worker()),
+            (1, mk_worker()),
+        ]));
+        *state.recipe_pool.write().await = Some(pool);
+        *state.snapshot.write().unwrap() = Some(LoadedSnapshot {
+            recipe_id: "krea2/t2i".to_string(),
+            residency: "all_resident".to_string(),
+            startup_load_ms: 1.0,
+            devices: vec![0, 1],
+            parallel_mode: "dp".to_string(),
+            concurrency: 2,
+            models: json!({}),
+            pipeline: json!({}),
+        });
 
-        // 1. Unknown attach returns not_found
-        let (tx_nf, mut rx_nf) = mpsc::unbounded_channel::<String>();
-        let cj_nf = Arc::new(StdMutex::new(ConnJobs::default()));
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let jobs = Arc::new(StdMutex::new(ConnJobs::default()));
+
+        // 1. Submit 4 tasks over WS -> 2 should run concurrently on cuda:0 and cuda:1, 2 stay queued.
+        let mut req_ids = Vec::new();
+        for i in 0..4 {
+            let msg = json!({
+                "type": "queue_submit",
+                "id": format!("sub-{i}"),
+                "recipe": "krea2/t2i",
+                "params": {
+                    "prompt": format!("task {i}"),
+                    "seed": 100 + i,
+                    "ref_image": format!("data:image/png;base64,PAYLOAD_{i}"),
+                },
+            })
+            .to_string();
+            handle_ws_text_message(&msg, &state, &tx, &jobs);
+            let resp: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(resp["ok"], true);
+            req_ids.push(resp["data"]["request_id"].as_str().unwrap().to_string());
+        }
+
+        // Wait until both DP workers are running concurrently.
+        for _ in 0..50 {
+            if started_count.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 2, "2 DP workers must run in parallel");
+        assert_eq!(state.queue.counts(), (2, 2, 0));
+
+        // 2. Reorder pending tasks [req_ids[3], req_ids[2]]
+        let reorder_msg = json!({
+            "type": "queue_reorder",
+            "id": "reord-1",
+            "ordered_ids": [req_ids[3], req_ids[2]],
+        })
+        .to_string();
+        handle_ws_text_message(&reorder_msg, &state, &tx, &jobs);
+        let reord_resp: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(reord_resp["ok"], true);
+        assert_eq!(reord_resp["data"]["ordered_ids"], json!([req_ids[3], req_ids[2]]));
+
+        // 3. Cancel queued task req_ids[2] -> removed immediately without affecting running tasks
+        let cancel_q = json!({
+            "type": "queue_cancel",
+            "id": "can-q",
+            "request_id": req_ids[2],
+        })
+        .to_string();
+        handle_ws_text_message(&cancel_q, &state, &tx, &jobs);
+        let can_q_resp: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(can_q_resp["data"]["cancelled"], true);
+        assert_eq!(state.queue.counts(), (2, 1, 1));
+
+        // 4. Verify WS disconnect (dropping ConnJobsGuard) does NOT cancel running/queued tasks
+        {
+            let _guard = ConnJobsGuard {
+                state: Arc::clone(&state),
+                jobs: Arc::clone(&jobs),
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(state.queue.counts(), (2, 1, 1));
+
+        // 5. Cancel running task req_ids[0] -> sibling req_ids[1] keeps running, req_ids[3] starts next!
+        let cancel_r = json!({
+            "type": "queue_cancel",
+            "id": "can-r",
+            "request_id": req_ids[0],
+        })
+        .to_string();
+        handle_ws_text_message(&cancel_r, &state, &tx, &jobs);
+        let _ = rx.recv().await.unwrap();
+
+        for _ in 0..50 {
+            if started_count.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(started_count.load(Ordering::SeqCst), 3);
+
+        // 6. Release mock gate -> remaining running tasks (req_ids[1], req_ids[3]) complete!
+        release_gate.store(true, Ordering::SeqCst);
+        for _ in 0..100 {
+            let (r, q, _h) = state.queue.counts();
+            if r == 0 && q == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(state.queue.counts(), (0, 0, 4));
+        assert_eq!(state.queue.get_task(&req_ids[0]).unwrap().status(), QueueTaskStatus::Cancelled);
+        assert_eq!(state.queue.get_task(&req_ids[1]).unwrap().status(), QueueTaskStatus::Completed);
+        assert_eq!(state.queue.get_task(&req_ids[2]).unwrap().status(), QueueTaskStatus::Cancelled);
+        assert_eq!(state.queue.get_task(&req_ids[3]).unwrap().status(), QueueTaskStatus::Completed);
+
+        // 7. QueueGetParams restores full params including large base64 ref_image omitted from summary
+        let gp_msg = json!({
+            "type": "queue_get_params",
+            "id": "gp-1",
+            "request_id": req_ids[3],
+        })
+        .to_string();
+        handle_ws_text_message(&gp_msg, &state, &tx, &jobs);
+        let gp_resp: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(gp_resp["ok"], true);
+        assert_eq!(gp_resp["data"]["params"]["prompt"], "task 3");
+        assert_eq!(
+            gp_resp["data"]["params"]["ref_image"],
+            "data:image/png;base64,PAYLOAD_3"
+        );
+
+        // 8. AttachGenerate on completed task replays cached terminal result
+        let att_msg = json!({
+            "type": "attach_generate",
+            "id": "att-done",
+            "request_id": req_ids[1],
+        })
+        .to_string();
+        handle_ws_text_message(&att_msg, &state, &tx, &jobs);
+        let a1: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let a2: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(a1["event"], "accepted");
+        assert_eq!(a1["data"]["finished"], true);
+        assert_eq!(a2["event"], "result");
+
+        // 9. ClearHistory empties terminal history
         handle_ws_text_message(
-            r#"{"type":"attach_generate","id":"att-0","request_id":"missing123"}"#,
+            r#"{"type":"queue_clear_history","id":"clr-1"}"#,
             &state,
-            &tx_nf,
-            &cj_nf,
+            &tx,
+            &jobs,
         );
-        let nf: Value = serde_json::from_str(&rx_nf.recv().await.unwrap()).unwrap();
-        assert_eq!(nf["type"], "generate_event");
-        assert_eq!(nf["id"], "att-0");
-        assert_eq!(nf["event"], "not_found");
+        let clr: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(clr["ok"], true);
+        assert_eq!(clr["data"]["cleared_count"], 4);
+        assert_eq!(state.queue.counts(), (0, 0, 0));
 
-        // 2. Detaching without reattach cancels job once watchdog grace expires
-        let (cancel_a, _notify_a) = state.register_job("job_timeout");
-        let gen_a = state
-            .try_register_generate_job("job_timeout", "krea2/t2i", 1, 1)
-            .expect("first job should register");
-
-        // Concurrent generate attempt while job_timeout is active must be rejected atomically
-        let conflict = state.try_register_generate_job("job_clash", "krea2/t2i", 1, 1);
-        assert!(matches!(conflict, Err((_, Some(ref id))) if id == "job_timeout"));
-
-        state.detach_generate_job("job_timeout");
-        assert!(!cancel_a.load(Ordering::SeqCst));
-        tokio::time::sleep(Duration::from_millis(140)).await;
-        assert!(cancel_a.load(Ordering::SeqCst));
-        let cancel_payload =
-            json!({ "request_id": "job_timeout", "reason": "watchdog expired" });
-        gen_a.mark_terminal("cancelled", &cancel_payload);
-        gen_a.emit_terminal("cancelled", cancel_payload);
-        state.unregister_job("job_timeout");
-
-        // 3. Detaching then reattaching within grace window disarms watchdog,
-        //    replays snapshot progress, keeps running while any sibling tab is attached,
-        //    and delivers subsequent result
-        let (cancel_b, _notify_b) = state.register_job("job_resume");
-        let gen_b = state
-            .try_register_generate_job("job_resume", "krea2/t2i", 2, 1)
-            .expect("second job should register after first terminated");
-        gen_b.record_event(
-            "progress",
-            json!({ "request_id": "job_resume", "stage": "denoise", "step": 3, "total_steps": 8, "progress": 0.4 }),
-        );
-        assert_eq!(state.info_json()["active_job"]["request_id"], "job_resume");
-
-        // Second tab attaches concurrently (attached_conns: 1 -> 2)
-        let (tx_tab2, mut rx_tab2) = mpsc::unbounded_channel::<String>();
-        let cj_tab2 = Arc::new(StdMutex::new(ConnJobs::default()));
-        handle_ws_text_message(
-            r#"{"type":"attach_generate","id":"att-tab2","request_id":"job_resume"}"#,
-            &state,
-            &tx_tab2,
-            &cj_tab2,
-        );
-        let t2_acc: Value = serde_json::from_str(&rx_tab2.recv().await.unwrap()).unwrap();
-        let t2_prog: Value = serde_json::from_str(&rx_tab2.recv().await.unwrap()).unwrap();
-        assert_eq!(t2_acc["event"], "accepted");
-        assert_eq!(t2_prog["event"], "progress");
-
-        // Original tab disconnects while Tab 2 is still watching -> must NOT arm watchdog!
-        state.detach_generate_job("job_resume");
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(!cancel_b.load(Ordering::SeqCst));
-
-        // Now Tab 2 also disconnects (attached_conns: 1 -> 0) -> watchdog arms
-        state.detach_generate_job("job_resume");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!cancel_b.load(Ordering::SeqCst));
-
-        // New tab reconnects within grace window -> disarms watchdog & receives snapshot
-        let (tx_re, mut rx_re) = mpsc::unbounded_channel::<String>();
-        let cj_re = Arc::new(StdMutex::new(ConnJobs::default()));
-        handle_ws_text_message(
-            r#"{"type":"attach_generate","id":"att-1","request_id":"job_resume"}"#,
-            &state,
-            &tx_re,
-            &cj_re,
-        );
-        let m1: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
-        let m2: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
-        assert_eq!(m1["event"], "accepted");
-        assert_eq!(m1["data"]["attached"], true);
-        assert_eq!(m1["data"]["finished"], false);
-        assert_eq!(m2["event"], "progress");
-        assert_eq!(m2["data"]["step"], 3);
-
-        // Wait past original watchdog deadline -> must STILL NOT be cancelled!
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!cancel_b.load(Ordering::SeqCst));
-
-        // Job finishes -> attached client receives live result
-        let res_payload =
-            json!({ "request_id": "job_resume", "filename": "out.png", "width": 1024, "height": 1024 });
-        gen_b.mark_terminal("result", &res_payload);
-        gen_b.emit_terminal("result", res_payload);
-        state.unregister_job("job_resume");
-        let m3: Value = serde_json::from_str(&rx_re.recv().await.unwrap()).unwrap();
-        assert_eq!(m3["event"], "result");
-        assert_eq!(m3["data"]["filename"], "out.png");
-
-        // 4. Late reattach after job already finished during offline window replays cached result
-        let (tx_late, mut rx_late) = mpsc::unbounded_channel::<String>();
-        let cj_late = Arc::new(StdMutex::new(ConnJobs::default()));
-        handle_ws_text_message(
-            r#"{"type":"attach_generate","id":"att-2","request_id":"job_resume"}"#,
-            &state,
-            &tx_late,
-            &cj_late,
-        );
-        let l1: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
-        let l2: Value = serde_json::from_str(&rx_late.recv().await.unwrap()).unwrap();
-        assert_eq!(l1["event"], "accepted");
-        assert_eq!(l1["data"]["finished"], true);
-        assert_eq!(l2["event"], "result");
-        assert_eq!(l2["data"]["filename"], "out.png");
-
-        let _ = fs::remove_dir_all(&tmp_root);
+        // Clean shutdown
+        state.shutting_down.store(true, Ordering::SeqCst);
+        state.shutdown_notify.notify_waiters();
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

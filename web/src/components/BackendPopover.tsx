@@ -32,12 +32,22 @@ export function BackendPopover({
   }, [backendUrl]);
 
   const displayBackend = backendUrl || window.location.origin;
+  const deviceLabel =
+    serverInfo?.devices && serverInfo.devices.length > 0
+      ? serverInfo.devices.join(",")
+      : String(serverInfo?.device ?? 0);
+  const parallelSummary =
+    serverInfo?.devices && serverInfo.devices.length > 1
+      ? `${(serverInfo.parallel_mode || "dp").toUpperCase()} · cuda:${deviceLabel}${
+          serverInfo.concurrency ? ` (×${serverInfo.concurrency})` : ""
+        }`
+      : null;
 
   const statusText =
     connectionState === "online"
       ? backendUrl
         ? messages.header.customBackend
-        : fmt(messages.header.localBackend, { device: serverInfo?.device ?? 0 })
+        : fmt(messages.header.localBackend, { device: deviceLabel })
       : connectionState === "connecting"
         ? messages.header.connecting
         : messages.header.offline;
@@ -123,6 +133,12 @@ export function BackendPopover({
               <span>{messages.backend.loadedRecipe}</span>
               <code>{serverInfo.recipe || messages.backend.notLoaded}</code>
             </div>
+            {parallelSummary && (
+              <div className={styles.metaRow}>
+                <span>GPU</span>
+                <code>{parallelSummary}</code>
+              </div>
+            )}
             <div className={styles.metaRow}>
               <span>{messages.backend.modelsDir}</span>
               <Tooltip content={serverInfo.models_dir}>

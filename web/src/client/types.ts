@@ -94,6 +94,8 @@ export interface LoadRecipePayload {
   recipe: string;
   residency: string;
   models: Record<string, unknown>;
+  devices?: number[];
+  parallel?: string;
 }
 
 export interface MditRequestDocument {
@@ -110,6 +112,7 @@ export interface RecipeEntry {
   description: string;
   active: boolean;
   loaded: boolean;
+  supports_pp?: boolean;
   residency_options: string[];
   model_schema: ModelFieldSpec[];
   request_schema: FieldSpec[];
@@ -133,10 +136,110 @@ export interface ActiveJobInfo {
   attached_clients?: number;
 }
 
+export type QueueTaskStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface QueueCounts {
+  running: number;
+  queued: number;
+  history: number;
+}
+
+export interface QueueTaskParamsSummary {
+  prompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  seed?: number;
+  frames?: number;
+  duration_sec?: number;
+  fps?: number;
+  upscale_factor?: number;
+  shots_count?: number;
+  [key: string]: unknown;
+}
+
+export interface QueueTaskSummary {
+  request_id: string;
+  recipe: string;
+  status: QueueTaskStatus;
+  stage: string;
+  queue_position: number | null;
+  submitted_at_ms: number;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  batch_count: number;
+  batch_size: number;
+  worker_label: string | null;
+  summary: QueueTaskParamsSummary;
+  progress: GenerateProgressEvent | null;
+  first_filename: string | null;
+  output_filenames: string[];
+  error: string | null;
+}
+
+export interface QueueSnapshot {
+  running: QueueTaskSummary[];
+  queued: QueueTaskSummary[];
+  history: QueueTaskSummary[];
+  counts: QueueCounts;
+}
+
+export interface QueueProgressEvent {
+  request_id: string;
+  progress: GenerateProgressEvent;
+}
+
+export interface QueueSubmitResponse {
+  request_id: string;
+  status: QueueTaskStatus;
+  queue_position: number;
+  task: QueueTaskSummary;
+  queue: QueueSnapshot;
+}
+
+export interface QueueCancelResponse {
+  request_id: string;
+  cancelled: boolean;
+  queue: QueueSnapshot;
+}
+
+export interface QueueCancelAllResponse {
+  cancelled_count: number;
+  queue: QueueSnapshot;
+}
+
+export interface QueueReorderResponse {
+  ordered_ids: string[];
+  queue: QueueSnapshot;
+}
+
+export interface QueueTaskParamsResponse {
+  request_id: string;
+  recipe: string;
+  params: Record<string, unknown>;
+  batch_count: number;
+  batch_size: number;
+  save_name?: string | null;
+}
+
+export interface QueueClearHistoryResponse {
+  cleared_count: number;
+  queue: QueueSnapshot;
+}
+
 export interface ServerInfo {
   status: string;
   runtime?: string;
   device: number;
+  devices?: number[];
+  default_devices?: number[];
+  parallel_mode?: string;
+  concurrency?: number;
   recipe: string | null;
   residency: string | null;
   startup_load_ms: number;
@@ -144,6 +247,7 @@ export interface ServerInfo {
   busy: boolean;
   active_requests: number;
   active_job?: ActiveJobInfo | null;
+  queue_counts?: QueueCounts;
   models_dir: string;
   output_dir: string | null;
   active_models: Record<string, unknown> | null;

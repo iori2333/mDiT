@@ -13,6 +13,8 @@ import type {
   PromptAssistRequest,
   PromptAssistResult,
   PromptAssistStartedEvent,
+  QueueProgressEvent,
+  QueueSnapshot,
   ServerInfo,
   StreamCallbacks,
   StreamOutcome,
@@ -132,6 +134,8 @@ export class MditWsTransport {
   private connListeners = new Set<(snap: ConnectionSnapshot) => void>();
   private infoListeners = new Set<(info: ServerInfo) => void>();
   private outputsListeners = new Set<(res: OutputsListResponse) => void>();
+  private queueSnapshotListeners = new Set<(snap: QueueSnapshot) => void>();
+  private queueProgressListeners = new Set<(ev: QueueProgressEvent) => void>();
 
   constructor(options: WsTransportOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -160,6 +164,16 @@ export class MditWsTransport {
   onOutputsChanged(cb: (res: OutputsListResponse) => void): () => void {
     this.outputsListeners.add(cb);
     return () => this.outputsListeners.delete(cb);
+  }
+
+  onQueueSnapshot(cb: (snap: QueueSnapshot) => void): () => void {
+    this.queueSnapshotListeners.add(cb);
+    return () => this.queueSnapshotListeners.delete(cb);
+  }
+
+  onQueueProgress(cb: (ev: QueueProgressEvent) => void): () => void {
+    this.queueProgressListeners.add(cb);
+    return () => this.queueProgressListeners.delete(cb);
   }
 
   connect(): void {
@@ -657,6 +671,22 @@ export class MditWsTransport {
       const res = msg.data as OutputsListResponse;
       for (const cb of this.outputsListeners) {
         cb(res);
+      }
+      return;
+    }
+
+    if (type === "queue_snapshot" && msg.data) {
+      const snap = msg.data as QueueSnapshot;
+      for (const cb of this.queueSnapshotListeners) {
+        cb(snap);
+      }
+      return;
+    }
+
+    if (type === "queue_progress" && msg.data) {
+      const ev = msg.data as QueueProgressEvent;
+      for (const cb of this.queueProgressListeners) {
+        cb(ev);
       }
       return;
     }

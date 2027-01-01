@@ -122,6 +122,50 @@
   flex-shrink: 0;
 }
 
+.queueBtn {
+  position: relative;
+  overflow: hidden;
+}
+
+.queueBadge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: $radius-pill;
+  background: $bg-hover;
+  color: $text-secondary;
+  font-family: $font-mono;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 17px;
+  text-align: center;
+}
+
+.queueBadgeRunning {
+  background: $accent;
+  color: $text-on-accent;
+}
+
+.queueProgressBar {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 1px;
+  height: 2px;
+  border-radius: $radius-pill;
+  background: $border-subtle;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.queueProgressFill {
+  display: block;
+  height: 100%;
+  border-radius: $radius-pill;
+  background: $accent;
+  transition: width 220ms $ease-out;
+}
+
 .localeBtn {
   font-family: $font-mono;
   font-size: $text-xs;

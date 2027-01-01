@@ -1,0 +1,277 @@
+@use "../../styles/tokens" as *;
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+
+.toolbarCounts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.toolbarActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.empty {
+  margin: 44px auto;
+  padding: 0 18px;
+  max-width: 300px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+
+  strong {
+    font-size: $text-md;
+    font-weight: 600;
+    color: $text-primary;
+  }
+
+  p {
+    margin: 0;
+    font-size: $text-sm;
+    color: $text-tertiary;
+    line-height: 1.55;
+  }
+}
+
+.emptyIcon {
+  width: 40px;
+  height: 40px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-subtle;
+  color: $text-tertiary;
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sectionTitle {
+  font-size: $text-xs;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: $text-tertiary;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.liveDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: $accent;
+  @include motion-pulse;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card {
+  position: relative;
+  padding: 10px 12px;
+  border-radius: $radius-md;
+  background: $bg-subtle;
+  border: 1px solid $border-subtle;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition:
+    border-color $dur-fast $ease-out,
+    background-color $dur-fast $ease-out,
+    box-shadow $dur-fast $ease-out,
+    opacity $dur-fast $ease-out;
+
+  &:hover {
+    border-color: $border-strong;
+  }
+}
+
+.cardRunning {
+  border-color: $accent-ring;
+  background: $bg-elevated;
+}
+
+.cardQueued {
+  cursor: grab;
+
+  &:active {
+    cursor: grabbing;
+  }
+}
+
+.cardDragging {
+  opacity: 0.45;
+}
+
+.cardDropBefore {
+  box-shadow: inset 0 2px 0 0 $accent;
+  border-top-color: $accent;
+}
+
+.cardDropAfter {
+  box-shadow: inset 0 -2px 0 0 $accent;
+  border-bottom-color: $accent;
+}
+
+.cardTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cardBadges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.grip {
+  color: $text-tertiary;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: grab;
+}
+
+.recipeTag {
+  font-family: $font-mono;
+  font-size: 11px;
+  color: $text-secondary;
+  @include truncate;
+}
+
+.cardActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.prompt {
+  margin: 0;
+  font-size: $text-sm;
+  color: $text-primary;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.promptEmpty {
+  color: $text-tertiary;
+  font-style: italic;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: $font-mono;
+  font-size: 11px;
+  color: $text-tertiary;
+}
+
+.metaPills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.metaTime {
+  color: $text-secondary;
+  flex-shrink: 0;
+}
+
+.progressWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+}
+
+.progressTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.progressStage {
+  color: $text-primary;
+  font-weight: 500;
+  @include truncate;
+}
+
+.progressStat {
+  font-family: $font-mono;
+  color: $text-secondary;
+  flex-shrink: 0;
+}
+
+.progressTrack {
+  height: 4px;
+  border-radius: $radius-pill;
+  background: $border-subtle;
+  overflow: hidden;
+}
+
+.progressFill {
+  @include motion-shimmer;
+  height: 100%;
+  border-radius: $radius-pill;
+  background: $accent;
+  transition: width 200ms $ease-out;
+}
+
+.errorSnippet {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: $radius-xs;
+  background: $status-danger-soft;
+  color: $status-danger;
+  font-family: $font-mono;
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}

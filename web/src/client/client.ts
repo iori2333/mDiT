@@ -12,6 +12,14 @@ import type {
   PromptAssistCallbacks,
   PromptAssistOutcome,
   PromptAssistRequest,
+  QueueCancelAllResponse,
+  QueueCancelResponse,
+  QueueClearHistoryResponse,
+  QueueProgressEvent,
+  QueueReorderResponse,
+  QueueSnapshot,
+  QueueSubmitResponse,
+  QueueTaskParamsResponse,
   ScannedModels,
   ServerInfo,
   StreamCallbacks,
@@ -98,6 +106,14 @@ export class MditClient {
     return this.ws.onOutputsChanged(cb);
   }
 
+  onQueueSnapshot(cb: (snap: QueueSnapshot) => void): () => void {
+    return this.ws.onQueueSnapshot(cb);
+  }
+
+  onQueueProgress(cb: (ev: QueueProgressEvent) => void): () => void {
+    return this.ws.onQueueProgress(cb);
+  }
+
   resolveUrl(path: string): string {
     return resolveApiUrl(this.baseUrl, path);
   }
@@ -167,6 +183,47 @@ export class MditClient {
 
   cancelAll(): Promise<CancelAllResponse> {
     return this.ws.call<CancelAllResponse>("cancel_all");
+  }
+
+  submitTask(request: GenerateRequest): Promise<QueueSubmitResponse> {
+    return this.ws.call<QueueSubmitResponse>("queue_submit", {
+      recipe: request.recipe,
+      params: request.params,
+      save_name: request.save_name ?? "auto",
+      return_base64: request.return_base64 ?? false,
+      batch_count: request.batch_count ?? 1,
+      batch_size: request.batch_size ?? 1,
+    });
+  }
+
+  listQueue(): Promise<QueueSnapshot> {
+    return this.ws.call<QueueSnapshot>("queue_list");
+  }
+
+  cancelTask(requestId: string): Promise<QueueCancelResponse> {
+    return this.ws.call<QueueCancelResponse>("queue_cancel", {
+      request_id: requestId,
+    });
+  }
+
+  cancelAllTasks(): Promise<QueueCancelAllResponse> {
+    return this.ws.call<QueueCancelAllResponse>("queue_cancel_all");
+  }
+
+  reorderQueue(orderedIds: string[]): Promise<QueueReorderResponse> {
+    return this.ws.call<QueueReorderResponse>("queue_reorder", {
+      ordered_ids: orderedIds,
+    });
+  }
+
+  getTaskParams(requestId: string): Promise<QueueTaskParamsResponse> {
+    return this.ws.call<QueueTaskParamsResponse>("queue_get_params", {
+      request_id: requestId,
+    });
+  }
+
+  clearQueueHistory(): Promise<QueueClearHistoryResponse> {
+    return this.ws.call<QueueClearHistoryResponse>("queue_clear_history");
   }
 
   generateStream(

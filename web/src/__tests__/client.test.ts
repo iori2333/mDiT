@@ -412,6 +412,159 @@ describe("web/src/client WebSocket transport, heartbeat, and streaming", () => {
     client.disconnect();
   });
 
+  it("supports persistent task queue RPCs and queue push events", async () => {
+    const sockets: MockWebSocket[] = [];
+    const client = createMditClient({
+      baseUrl: "http://127.0.0.1:8080",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const snapshots: number[] = [];
+    const progressSteps: number[] = [];
+    client.onQueueSnapshot((snap) => snapshots.push(snap.counts.running + snap.counts.queued));
+    client.onQueueProgress((ev) => progressSteps.push(ev.progress.step));
+
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+
+    const emptySnap = {
+      running: [],
+      queued: [],
+      history: [],
+      counts: { running: 0, queued: 0, history: 0 },
+    };
+
+    // Server pushes queue_snapshot & queue_progress
+    ws.receive({ type: "queue_snapshot", data: emptySnap });
+    ws.receive({
+      type: "queue_progress",
+      data: {
+        request_id: "q1",
+        progress: { stage: "denoise", step: 3, total_steps: 8, step_ms: 210, progress: 0.375 },
+      },
+    });
+    expect(snapshots).toEqual([0]);
+    expect(progressSteps).toEqual([3]);
+
+    // submitTask
+    const subPromise = client.submitTask({
+      recipe: "flux3_klein/t2i",
+      params: { prompt: "aurora", width: 1024, height: 1024 },
+      batch_count: 2,
+      batch_size: 1,
+    });
+    const subReq = ws.sent.find((m) => m.type === "queue_submit")!;
+    expect(subReq).toMatchObject({
+      recipe: "flux3_klein/t2i",
+      batch_count: 2,
+      batch_size: 1,
+    });
+    ws.receive({
+      type: "response",
+      id: subReq.id,
+      ok: true,
+      data: {
+        request_id: "q1",
+        status: "queued",
+        queue_position: 1,
+        task: {
+          request_id: "q1",
+          recipe: "flux3_klein/t2i",
+          status: "queued",
+          stage: "queued",
+          queue_position: 1,
+          submitted_at_ms: 1000,
+          started_at_ms: null,
+          finished_at_ms: null,
+          batch_count: 2,
+          batch_size: 1,
+          worker_label: null,
+          summary: { prompt: "aurora", width: 1024, height: 1024 },
+          progress: null,
+          first_filename: null,
+          output_filenames: [],
+          error: null,
+        },
+        queue: emptySnap,
+      },
+    });
+    const subRes = await subPromise;
+    expect(subRes.request_id).toBe("q1");
+    expect(subRes.queue_position).toBe(1);
+
+    // listQueue, reorderQueue, getTaskParams, cancelTask, cancelAllTasks, clearQueueHistory
+    const listPromise = client.listQueue();
+    const listReq = ws.sent.find((m) => m.type === "queue_list")!;
+    ws.receive({ type: "response", id: listReq.id, ok: true, data: emptySnap });
+    expect((await listPromise).counts.running).toBe(0);
+
+    const reorderPromise = client.reorderQueue(["q2", "q1"]);
+    const reorderReq = ws.sent.find((m) => m.type === "queue_reorder")!;
+    expect(reorderReq.ordered_ids).toEqual(["q2", "q1"]);
+    ws.receive({
+      type: "response",
+      id: reorderReq.id,
+      ok: true,
+      data: { ordered_ids: ["q2", "q1"], queue: emptySnap },
+    });
+    expect((await reorderPromise).ordered_ids).toEqual(["q2", "q1"]);
+
+    const paramsPromise = client.getTaskParams("q1");
+    const paramsReq = ws.sent.find((m) => m.type === "queue_get_params")!;
+    expect(paramsReq.request_id).toBe("q1");
+    ws.receive({
+      type: "response",
+      id: paramsReq.id,
+      ok: true,
+      data: {
+        request_id: "q1",
+        recipe: "flux3_klein/t2i",
+        params: { prompt: "aurora" },
+        batch_count: 2,
+        batch_size: 1,
+      },
+    });
+    expect((await paramsPromise).params).toEqual({ prompt: "aurora" });
+
+    const cancelPromise = client.cancelTask("q1");
+    const cancelReq = ws.sent.find((m) => m.type === "queue_cancel")!;
+    expect(cancelReq.request_id).toBe("q1");
+    ws.receive({
+      type: "response",
+      id: cancelReq.id,
+      ok: true,
+      data: { request_id: "q1", cancelled: true, queue: emptySnap },
+    });
+    expect((await cancelPromise).cancelled).toBe(true);
+
+    const cancelAllPromise = client.cancelAllTasks();
+    const cancelAllReq = ws.sent.find((m) => m.type === "queue_cancel_all")!;
+    ws.receive({
+      type: "response",
+      id: cancelAllReq.id,
+      ok: true,
+      data: { cancelled_count: 2, queue: emptySnap },
+    });
+    expect((await cancelAllPromise).cancelled_count).toBe(2);
+
+    const clearPromise = client.clearQueueHistory();
+    const clearReq = ws.sent.find((m) => m.type === "queue_clear_history")!;
+    ws.receive({
+      type: "response",
+      id: clearReq.id,
+      ok: true,
+      data: { cleared_count: 3, queue: emptySnap },
+    });
+    expect((await clearPromise).cleared_count).toBe(3);
+
+    client.disconnect();
+  });
+
   it("formats byte sizes and durations", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(2048)).toBe("2.0 KB");

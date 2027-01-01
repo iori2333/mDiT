@@ -204,13 +204,19 @@ int pad_rows_256(int rows) { return (rows + 255) & ~255; }
 
 } // namespace
 
-DiT::DiT(DeviceId dev, cublasHandle_t /*blas*/,
-                           cudaStream_t stream,
-                           const std::string &safetensors_path,
-                           const std::vector<LoraSpec> &loras,
-                           DiTConfig cfg)
-    : dev_(dev), cfg_(cfg), arch_(gpu::query_device_arch(dev)),
+DiT::DiT(DeviceId dev, cublasHandle_t /*blas*/, cudaStream_t stream,
+         const std::string &safetensors_path,
+         const std::vector<LoraSpec> &loras, DiTConfig cfg, StageSlice slice)
+    : dev_(dev), cfg_(cfg), block_start_(slice.block_start),
+      block_end_(slice.block_end < 0 ? cfg.num_layers : slice.block_end),
+      has_input_head_(slice.load_input_head),
+      has_output_head_(slice.load_output_head),
+      arch_(gpu::query_device_arch(dev)),
       st_(safetensors_path, /*map_file=*/false) {
+  if (block_start_ < 0 || block_start_ >= block_end_ ||
+      block_end_ > cfg_.num_layers) {
+    throw std::invalid_argument("Invalid DiT StageSlice block range");
+  }
   gpu::DeviceGuard guard(dev_);
 
   if (!loras.empty()) {
@@ -218,7 +224,7 @@ DiT::DiT(DeviceId dev, cublasHandle_t /*blas*/,
 
     auto scan_caps = [&](const std::string &suffix, int in_f, int out_f,
                          std::vector<int> &caps) {
-      for (int i = 0; i < cfg_.num_layers; ++i) {
+      for (int i = block_start_; i < block_end_; ++i) {
         const std::string key = "blocks." + std::to_string(i) + suffix;
         const auto *es = loras_->find(key);
         if (es == nullptr) {
@@ -293,24 +299,28 @@ DiT::DiT(DeviceId dev, cublasHandle_t /*blas*/,
       st_.meta("blocks.0.adaln_proj.linear.bias").nbytes +
       256U * 1024U; // norms + alignment slack
 
-  // Load small always-resident patch projections and final layer (~18 MB).
-  video_patch_w_ = load_f32_tensor(dev_, stream, st_, "video_patch_proj.weight");
-  video_patch_b_ = load_f32_tensor(dev_, stream, st_, "video_patch_proj.bias");
-  audio_patch_w_ = load_f32_tensor(dev_, stream, st_, "audio_patch_proj.weight");
-  audio_patch_b_ = load_f32_tensor(dev_, stream, st_, "audio_patch_proj.bias");
-  final_norm_w_ = load_bf16_tensor(dev_, stream, st_, "final_layer.norm.weight");
-  final_adaln_w_ =
-      load_f16_tensor(dev_, stream, st_, "final_layer.adaln_proj.linear.weight");
-  final_adaln_b_ =
-      load_f16_tensor(dev_, stream, st_, "final_layer.adaln_proj.linear.bias");
-  final_video_w_ =
-      load_f32_tensor(dev_, stream, st_, "final_layer.video_out.weight");
-  final_video_b_ =
-      load_f32_tensor(dev_, stream, st_, "final_layer.video_out.bias");
-  final_audio_w_ =
-      load_f32_tensor(dev_, stream, st_, "final_layer.audio_out.weight");
-  final_audio_b_ =
-      load_f32_tensor(dev_, stream, st_, "final_layer.audio_out.bias");
+  // Load small always-resident patch projections (Stage 0) and/or final layer (Last Stage).
+  if (has_input_head_) {
+    video_patch_w_ = load_f32_tensor(dev_, stream, st_, "video_patch_proj.weight");
+    video_patch_b_ = load_f32_tensor(dev_, stream, st_, "video_patch_proj.bias");
+    audio_patch_w_ = load_f32_tensor(dev_, stream, st_, "audio_patch_proj.weight");
+    audio_patch_b_ = load_f32_tensor(dev_, stream, st_, "audio_patch_proj.bias");
+  }
+  if (has_output_head_) {
+    final_norm_w_ = load_bf16_tensor(dev_, stream, st_, "final_layer.norm.weight");
+    final_adaln_w_ =
+        load_f16_tensor(dev_, stream, st_, "final_layer.adaln_proj.linear.weight");
+    final_adaln_b_ =
+        load_f16_tensor(dev_, stream, st_, "final_layer.adaln_proj.linear.bias");
+    final_video_w_ =
+        load_f32_tensor(dev_, stream, st_, "final_layer.video_out.weight");
+    final_video_b_ =
+        load_f32_tensor(dev_, stream, st_, "final_layer.video_out.bias");
+    final_audio_w_ =
+        load_f32_tensor(dev_, stream, st_, "final_layer.audio_out.weight");
+    final_audio_b_ =
+        load_f32_tensor(dev_, stream, st_, "final_layer.audio_out.bias");
+  }
 
   total_weight_bytes_ = video_patch_w_.bytes() + video_patch_b_.bytes() +
                         audio_patch_w_.bytes() + audio_patch_b_.bytes() +
@@ -455,8 +465,13 @@ DiT::BlockWeights DiT::allocate_stream_slot() const {
   return bw;
 }
 
+void DiT::preload_resident_blocks(cublasHandle_t blas, cudaStream_t stream,
+                                  std::size_t reserve_workspace_bytes) {
+  ensure_residency(blas, stream, reserve_workspace_bytes);
+}
+
 void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
-                                    std::size_t workspace_bytes) {
+                           std::size_t extra_reserve_bytes) {
   gpu::DeviceGuard guard(dev_);
   std::size_t free_b = 0;
   std::size_t total_b = 0;
@@ -471,14 +486,16 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
 #else
   const std::size_t safety_margin = 1024ULL * 1024ULL * 1024ULL;
 #endif
+  const std::size_t reserve_total = safety_margin + extra_reserve_bytes;
+  const int stage_layers = block_end_ - block_start_;
   const std::size_t slot_bytes = per_block_bytes_ + per_stream_slot_lora_bytes_;
   const std::size_t already_res_bytes =
       static_cast<std::size_t>(resident_blocks_) * slot_bytes;
   const std::size_t already_slot_bytes =
       stream_slots_allocated_ ? (2U * slot_bytes) : 0U;
   const std::size_t vram_avail =
-      (free_b + already_res_bytes + already_slot_bytes > safety_margin)
-          ? (free_b + already_res_bytes + already_slot_bytes - safety_margin)
+      (free_b + already_res_bytes + already_slot_bytes > reserve_total)
+          ? (free_b + already_res_bytes + already_slot_bytes - reserve_total)
           : 0U;
 
   constexpr std::size_t COMMIT_HEADROOM = 3584ULL * 1024ULL * 1024ULL;
@@ -495,8 +512,8 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
 
   int target_resident = 0;
   if (avail_for_blocks >=
-      static_cast<std::size_t>(cfg_.num_layers) * slot_bytes) {
-    target_resident = cfg_.num_layers;
+      static_cast<std::size_t>(stage_layers) * slot_bytes) {
+    target_resident = stage_layers;
   } else {
     const std::size_t stream_reserve =
         2U * slot_bytes + 128ULL * 1024ULL * 1024ULL;
@@ -504,10 +521,9 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
       target_resident =
           static_cast<int>((avail_for_blocks - stream_reserve) / slot_bytes);
     }
-    target_resident = std::clamp(target_resident, 0, cfg_.num_layers - 1);
+    target_resident = std::clamp(target_resident, 0, stage_layers - 1);
   }
   (void)blas;
-  (void)workspace_bytes;
 
   if (target_resident < resident_blocks_) {
     while (resident_blocks_ > target_resident) {
@@ -518,7 +534,7 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
   } else if (target_resident > resident_blocks_) {
     resident_block_weights_.reserve(static_cast<std::size_t>(target_resident));
     for (int i = resident_blocks_; i < target_resident; ++i) {
-      BlockWeights bw = load_resident_block(stream, i);
+      BlockWeights bw = load_resident_block(stream, block_start_ + i);
       total_weight_bytes_ += bw.allocated_bytes();
       resident_block_weights_.push_back(std::move(bw));
       ++resident_blocks_;
@@ -527,7 +543,7 @@ void DiT::ensure_residency(cublasHandle_t blas, cudaStream_t stream,
                     "Sync DiT resident block load");
   }
 
-  if (resident_blocks_ < cfg_.num_layers) {
+  if (resident_blocks_ < stage_layers) {
     if (!copy_stream_) {
       copy_stream_ = std::make_unique<gpu::Stream>(dev_);
       h2d_done_[0] = std::make_unique<gpu::Event>(dev_);
@@ -1253,20 +1269,28 @@ DiTWorkspace DiT::allocate_workspace(
   ws.d_t_4x8 = gpu::DeviceBuffer<float>(dev_, 32);
   ws.mod_5seg = gpu::DeviceBuffer<__nv_bfloat16>(
       dev_, static_cast<std::size_t>(5 * 6 * hidden));
-  ws.final_shift = gpu::DeviceBuffer<float>(dev_, hidden);
-  ws.final_scale = gpu::DeviceBuffer<float>(dev_, hidden);
+  if (has_output_head_) {
+    ws.final_shift = gpu::DeviceBuffer<float>(dev_, hidden);
+    ws.final_scale = gpu::DeviceBuffer<float>(dev_, hidden);
+  }
 
-  const std::size_t max_patch_io = std::max(
-      static_cast<std::size_t>(video_tokens) * cfg_.video_patch_dim,
-      static_cast<std::size_t>(audio_tokens) * cfg_.audio_latent_ch);
-  const int max_stream_toks = std::max(video_tokens, audio_tokens);
-  ws.patch_in_f32 =
-      gpu::DeviceBuffer<float>(dev_, std::max<std::size_t>(1, max_patch_io));
-  ws.patch_emb_f32 = gpu::DeviceBuffer<float>(
-      dev_, std::max<std::size_t>(
-                1, static_cast<std::size_t>(max_stream_toks) * hidden));
-  ws.final_out_f32 =
-      gpu::DeviceBuffer<float>(dev_, std::max<std::size_t>(1, max_patch_io));
+  if (has_input_head_ || has_output_head_) {
+    const std::size_t max_patch_io = std::max(
+        static_cast<std::size_t>(video_tokens) * cfg_.video_patch_dim,
+        static_cast<std::size_t>(audio_tokens) * cfg_.audio_latent_ch);
+    const int max_stream_toks = std::max(video_tokens, audio_tokens);
+    if (has_input_head_) {
+      ws.patch_in_f32 =
+          gpu::DeviceBuffer<float>(dev_, std::max<std::size_t>(1, max_patch_io));
+    }
+    ws.patch_emb_f32 = gpu::DeviceBuffer<float>(
+        dev_, std::max<std::size_t>(
+                  1, static_cast<std::size_t>(max_stream_toks) * hidden));
+    if (has_output_head_) {
+      ws.final_out_f32 =
+          gpu::DeviceBuffer<float>(dev_, std::max<std::size_t>(1, max_patch_io));
+    }
+  }
 
   ws.total_bytes = ws.h_buf.bytes() + ws.tmp_hidden.bytes() +
                    ws.shared_scratch.bytes() + ws.act_i8.bytes() +
@@ -1275,9 +1299,68 @@ DiTWorkspace DiT::allocate_workspace(
                    ws.patch_in_f32.bytes() + ws.patch_emb_f32.bytes() +
                    ws.final_out_f32.bytes();
 
-  // Configure hybrid residency for the 50 DiT blocks using remaining VRAM.
-  ensure_residency(blas, stream, ws.total_bytes);
+  // Configure hybrid residency for assigned DiT blocks using remaining VRAM.
+  ensure_residency(blas, stream, /*extra_reserve_bytes=*/0U);
   return ws;
+}
+
+bool DiT::workspace_fits(const DiTWorkspace &ws,
+                         const Conditioning &cond) const noexcept {
+  if (ws.max_total_tokens < cond.total_tokens ||
+      ws.max_video_tokens < cond.video_tokens ||
+      ws.max_audio_tokens < cond.audio_tokens) {
+    return false;
+  }
+  const int need_mlp_chunk = std::min(cond.total_tokens, cfg_.mlp_chunk_tokens);
+  if (ws.mlp_chunk_size < need_mlp_chunk) {
+    return false;
+  }
+  return true;
+}
+
+Conditioning mirror_conditioning_to_device(DeviceId dst_dev,
+                                           cudaStream_t src_stream,
+                                           const Conditioning &src) {
+  Conditioning dst;
+  dst.txt_len = src.txt_len;
+  dst.cond_tokens = src.cond_tokens;
+  dst.latent_t = src.latent_t;
+  dst.lat_h = src.lat_h;
+  dst.lat_w = src.lat_w;
+  dst.audio_t = src.audio_t;
+  dst.audio_tokens = src.audio_tokens;
+  dst.video_tokens = src.video_tokens;
+  dst.audio_offset = src.audio_offset;
+  dst.video_offset = src.video_offset;
+  dst.total_tokens = src.total_tokens;
+
+  auto copy_buf = [&]<typename T>(const gpu::DeviceBuffer<T> &in,
+                                  gpu::DeviceBuffer<T> &out) {
+    if (in.empty()) {
+      return;
+    }
+    std::vector<T> host(in.size());
+    {
+      gpu::DeviceGuard gs(in.device());
+      gpu::check_cuda(cudaMemcpyAsync(host.data(), in.data(), in.bytes(),
+                                      cudaMemcpyDeviceToHost, src_stream),
+                      "Mirror Conditioning D2H");
+      gpu::check_cuda(cudaStreamSynchronize(src_stream),
+                      "Mirror Conditioning D2H sync");
+    }
+    {
+      gpu::DeviceGuard gd(dst_dev);
+      out = gpu::DeviceBuffer<T>(dst_dev, in.size());
+      gpu::check_cuda(
+          cudaMemcpy(out.data(), host.data(), in.bytes(), cudaMemcpyHostToDevice),
+          "Mirror Conditioning H2D");
+    }
+  };
+
+  copy_buf(src.row_mod_ids, dst.row_mod_ids);
+  copy_buf(src.rope_cos, dst.rope_cos);
+  copy_buf(src.rope_sin, dst.rope_sin);
+  return dst;
 }
 
 void DiT::eval_adaln_curve(float t, float out8[8]) const {
@@ -1431,22 +1514,8 @@ void DiT::run_block(int /*block_idx*/, const BlockWeights &bw,
   }
 }
 
-void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
-                                const float *video_latent_f32,
-                                const float *audio_latent_f32, float sigma_v,
-                                float sigma_a,
-                                const Conditioning &cond,
-                                DiTWorkspace &ws,
-                                float *video_vel_out_f32,
-                                float *audio_vel_out_f32) {
-  gpu::DeviceGuard guard(dev_);
-  const int hidden = cfg_.hidden_size;
-  const int txt_len = cond.txt_len;
-  const int cond_tokens = cond.cond_tokens;
-  const int audio_tokens = cond.audio_tokens;
-  const int video_tokens = cond.video_tokens;
-
-  // 1. Upload interpolated AdaLN curve coordinates for [t_v, t_a, t_cond_v, t_cond_a].
+void DiT::upload_step_adaln(cudaStream_t stream, float sigma_v, float sigma_a,
+                            DiTWorkspace &ws) const {
   const float t_v = 1.0F - sigma_v;
   const float t_a = 1.0F - sigma_a;
   float h_t4x8[32];
@@ -1457,6 +1526,25 @@ void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
   gpu::check_cuda(cudaMemcpyAsync(ws.d_t_4x8.data(), h_t4x8, sizeof(h_t4x8),
                                   cudaMemcpyHostToDevice, stream),
                   "Upload H3 t_4x8");
+}
+
+void DiT::embed_inputs(cublasHandle_t blas, cudaStream_t stream,
+                       const float *video_latent_f32,
+                       const float *audio_latent_f32, float sigma_v,
+                       float sigma_a, const Conditioning &cond,
+                       DiTWorkspace &ws) {
+  gpu::DeviceGuard guard(dev_);
+  if (!has_input_head_) {
+    throw std::logic_error("DiT::embed_inputs called on stage without input head");
+  }
+  const int hidden = cfg_.hidden_size;
+  const int txt_len = cond.txt_len;
+  const int cond_tokens = cond.cond_tokens;
+  const int audio_tokens = cond.audio_tokens;
+  const int video_tokens = cond.video_tokens;
+
+  // 1. Upload interpolated AdaLN curve coordinates for [t_v, t_a, t_cond_v, t_cond_a].
+  upload_step_adaln(stream, sigma_v, sigma_a, ws);
 
   // 2. Embed & pack sequence: [text | cond_embeds | audio | video] into ws.h_buf.
   gpu::check_cuda(cudaMemcpyAsync(ws.h_buf.data(), cond.txt_cond.data(),
@@ -1478,39 +1566,46 @@ void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
 
   if (audio_tokens > 0) {
     ops::audio_pack(stream, audio_latent_f32, ws.patch_in_f32.data(),
-                               cfg_.audio_latent_ch, cond.audio_t);
+                    cfg_.audio_latent_ch, cond.audio_t);
     ops::f32_linear(blas, stream, ws.patch_in_f32.data(),
-                               audio_patch_w_.data(), audio_patch_b_.data(),
-                               ws.patch_emb_f32.data(), audio_tokens,
-                               cfg_.audio_latent_ch, hidden);
+                    audio_patch_w_.data(), audio_patch_b_.data(),
+                    ws.patch_emb_f32.data(), audio_tokens,
+                    cfg_.audio_latent_ch, hidden);
     gpu::cast_f32_to_bf16(
         stream, ws.patch_emb_f32.data(),
         ws.h_buf.data() + static_cast<std::size_t>(cond.audio_offset) * hidden,
         static_cast<std::size_t>(audio_tokens) * hidden);
   }
 
-  ops::video_patchify(stream, video_latent_f32,
-                                 ws.patch_in_f32.data(), cfg_.video_latent_ch,
-                                 cond.latent_t, cond.lat_h, cond.lat_w);
-  ops::f32_linear(blas, stream, ws.patch_in_f32.data(),
-                             video_patch_w_.data(), video_patch_b_.data(),
-                             ws.patch_emb_f32.data(), video_tokens,
-                             cfg_.video_patch_dim, hidden);
+  ops::video_patchify(stream, video_latent_f32, ws.patch_in_f32.data(),
+                      cfg_.video_latent_ch, cond.latent_t, cond.lat_h,
+                      cond.lat_w);
+  ops::f32_linear(blas, stream, ws.patch_in_f32.data(), video_patch_w_.data(),
+                  video_patch_b_.data(), ws.patch_emb_f32.data(), video_tokens,
+                  cfg_.video_patch_dim, hidden);
   gpu::cast_f32_to_bf16(
       stream, ws.patch_emb_f32.data(),
       ws.h_buf.data() + static_cast<std::size_t>(cond.video_offset) * hidden,
       static_cast<std::size_t>(video_tokens) * hidden);
+}
 
-  // 3. Run 50 DiT blocks (blocks [0..resident_blocks_) directly from GPU,
-  //    blocks [resident_blocks_..50) async-streamed over ping-pong slots).
-  const bool has_streamed = (resident_blocks_ < cfg_.num_layers);
+void DiT::run_assigned_blocks(cublasHandle_t blas, cudaStream_t stream,
+                              float sigma_v, float sigma_a,
+                              const Conditioning &cond, DiTWorkspace &ws) {
+  gpu::DeviceGuard guard(dev_);
+  if (!has_input_head_) {
+    upload_step_adaln(stream, sigma_v, sigma_a, ws);
+  }
+  const int stage_layers = block_end_ - block_start_;
+  const bool has_streamed = (resident_blocks_ < stage_layers);
   if (has_streamed) {
     slot_in_use_[0] = false;
     slot_in_use_[1] = false;
   }
 
   for (int i = 0; i < resident_blocks_; ++i) {
-    run_block(i, resident_block_weights_[static_cast<std::size_t>(i)], blas,
+    run_block(block_start_ + i,
+              resident_block_weights_[static_cast<std::size_t>(i)], blas,
               stream, cond, ws);
 #ifdef _WIN32
     // Periodically yield to Windows WDDM scheduler so DWM / browser frames can
@@ -1522,47 +1617,59 @@ void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
 #endif
     // Enqueue final resident block FIRST so GPU is busy while CPU reads first streamed block.
     if (has_streamed && i == resident_blocks_ - 1) {
-      stage_streamed_block(resident_blocks_, 0);
+      stage_streamed_block(block_start_ + resident_blocks_, 0);
     }
   }
 
   if (has_streamed) {
     if (resident_blocks_ == 0) {
-      stage_streamed_block(0, 0);
+      stage_streamed_block(block_start_, 0);
     }
-    for (int i = resident_blocks_; i < cfg_.num_layers; ++i) {
+    for (int i = resident_blocks_; i < stage_layers; ++i) {
       const int cur_slot = (i - resident_blocks_) & 1;
       const int nxt_slot = cur_slot ^ 1;
       gpu::check_cuda(
           cudaStreamWaitEvent(stream, h2d_done_[cur_slot]->get(), 0),
           "Wait streamed H3 block H2D");
-      // Launch GPU compute for block i BEFORE staging block i+1 so ReadFile +
+      // Launch GPU compute for block i BEFORE staging block i+1 so pread +
       // pinned DMA on copy_stream_ overlaps completely with GPU execution!
-      run_block(i, stream_slots_[cur_slot], blas, stream, cond, ws);
+      run_block(block_start_ + i, stream_slots_[cur_slot], blas, stream, cond,
+                ws);
       compute_done_[cur_slot]->record(stream);
-      if (i + 1 < cfg_.num_layers) {
-        stage_streamed_block(i + 1, nxt_slot);
+      if (i + 1 < stage_layers) {
+        stage_streamed_block(block_start_ + i + 1, nxt_slot);
       }
     }
     copy_stream_->synchronize();
   }
+}
 
-  // 4. FinalLayer: video stream (t_v) + audio stream (t_a), both FP32 heads.
+void DiT::run_final_head(cublasHandle_t blas, cudaStream_t stream,
+                         const Conditioning &cond, DiTWorkspace &ws,
+                         float *video_vel_out_f32, float *audio_vel_out_f32) {
+  gpu::DeviceGuard guard(dev_);
+  if (!has_output_head_) {
+    throw std::logic_error(
+        "DiT::run_final_head called on stage without output head");
+  }
+  const int hidden = cfg_.hidden_size;
+  const int audio_tokens = cond.audio_tokens;
+  const int video_tokens = cond.video_tokens;
+
   {
     const __nv_bfloat16 *video_h =
         ws.h_buf.data() + static_cast<std::size_t>(cond.video_offset) * hidden;
     ops::final_adaln_proj(stream, final_adaln_w_.data(),
-                                     final_adaln_b_.data(), ws.d_t_4x8.data(),
-                                     ws.final_shift.data(),
-                                     ws.final_scale.data(), hidden);
+                          final_adaln_b_.data(), ws.d_t_4x8.data(),
+                          ws.final_shift.data(), ws.final_scale.data(), hidden);
     ops::final_norm_modulate_f32(
         stream, video_h, final_norm_w_.data(), ws.final_shift.data(),
         ws.final_scale.data(), ws.patch_emb_f32.data(), video_tokens, hidden,
         cfg_.final_norm_eps);
     ops::f32_linear(blas, stream, ws.patch_emb_f32.data(),
-                               final_video_w_.data(), final_video_b_.data(),
-                               ws.final_out_f32.data(), video_tokens, hidden,
-                               cfg_.video_patch_dim);
+                    final_video_w_.data(), final_video_b_.data(),
+                    ws.final_out_f32.data(), video_tokens, hidden,
+                    cfg_.video_patch_dim);
     ops::video_unpatchify(
         stream, ws.final_out_f32.data(), video_vel_out_f32,
         cfg_.video_latent_ch, cond.latent_t, cond.lat_h, cond.lat_w,
@@ -1573,22 +1680,31 @@ void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
     const __nv_bfloat16 *audio_h =
         ws.h_buf.data() + static_cast<std::size_t>(cond.audio_offset) * hidden;
     ops::final_adaln_proj(stream, final_adaln_w_.data(),
-                                     final_adaln_b_.data(),
-                                     ws.d_t_4x8.data() + 8,
-                                     ws.final_shift.data(),
-                                     ws.final_scale.data(), hidden);
+                          final_adaln_b_.data(), ws.d_t_4x8.data() + 8,
+                          ws.final_shift.data(), ws.final_scale.data(), hidden);
     ops::final_norm_modulate_f32(
         stream, audio_h, final_norm_w_.data(), ws.final_shift.data(),
         ws.final_scale.data(), ws.patch_emb_f32.data(), audio_tokens, hidden,
         cfg_.final_norm_eps);
     ops::f32_linear(blas, stream, ws.patch_emb_f32.data(),
-                               final_audio_w_.data(), final_audio_b_.data(),
-                               ws.final_out_f32.data(), audio_tokens, hidden,
-                               cfg_.audio_latent_ch);
-    ops::audio_unpack(stream, ws.final_out_f32.data(),
-                                 audio_vel_out_f32, cfg_.audio_latent_ch,
-                                 cond.audio_t, /*negate=*/false);
+                    final_audio_w_.data(), final_audio_b_.data(),
+                    ws.final_out_f32.data(), audio_tokens, hidden,
+                    cfg_.audio_latent_ch);
+    ops::audio_unpack(stream, ws.final_out_f32.data(), audio_vel_out_f32,
+                      cfg_.audio_latent_ch, cond.audio_t, /*negate=*/false);
   }
+}
+
+void DiT::forward_step(cublasHandle_t blas, cudaStream_t stream,
+                       const float *video_latent_f32,
+                       const float *audio_latent_f32, float sigma_v,
+                       float sigma_a, const Conditioning &cond,
+                       DiTWorkspace &ws, float *video_vel_out_f32,
+                       float *audio_vel_out_f32) {
+  embed_inputs(blas, stream, video_latent_f32, audio_latent_f32, sigma_v,
+               sigma_a, cond, ws);
+  run_assigned_blocks(blas, stream, sigma_v, sigma_a, cond, ws);
+  run_final_head(blas, stream, cond, ws, video_vel_out_f32, audio_vel_out_f32);
 }
 
 } // namespace mdit::models::minimax_h3
