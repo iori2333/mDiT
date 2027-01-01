@@ -20,6 +20,10 @@ A single-binary static C++20/CUDA + Rust text-to-image and image-to-image infere
 | **`flux3_klein/i2i`** | FLUX.2 512ch Tiled VAE Encoder/Decoder + Qwen3-VL-4B + FLUX.3 Klein native multi-reference DiT (1–10 `<ref_image_N>` refs via `image_cond` early blocks + 3-span joint blocks + 4D RoPE, single CUDA Graph) | `1024×1024`, 16 steps (no CFG) | [`recipes/flux3_klein/`](recipes/flux3_klein/README.md) |
 | **`moss_image/t2i`** | Qwen3.5-9B (`asym_w4a8_int8` ConvRot256, 24 GatedDeltaNet + 8 GatedAttn D=256) + MOSS-Image 5B DiT (42-layer W8A8-INT8 ConvRot256 + SiTU + 4D centered split-half RoPE + ER-SDE/Euler + optional SLG + CUDA Graph) + FLUX.2 512ch VAE | `1024×1024`, 25 steps (`er_sde`, CFG 2.5) | [`recipes/moss_image/`](recipes/moss_image/README.md) |
 | **`moss_image/i2i`** | FLUX.2 512ch Tiled VAE Encoder/Decoder + Qwen3.5-9B + MOSS-Image 5B DiT (load-time ConvRot256 Edit LoRA merge + one-shot `t=0` Ref-KV cache for 1–4 refs + `euler`/`normal` + SLG=22, plus zero-LoRA `sdedit` mode) | `1024×1024` (auto-match), 30 steps (`euler`, CFG 4.0) | [`recipes/moss_image/`](recipes/moss_image/README.md) |
+| **`qwen_image21/t2i`** | Qwen3-VL-8B and Qwen-Image 2.1 INT8 ConvRot, BF16 VAE, optional LoRA | `768×768`, 40 steps | [Example](examples/qwen_image21_t2i_request.example.json) |
+| **`qwen_image21/i2i`** | 1–16 references and an optional grayscale edit mask | `768×768`, 40 steps | [Example](examples/qwen_image21_i2i_request.example.json) |
+
+See [resident sessions](docs/residency.md) for model filenames, adapter requirements, lifecycle and repeatable latency tests.
 
 ## Supported GPU Architectures & Unified Precision Policy
 

@@ -209,7 +209,15 @@ export function App() {
     try {
       const info = await studio.client.loadRecipe(payload);
       studio.setSelectedRecipeId(payload.recipe);
-      studio.setLoadDraftByRecipe((prev) => ({ ...prev, [payload.recipe]: payload }));
+      const active = info.available_recipes.find((r) => r.id === payload.recipe);
+      studio.setLoadDraftByRecipe((prev) => ({
+        ...prev,
+        [payload.recipe]: {
+          ...payload,
+          residency: active?.residency ?? payload.residency,
+          models: active?.active_models ?? payload.models,
+        },
+      }));
       studio.hydrateFromServerInfo(info);
       setConfigModalOpen(false);
       pushToast(

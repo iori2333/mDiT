@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "recipe": "qwen_image21/t2i",
+  "residency": "dit_resident",
+  "models": {
+    "text_encoder": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    "dit": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+    "vae": "vae/qwen_image_2.1_vae_bf16.safetensors",
+    "loras": []
+  },
+  "params": {
+    "prompt": "A fluffy orange and white cat sitting on a blue windowsill, lush sunlit green garden, delicate watercolor illustration, rich colors",
+    "width": 768,
+    "height": 768,
+    "steps": 40,
+    "seed": 42
+  }
+}

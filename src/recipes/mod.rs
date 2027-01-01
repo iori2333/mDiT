@@ -2,6 +2,7 @@ pub mod flux3_klein;
 pub mod krea2;
 pub mod minimax_h3;
 pub mod moss_image;
+pub mod qwen21;
 
 use crate::request::LoadRecipeRequest;
 use anyhow::{bail, Result};
@@ -211,6 +212,7 @@ impl RecipeRegistry {
         flux3_klein::register(&mut reg);
         moss_image::register(&mut reg);
         minimax_h3::register(&mut reg);
+        qwen21::register(&mut reg);
         reg
     }
 

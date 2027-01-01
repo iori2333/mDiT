@@ -45,6 +45,26 @@ export function buildExportableRequestJson(meta: OutputMeta | null | undefined):
   );
 }
 
+// Object key order does not affect model identity. Array order (e.g. LoRAs) does.
+function sameConfig(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, i) => sameConfig(item, b[i]));
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  return Object.keys(left).length === Object.keys(right).length &&
+    Object.keys(left).every((key) => Object.prototype.hasOwnProperty.call(right, key) &&
+      sameConfig(left[key], right[key]));
+}
+
+export function matchesLoadedRecipe(recipe: RecipeEntry, draft: LoadRecipePayload): boolean {
+  return recipe.loaded && recipe.id === draft.recipe && recipe.residency === draft.residency &&
+    !!recipe.active_models && sameConfig(recipe.active_models, draft.models);
+}
+
 export interface ReusePlan {
   recipe: RecipeEntry;
   params: Record<string, unknown>;
@@ -99,7 +119,7 @@ export function buildReusePlan(
       ? meta.residency
       : baseDraft.residency;
   const models: Record<string, unknown> = {
-    ...structuredClone(baseDraft.models || {}),
+    ...structuredClone(meta.models ? match.default_load.models : baseDraft.models),
   };
   if (meta.models && typeof meta.models === "object") {
     for (const [k, v] of Object.entries(meta.models)) {
@@ -115,6 +135,6 @@ export function buildReusePlan(
     models,
   };
 
-  const needsRecipeLoad = !loadedRecipeId || loadedRecipeId !== match.id;
+  const needsRecipeLoad = loadedRecipeId !== match.id || !matchesLoadedRecipe(match, loadDraft);
   return { recipe: match, params, loadDraft, needsRecipeLoad };
 }

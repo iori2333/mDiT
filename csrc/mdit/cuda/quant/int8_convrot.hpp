@@ -98,6 +98,22 @@ void int8_gemm_3seg_gated_residual(
     int row_offset, int m, int n, int k,
     const std::uint8_t *row_mod_ids = nullptr);
 
+// Three projections of the same quantized input, with separate outputs.
+struct Int8Projection {
+  const std::int8_t *weight;
+  const float *scales;
+  __nv_bfloat16 *out;
+};
+
+void int8_qkv(cudaStream_t stream, const std::int8_t *input,
+              const float *scales, const Int8Projection (&qkv)[3], int m,
+              int n, int k);
+
+// [gate | up] -> BF16-rounded SwiGLU -> ConvRot256, width 12288.
+void quant_swiglu_bf16_12288(cudaStream_t stream, const __nv_bfloat16 *gate_up,
+                             std::int8_t *out, float *scales, int rows,
+                             int padded_rows);
+
 // W8A8-INT8 Tensor Core GEMM (m16n8k32.s8.s8.s32, SM80+):
 //   out_bf16[m, n] = (A_i8[m,:] . W_i8[n,:]) * (a_scales[m] * w_scales[n])
 //                    + (bias ? bias[n] : 0)

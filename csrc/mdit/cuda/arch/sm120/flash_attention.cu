@@ -131,7 +131,7 @@ __global__ void prequant_kv_fp8_kernel(
     int kv_tokens, int num_kv_heads) {
   constexpr int BC = 64;
   constexpr int D = 128;
-  __shared__ float s_k_max[BC];
+  __shared__ float warp_max[4];
   __shared__ std::uint32_t s_vq[BC][33]; // 8.25 KiB padded FP8 staging (0 conflicts)
 
   const int kv_tile = static_cast<int>(blockIdx.x);
@@ -180,21 +180,19 @@ __global__ void prequant_kv_fp8_kernel(
                                  fmaxf(fabsf(f3.x), fabsf(f3.y))));
       }
     }
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
-    if (half == 0) {
-      s_k_max[r] = amax;
-    }
-    __syncthreads();
-    float tile_max = (tid < BC) ? s_k_max[tid] : 0.0F;
+    // Two lanes per row, four warps per tile. Publish only warp maxima:
+    // reusing the row slots let warp 1 overwrite row 1 before warp 0 read it.
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFU, tile_max, off));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, off));
     }
-    if (tid == 0) s_k_max[0] = tile_max;
-    if (tid == 32) s_k_max[1] = tile_max;
+    if ((tid & 31) == 0) {
+      warp_max[tid >> 5] = amax;
+    }
     __syncthreads();
-    const float k_sc =
-        fmaxf(fmaxf(s_k_max[0], s_k_max[1]), 1.0e-8F) * (1.0F / QK_FP8_RANGE);
+    const float tile_max = fmaxf(fmaxf(warp_max[0], warp_max[1]),
+                                 fmaxf(warp_max[2], warp_max[3]));
+    const float k_sc = fmaxf(tile_max, 1.0e-8F) * (1.0F / QK_FP8_RANGE);
     const float inv_k = 1.0F / k_sc;
     if (tid == 0) {
       K_sc[batch_head_idx * num_kv_tiles + kv_tile] = k_sc;

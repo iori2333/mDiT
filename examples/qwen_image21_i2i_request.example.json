@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "recipe": "qwen_image21/i2i",
+  "residency": "dit_resident",
+  "models": {
+    "text_encoder": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    "dit": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+    "vae": "vae/qwen_image_2.1_vae_bf16.safetensors",
+    "loras": []
+  },
+  "params": {
+    "prompt": "Change the cat to a black cat. Keep the windowsill and garden unchanged.",
+    "width": 768,
+    "height": 768,
+    "steps": 40,
+    "seed": 42,
+    "reference_images": [
+      "output/qwen_image21.png"
+    ],
+    "mask": ""
+  }
+}

@@ -384,6 +384,26 @@ pub struct Krea2Tokenizer {
 }
 
 impl Krea2Tokenizer {
+    pub fn qwen21_tokens(&self, prompt: &str, count: usize) -> (Vec<i32>, i32, Vec<i32>) {
+        let system = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+        let mut text = format!("{system}<|im_start|>user\n");
+        let mut slots = Vec::new();
+        for i in 1..=count {
+            if i > 1 {
+                text.push(' ');
+            }
+            text.push_str(&format!("<image{i}><|vision_start|>"));
+            slots.push(self.inner.encode(&text).len() as i32);
+            text.push_str("<|vision_end|>");
+        }
+        text.push_str(&format!("{prompt}<|im_end|>\n<|im_start|>assistant\n"));
+        (
+            self.inner.encode(&text),
+            self.inner.encode(system).len() as i32,
+            slots,
+        )
+    }
+
     pub fn from_embedded() -> Result<Self> {
         Ok(Self {
             inner: BpeTokenizer::from_gzipped(

@@ -149,6 +149,7 @@ enum class ConvRotPreOp : int {
   SWIGLU_SPLIT = 4,
   RMSNORM_WEIGHTED = 5,
   SWIGLU_CONCAT = 6,
+  SWIGLU_BF16_CONCAT = 7,
 };
 
 // Generic 1-CTA-per-row fused PreOp + ConvRot256 + row-wise INT8 quantizer.
@@ -609,19 +610,19 @@ __global__ void fast_convrot256_quant_i8_kernel(
       vals[g][6] = eval_situ(h3.x, g3.x); vals[g][7] = eval_situ(h3.y, g3.y);
     }
   } else if constexpr (PREOP == ConvRotPreOp::SWIGLU_SPLIT ||
-                       PREOP == ConvRotPreOp::SWIGLU_CONCAT) {
-    const __nv_bfloat16 *g_row =
-        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
-            ? (x + static_cast<std::size_t>(row) *
-                       static_cast<std::size_t>(COLS) * 2U)
-            : (x + static_cast<std::size_t>(row) * COLS);
-    const __nv_bfloat16 *u_row =
-        (PREOP == ConvRotPreOp::SWIGLU_CONCAT)
-            ? (g_row + COLS)
-            : (x2 + static_cast<std::size_t>(row) * COLS);
-    const auto *g_src = reinterpret_cast<const uint4 *>(g_row);
-    const auto *u_src = reinterpret_cast<const uint4 *>(u_row);
+                       PREOP == ConvRotPreOp::SWIGLU_CONCAT ||
+                       PREOP == ConvRotPreOp::SWIGLU_BF16_CONCAT) {
+    constexpr bool concat = PREOP != ConvRotPreOp::SWIGLU_SPLIT;
+    const auto offset = static_cast<std::size_t>(row) * COLS;
+    const auto *gate = x + offset * (concat ? 2 : 1);
+    const auto *g_src = reinterpret_cast<const uint4 *>(gate);
+    const auto *u_src =
+        reinterpret_cast<const uint4 *>(concat ? gate + COLS : x2 + offset);
     auto eval_swiglu = [](float g, float u) -> float {
+      if constexpr (PREOP == ConvRotPreOp::SWIGLU_BF16_CONCAT) {
+        // Match the standalone BF16 activation before the Hadamard transform.
+        return __bfloat162float(__float2bfloat16_rn(g / (1.F + expf(-g)) * u));
+      }
       return (g / (1.0F + __expf(-g))) * u;
     };
     #pragma unroll
@@ -1885,17 +1886,22 @@ __global__ __launch_bounds__(128, 3) void int8_gemm_32x128x64_kernel(
 // - Double-buffered fragments with ldmatrix + cp.async interleaved inside MMAs
 // - 100% coalesced 128B (uint4) SMEM-staged bit-exact FP32 epilogue
 // Beats raw cuBLAS INT8 on SM86 across all MOSS-Image DiT shapes (183–220 TOPS).
+template <int Count> struct Projections {
+  Int8Projection data[Count];
+};
+
 // - SM86/89/120 (100 KiB/SM): STAGES=3 (72 KiB dynamic SMEM)
 // - SM80        (164 KiB/SM): STAGES=4 (96 KiB dynamic SMEM, 96 KiB L1 left)
 template <bool HAS_BIAS, bool HAS_RESIDUAL, bool HAS_RES_GATE,
-          bool HAS_3SEG_GATE = false, int SWIZZLE_M = 8, int STAGES = 3>
+          bool HAS_3SEG_GATE = false, int SWIZZLE_M = 8, int STAGES = 3,
+          int Count = 1>
 __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
     const std::int8_t *__restrict__ A, const float *__restrict__ A_scales,
-    const std::int8_t *__restrict__ W, const float *__restrict__ W_scales,
+    const __grid_constant__ Projections<Count> projections,
     const __nv_bfloat16 *__restrict__ bias,
     const __nv_bfloat16 *__restrict__ residual,
     const __nv_bfloat16 *__restrict__ res_gate,
-    __nv_bfloat16 *__restrict__ Out, int M, int N, int K,
+    int M, int N, int K,
     int seg1 = 0, int seg2 = 0, int gate_offset = 0, int row_offset = 0,
     const std::uint8_t *__restrict__ row_mod_ids = nullptr) {
   static_assert(STAGES == 3 || STAGES == 4, "STAGES must be 3 or 4");
@@ -1908,6 +1914,10 @@ __global__ __launch_bounds__(256, 1) void int8_gemm_256x128x64_kernel(
   if constexpr (!kEnableStage) {
     return;
   } else {
+  const auto proj = projections.data[Count == 1 ? 0 : blockIdx.y];
+  const auto *W = proj.weight;
+  const auto *W_scales = proj.scales;
+  auto *Out = proj.out;
   constexpr int BM = 256;
   constexpr int BN = 128;
   constexpr int BK = 64;
@@ -2434,8 +2444,8 @@ void launch_int8_gemm_cfg(cudaStream_t stream, Int8GemmConfig cfg,
                                         false, SW, ST>;
         ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
         fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
-            a_i8, a_scales, w_i8, w_scales, bias, residual, res_gate, out_bf16,
-            m, n, k, 0, 0, 0, 0, nullptr);
+            a_i8, a_scales, Projections<1>{{{w_i8, w_scales, out_bf16}}},
+            bias, residual, res_gate, m, n, k, 0, 0, 0, 0, nullptr);
       });
     });
     check_cuda(cudaPeekAtLastError(), "Launch int8_gemm_256x128x64_kernel");
@@ -2518,8 +2528,9 @@ void launch_int8_gemm_3seg_cfg(
             int8_gemm_256x128x64_kernel<false, true, true, true, SW, ST>;
         ensure_dynamic_shared_int8<fn, SMEM_BYTES>();
         fn<<<num_m * num_n, 256, SMEM_BYTES, stream>>>(
-            a_i8, a_scales, w_i8, w_scales, nullptr, residual_io, mod_5seg,
-            residual_io, m, n, k, seg1, seg2, gate_offset, row_offset,
+            a_i8, a_scales, Projections<1>{{{w_i8, w_scales, residual_io}}},
+            nullptr, residual_io, mod_5seg, m, n, k, seg1, seg2, gate_offset,
+            row_offset,
             row_mod_ids);
       });
     });
@@ -2707,6 +2718,45 @@ void unpack_w4a8_asym_to_i8(cudaStream_t stream, const std::int8_t *qdata,
   unpack_w4a8_asym_to_i8_kernel<<<blocks, threads, 0, stream>>>(
       qdata, s_rel_fp8, codebook16, out_i8, n, groups);
   check_cuda(cudaPeekAtLastError(), "Launch unpack_w4a8_asym_to_i8_kernel");
+}
+
+void quant_swiglu_bf16_12288(cudaStream_t stream, const __nv_bfloat16 *gate_up,
+                             std::int8_t *out, float *scales, int rows,
+                             int padded_rows) {
+  if (rows <= 0 || padded_rows < rows)
+    throw std::invalid_argument("Invalid SwiGLU row count");
+  fast_convrot256_quant_i8_kernel<ConvRotPreOp::SWIGLU_BF16_CONCAT, 16, 3>
+      <<<padded_rows, 512, 0, stream>>>(gate_up, nullptr, nullptr, nullptr,
+                                       nullptr, out, scales, rows, 0.F);
+  check_cuda(cudaPeekAtLastError(), "Launch BF16 SwiGLU ConvRot");
+}
+
+void int8_qkv(cudaStream_t stream, const std::int8_t *input,
+              const float *scales, const Int8Projection (&qkv)[3], int m,
+              int n, int k) {
+  if (m <= 0 || n <= 0 || k <= 0 || n % 128 || k % 64)
+    throw std::invalid_argument("Invalid INT8 QKV shape");
+  const auto cfg = autotune_select_int8_gemm(m, n, k, 0U, stream);
+  if (cfg.tile != Int8GemmTile::TILE_256x128x64) {
+    for (const auto &p : qkv)
+      launch_int8_gemm_cfg<false, false, false>(
+          stream, cfg, input, scales, p.weight, p.scales, nullptr, nullptr,
+          nullptr, p.out, m, n, k);
+    return;
+  }
+  const Projections<3> proj{{qkv[0], qkv[1], qkv[2]}};
+  const dim3 grid(((m + 255) / 256) * (n / 128), 3);
+  dispatch_int8_stages([&]<int ST>() {
+    constexpr int bytes = ST * 24 * 1024;
+    dispatch_int8_swizzle(cfg.swizzle_m, [&]<int SW>() {
+      constexpr auto fn =
+          int8_gemm_256x128x64_kernel<false, false, false, false, SW, ST, 3>;
+      ensure_dynamic_shared_int8<fn, bytes>();
+      fn<<<grid, 256, bytes, stream>>>(input, scales, proj, nullptr, nullptr,
+                                       nullptr, m, n, k, 0, 0, 0, 0, nullptr);
+    });
+  });
+  check_cuda(cudaPeekAtLastError(), "Launch INT8 QKV");
 }
 
 void int8_gemm(cudaStream_t stream, const std::int8_t *a_i8,

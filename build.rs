@@ -577,9 +577,14 @@ fn main() {
         "src/ffi/flux3_klein.rs",
         "src/ffi/moss_image.rs",
         "src/ffi/minimax_h3.rs",
+        "src/ffi/qwen21.rs",
     ];
     let bridge_cpp_files = vec![
         csrc_dir.join("mdit").join("bridge_core.cpp"),
+        csrc_dir
+            .join("mdit-recipes")
+            .join("qwen_image21")
+            .join("bridge.cpp"),
         csrc_dir
             .join("mdit-recipes")
             .join("krea2")

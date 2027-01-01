@@ -1307,7 +1307,24 @@ describe("Modular Studio UI components & i18n", () => {
     );
     expect(planMismatch!.needsRecipeLoad).toBe(true);
 
-    const planMatched = buildReusePlan(imageMeta, recipes, "other/t2i", "other/t2i", {});
+    const loaded = {
+      ...OTHER_RECIPE,
+      loaded: true,
+      residency: imageMeta.residency,
+      active_models: { loras: imageMeta.models.loras, dit: imageMeta.models.dit },
+    };
+    const plan = (models: Record<string, unknown>, residency = imageMeta.residency) =>
+      buildReusePlan({ ...imageMeta, models, residency }, [loaded], loaded.id, loaded.id, {})!;
+    const adapter = imageMeta.models.loras[0];
+    expect(plan({ ...imageMeta.models, loras: [] }).needsRecipeLoad).toBe(true);
+    expect(plan({ ...imageMeta.models, loras: [{ ...adapter, strength: 1 }] }).needsRecipeLoad).toBe(true);
+    expect(plan({ ...imageMeta.models, dit: "other.safetensors" }).needsRecipeLoad).toBe(true);
+    expect(plan(imageMeta.models, "stage_partitioned").needsRecipeLoad).toBe(true);
+    const ordered = [adapter, { path: "loras/detail.safetensors", strength: 0.5 }];
+    const active = { ...loaded, active_models: { ...imageMeta.models, loras: ordered } };
+    const reversed = { ...imageMeta, models: { ...imageMeta.models, loras: [...ordered].reverse() } };
+    expect(buildReusePlan(reversed, [active], active.id, active.id, {})!.needsRecipeLoad).toBe(true);
+    const planMatched = buildReusePlan(imageMeta, [loaded], "other/t2i", "other/t2i", {});
     expect(planMatched!.needsRecipeLoad).toBe(false);
   });
 

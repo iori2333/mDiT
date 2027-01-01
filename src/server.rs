@@ -4420,6 +4420,8 @@ pub async fn run_server(
 
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // Report the assigned port when a local client requests an ephemeral listener.
+    let port = listener.local_addr()?.port();
 
     let display_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
@@ -4428,7 +4430,7 @@ pub async fn run_server(
     };
     let base_url = format!("http://{display_host}:{port}");
     println!(
-        "[mdit-server] listening on http://{addr} (registered recipes: {:?})",
+        "[mdit-server] listening on http://{host}:{port} (registered recipes: {:?})",
         state.registry.ids()
     );
     if has_embedded_ui() {

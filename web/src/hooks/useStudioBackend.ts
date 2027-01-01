@@ -1,3 +1,4 @@
+import { matchesLoadedRecipe } from "../outputMeta";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { loadSavedBackendUrl, saveBackendUrl } from "../backend";
 import {
@@ -66,7 +67,9 @@ export function useStudioBackend() {
     setLoadDraftByRecipe((prev) => {
       const next = { ...prev };
       for (const r of info.available_recipes) {
-        if (r.loaded && r.active_models) {
+        // Preserve pending edits on unrelated status broadcasts. An explicit
+        // successful load updates the draft from its acknowledged server state.
+        if (r.loaded && r.active_models && !next[r.id]) {
           next[r.id] = {
             recipe: r.id,
             residency: r.residency || r.default_load.residency,
@@ -152,13 +155,16 @@ export function useStudioBackend() {
     serverInfo?.available_recipes[0] ??
     null;
 
-  const isSelectedLoaded = Boolean(selectedRecipe && serverInfo?.recipe === selectedRecipe.id);
   const currentParams: Record<string, unknown> = selectedRecipe
     ? paramsByRecipe[selectedRecipe.id] ?? selectedRecipe.default_params ?? {}
     : {};
   const currentLoadDraft: LoadRecipePayload | null = selectedRecipe
     ? loadDraftByRecipe[selectedRecipe.id] ?? selectedRecipe.default_load
     : null;
+  const isSelectedLoaded = Boolean(
+    selectedRecipe && currentLoadDraft && serverInfo?.recipe === selectedRecipe.id &&
+    matchesLoadedRecipe(selectedRecipe, currentLoadDraft),
+  );
   const selectedItem =
     outputs.find((item) => item.filename === selectedFilename) ?? outputs[0] ?? null;
 
