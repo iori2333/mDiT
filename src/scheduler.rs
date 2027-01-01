@@ -43,15 +43,6 @@ impl ParallelTopology {
         self.dp.saturating_mul(self.pp)
     }
 
-    pub fn mode_label(self) -> String {
-        match (self.dp, self.pp) {
-            (1, 1) => "single".to_string(),
-            (_, 1) => "dp".to_string(),
-            (1, _) => "pp".to_string(),
-            (dp, pp) => format!("dp{dp}xpp{pp}"),
-        }
-    }
-
     pub fn format_label(self) -> String {
         format!("dp={},pp={}", self.dp, self.pp)
     }
@@ -94,6 +85,88 @@ pub fn resolve_cli_devices(topology: ParallelTopology, device_count: i32) -> Res
     let devices: Vec<i32> = (0..req_world as i32).collect();
     validate_devices_against_count(&devices, device_count)?;
     Ok(devices)
+}
+
+/// Resolve automatic `(dp, pp)` topology for a recipe across `visible_gpu_count`
+/// GPUs with per-GPU capacity `min_gpu_vram_mib`:
+/// - DP is the default (`dp = visible_gpu_count, pp = 1`) for all models that fit comfortably on one card.
+/// - PP is the automatic fallback when `supports_pp` is true and per-GPU VRAM is below
+///   `pp_fallback_vram_mib` (e.g. 20 GB RTX 3080 running 21 GB MiniMax H3 -> `dp = W/2, pp = 2`).
+pub fn resolve_auto_topology(
+    visible_gpu_count: usize,
+    min_gpu_vram_mib: u64,
+    supports_pp: bool,
+    pp_fallback_vram_mib: u64,
+) -> ParallelTopology {
+    if visible_gpu_count <= 1 {
+        return ParallelTopology { dp: 1, pp: 1 };
+    }
+    let needs_pp_fallback = supports_pp
+        && pp_fallback_vram_mib > 0
+        && min_gpu_vram_mib > 0
+        && min_gpu_vram_mib < pp_fallback_vram_mib;
+    if needs_pp_fallback {
+        let min_pp = ((pp_fallback_vram_mib + min_gpu_vram_mib - 1) / min_gpu_vram_mib)
+            .max(2) as usize;
+        let pp = if min_pp >= visible_gpu_count {
+            visible_gpu_count
+        } else {
+            (min_pp..=visible_gpu_count)
+                .find(|&p| visible_gpu_count % p == 0)
+                .unwrap_or(min_pp)
+        };
+        let dp = (visible_gpu_count / pp).max(1);
+        ParallelTopology { dp, pp }
+    } else {
+        ParallelTopology {
+            dp: visible_gpu_count,
+            pp: 1,
+        }
+    }
+}
+
+/// Resolve dynamic load-time `(dp, pp)` given optional overrides from `LoadRecipeRequest`.
+/// Both `None` -> automatic VRAM-aware decision (`resolve_auto_topology`).
+/// Explicit `dp` / `pp` -> validates `dp * pp <= visible_gpu_count` and PP capability.
+pub fn resolve_dynamic_load_topology(
+    req_dp: Option<usize>,
+    req_pp: Option<usize>,
+    visible_gpu_count: usize,
+    min_gpu_vram_mib: u64,
+    supports_pp: bool,
+    pp_fallback_vram_mib: u64,
+) -> Result<ParallelTopology> {
+    if visible_gpu_count == 0 {
+        bail!("No visible CUDA devices detected (check CUDA_VISIBLE_DEVICES)");
+    }
+    let topo = match (req_dp, req_pp) {
+        (None, None) => resolve_auto_topology(
+            visible_gpu_count,
+            min_gpu_vram_mib,
+            supports_pp,
+            pp_fallback_vram_mib,
+        ),
+        (Some(dp), Some(pp)) => ParallelTopology { dp, pp },
+        (Some(dp), None) => ParallelTopology { dp, pp: 1 },
+        (None, Some(pp)) => ParallelTopology { dp: 1, pp },
+    };
+    topo.validate()?;
+    if topo.world_size() > visible_gpu_count {
+        bail!(
+            "Requested dp={} pp={} requires {} GPU(s), but only {} visible CUDA device(s) available",
+            topo.dp,
+            topo.pp,
+            topo.world_size(),
+            visible_gpu_count
+        );
+    }
+    if topo.pp > 1 && !supports_pp {
+        bail!(
+            "Requested pp={}, but this recipe does not support Pipeline Parallelism",
+            topo.pp
+        );
+    }
+    Ok(topo)
 }
 
 /// Validate `(dp, pp)` against the configured devices and recipe capabilities.
@@ -1050,6 +1123,36 @@ mod tests {
         assert!(
             validate_recipe_topology(ParallelTopology { dp: 1, pp: 2 }, &[0, 1], false).is_err()
         );
+
+        // VRAM-aware auto topology: DP by default, PP fallback only when VRAM < threshold
+        // Small image model on 2x 20GB -> DPx2
+        assert_eq!(
+            resolve_auto_topology(2, 20480, false, 0),
+            ParallelTopology { dp: 2, pp: 1 }
+        );
+        // MiniMax H3 (28 GiB threshold) on 2x 20GB -> PP-2 fallback
+        assert_eq!(
+            resolve_auto_topology(2, 20480, true, 28 * 1024),
+            ParallelTopology { dp: 1, pp: 2 }
+        );
+        // MiniMax H3 on 4x 20GB -> orthogonal DP2xPP2
+        assert_eq!(
+            resolve_auto_topology(4, 20480, true, 28 * 1024),
+            ParallelTopology { dp: 2, pp: 2 }
+        );
+        // MiniMax H3 on 2x 48GB (fits single card!) -> DPx2
+        assert_eq!(
+            resolve_auto_topology(2, 49152, true, 28 * 1024),
+            ParallelTopology { dp: 2, pp: 1 }
+        );
+        // Dynamic load override: single GPU on 2-GPU host allowed cleanly
+        assert_eq!(
+            resolve_dynamic_load_topology(Some(1), Some(1), 2, 20480, true, 28 * 1024).unwrap(),
+            ParallelTopology { dp: 1, pp: 1 }
+        );
+        // Reject PP override on non-PP recipe or exceeding visible GPUs
+        assert!(resolve_dynamic_load_topology(None, Some(2), 2, 20480, false, 0).is_err());
+        assert!(resolve_dynamic_load_topology(Some(2), Some(2), 2, 20480, true, 28 * 1024).is_err());
     }
 
     #[test]

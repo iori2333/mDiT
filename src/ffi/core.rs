@@ -89,6 +89,7 @@ pub mod ffi {
         pub name: String,
         pub signature: String,
         pub sm_count: i32,
+        pub total_vram_bytes: u64,
         pub l2_cache_bytes: i32,
         pub max_smem_per_block_optin: i32,
         pub max_smem_per_mp: i32,

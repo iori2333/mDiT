@@ -900,6 +900,8 @@ impl RegisteredRecipe for MiniMaxH3R2VRegistered {
                 recipe: self.id().to_string(),
                 residency: "stage_partitioned".to_string(),
                 models: serde_json::to_value(&default_models).unwrap_or_else(|_| json!({})),
+                dp: None,
+                pp: None,
             },
             default_params: serde_json::to_value(MiniMaxH3R2VParams::default())
                 .unwrap_or_else(|_| json!({})),
@@ -1040,6 +1042,10 @@ impl RegisteredRecipe for MiniMaxH3R2VRegistered {
 
     fn supports_pp(&self) -> bool {
         true
+    }
+
+    fn pp_fallback_vram_mib(&self) -> u64 {
+        28 * 1024
     }
 
     fn load_pp(

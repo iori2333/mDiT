@@ -1067,6 +1067,8 @@ impl RegisteredRecipe for MiniMaxH3T2VRegistered {
                 recipe: self.id().to_string(),
                 residency: "stage_partitioned".to_string(),
                 models: default_models_val,
+                dp: None,
+                pp: None,
             },
             default_params: default_params_val,
         }
@@ -1189,6 +1191,12 @@ impl RegisteredRecipe for MiniMaxH3T2VRegistered {
 
     fn supports_pp(&self) -> bool {
         true
+    }
+
+    fn pp_fallback_vram_mib(&self) -> u64 {
+        // 50L INT8 DiT (~21 GB) + workspace + Sol-H3-VAE needs >=28 GiB for full single-card residency;
+        // on 16/20/24 GB cards, multi-GPU auto falls back to 2-stage PP (50/50 full resident).
+        28 * 1024
     }
 
     fn load_pp(

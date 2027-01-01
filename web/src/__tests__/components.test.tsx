@@ -401,6 +401,79 @@ describe("Modular Studio UI components & i18n", () => {
         }),
       }),
     );
+
+    // Multi-GPU dynamic load-time parallelism selector (Auto / DP / PP / 1 GPU)
+    const onLoadMulti = vi.fn().mockResolvedValue(undefined);
+    const ppRecipe: RecipeEntry = {
+      ...CUSTOM_RECIPE,
+      supports_pp: true,
+      auto_dp: 1,
+      auto_pp: 2,
+    };
+    const multiDrafts: Record<string, typeof CUSTOM_RECIPE.default_load> = {
+      [ppRecipe.id]: structuredClone(ppRecipe.default_load),
+    };
+    const multiView = wrap(
+      <RecipeConfigModal
+        recipes={[ppRecipe]}
+        activeRecipeId={ppRecipe.id}
+        loadedRecipeId={null}
+        visibleGpuCount={2}
+        scanned={SCANNED}
+        draftsByRecipe={multiDrafts}
+        isLoading={false}
+        isGenerating={false}
+        importErrors={[]}
+        importSuccess={null}
+        onUpdateDraft={(id, d) => {
+          multiDrafts[id] = d;
+          multiView.rerender(
+            <ThemeProvider>
+              <I18nProvider initialLocale="en">
+                <RecipeConfigModal
+                  recipes={[ppRecipe]}
+                  activeRecipeId={ppRecipe.id}
+                  loadedRecipeId={null}
+                  visibleGpuCount={2}
+                  scanned={SCANNED}
+                  draftsByRecipe={{ ...multiDrafts }}
+                  isLoading={false}
+                  isGenerating={false}
+                  importErrors={[]}
+                  importSuccess={null}
+                  onUpdateDraft={vi.fn()}
+                  onClearImportFeedback={vi.fn()}
+                  onRefreshScan={vi.fn()}
+                  onLoad={onLoadMulti}
+                  onUnload={vi.fn().mockResolvedValue(undefined)}
+                  onImportRequestJson={vi.fn()}
+                  onDropJsonFile={vi.fn().mockResolvedValue(undefined)}
+                  onClose={vi.fn()}
+                />
+              </I18nProvider>
+            </ThemeProvider>,
+          );
+        }}
+        onClearImportFeedback={vi.fn()}
+        onRefreshScan={vi.fn()}
+        onLoad={onLoadMulti}
+        onUnload={vi.fn().mockResolvedValue(undefined)}
+        onImportRequestJson={vi.fn()}
+        onDropJsonFile={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />,
+      "en",
+    );
+    expect(within(multiView.baseElement).getByText("Auto (PP×2)")).toBeInTheDocument();
+    fireEvent.click(within(multiView.baseElement).getByText("DP×2"));
+    fireEvent.click(within(multiView.baseElement).getByText("Load Recipe"));
+    expect(onLoadMulti).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recipe: ppRecipe.id,
+        dp: 2,
+        pp: 1,
+      }),
+    );
   });
 
   it("WorkflowDrawer renders schema-driven pipeline nodes and real edge labels", () => {

@@ -91,12 +91,6 @@ enum Commands {
         /// Directory for saved images & gallery
         #[arg(long, default_value = "output")]
         output_dir: PathBuf,
-        /// Data-parallel replica count (uses visible GPUs via CUDA_VISIBLE_DEVICES)
-        #[arg(long, default_value_t = 1)]
-        dp: usize,
-        /// Pipeline-parallel stages per replica (combine --dp N --pp M for DP×PP)
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
         /// Optional: pre-load recipe & models from a mdit Request JSON at startup
         #[arg(long)]
         preload_request: Option<PathBuf>,
@@ -1404,7 +1398,6 @@ async fn cmd_serve(
     models_dir_opt: Option<PathBuf>,
     output_dir: PathBuf,
     devices: Vec<i32>,
-    topology: ParallelTopology,
     preload_request: Option<PathBuf>,
     residency_opt: Option<String>,
     autotune_online: bool,
@@ -1426,16 +1419,14 @@ async fn cmd_serve(
     let state = Arc::new(server::ServerState::with_devices(
         registry,
         devices.clone(),
-        topology,
         models_dir,
         Some(output_dir),
     )?);
     state.ensure_dispatcher_started();
 
     println!(
-        "[mdit-server] configured devices={:?} topology={}",
-        devices,
-        topology.format_label()
+        "[mdit-server] visible GPU pool: {:?} (min VRAM={} MiB; per-recipe DP/PP resolved on load)",
+        devices, state.min_gpu_vram_mib
     );
 
     if let Some(req_path) = preload_request {
@@ -1522,23 +1513,22 @@ async fn main() -> Result<()> {
             port,
             models_dir,
             output_dir,
-            dp,
-            pp,
             preload_request,
             residency,
             autotune: autotune_online,
             open,
         } => {
             let count = ffi::core::ffi::cuda_device_count()?;
-            let topology = ParallelTopology { dp, pp };
-            let devices = resolve_cli_devices(topology, count)?;
+            if count <= 0 {
+                bail!("No visible CUDA devices detected (check CUDA_VISIBLE_DEVICES)");
+            }
+            let devices: Vec<i32> = (0..count).collect();
             cmd_serve(
                 host,
                 port,
                 models_dir,
                 output_dir,
                 devices,
-                topology,
                 preload_request,
                 residency,
                 autotune_online,

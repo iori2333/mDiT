@@ -58,6 +58,7 @@ DeviceProfileFfi query_device_profile(std::int32_t device_id) {
   out.name = rust::String(p.name);
   out.signature = rust::String(p.signature());
   out.sm_count = p.sm_count;
+  out.total_vram_bytes = p.total_vram_bytes;
   out.l2_cache_bytes = p.l2_cache_bytes;
   out.max_smem_per_block_optin = p.max_smem_per_block_optin;
   out.max_smem_per_mp = p.max_smem_per_mp;

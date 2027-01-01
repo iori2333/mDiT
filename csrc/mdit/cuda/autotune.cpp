@@ -154,6 +154,7 @@ const DeviceProfile &query_device_profile(DeviceId device) {
   prof.arch = prop.major * 10 + prop.minor;
   prof.name = prop.name;
   prof.sm_count = std::max(1, prop.multiProcessorCount);
+  prof.total_vram_bytes = static_cast<std::uint64_t>(prop.totalGlobalMem);
   prof.l2_cache_bytes = prop.l2CacheSize;
   prof.max_smem_per_block = static_cast<int>(prop.sharedMemPerBlock);
   prof.max_smem_per_block_optin = static_cast<int>(prop.sharedMemPerBlockOptin);

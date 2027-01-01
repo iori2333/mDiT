@@ -8,8 +8,8 @@ use crate::recipes::{
 };
 use crate::request::{resolve_model_path, scan_models_dir, LoadRecipeRequest, MditRequestFile};
 use crate::scheduler::{
-    validate_devices_against_count, LoadedPool, ParallelTopology, QueueTask, QueueTaskStatus,
-    QueuedTaskPayload, TaskQueue, WorkerLease,
+    validate_devices_against_count, LoadedPool, QueueTask, QueueTaskStatus, QueuedTaskPayload,
+    TaskQueue, WorkerLease,
 };
 
 use anyhow::{bail, Result};
@@ -588,7 +588,7 @@ struct CachedLlm {
 pub struct ServerState {
     pub registry: Arc<RecipeRegistry>,
     pub devices: Vec<i32>,
-    pub default_topology: ParallelTopology,
+    pub min_gpu_vram_mib: u64,
     pub models_dir: PathBuf,
     pub output_dir: Option<PathBuf>,
     ratings_lock: StdMutex<()>,
@@ -618,26 +618,25 @@ impl ServerState {
         models_dir: PathBuf,
         output_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::with_devices(
-            registry,
-            vec![device_id],
-            ParallelTopology::default(),
-            models_dir,
-            output_dir,
-        )
+        Self::with_devices(registry, vec![device_id], models_dir, output_dir)
     }
 
     pub fn with_devices(
         registry: RecipeRegistry,
         devices: Vec<i32>,
-        default_topology: ParallelTopology,
         models_dir: PathBuf,
         output_dir: Option<PathBuf>,
     ) -> Result<Self> {
         if devices.is_empty() {
             bail!("At least one CUDA device must be configured.");
         }
-        default_topology.validate()?;
+        let min_gpu_vram_mib = devices
+            .iter()
+            .filter_map(|&d| core_ffi::query_device_profile(d).ok())
+            .map(|p| p.total_vram_bytes / (1024 * 1024))
+            .filter(|&mb| mb > 0)
+            .min()
+            .unwrap_or(0);
         let output_dir = match output_dir {
             Some(d) => {
                 fs::create_dir_all(&d)?;
@@ -650,7 +649,7 @@ impl ServerState {
         Ok(Self {
             registry: Arc::new(registry),
             devices,
-            default_topology,
+            min_gpu_vram_mib,
             models_dir,
             output_dir,
             ratings_lock: StdMutex::new(()),
@@ -1095,16 +1094,21 @@ impl ServerState {
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("Server is shutting down");
         }
-        // Validate recipe exists, visible device list, and configured topology before interrupting active requests.
+        // Validate recipe exists, visible device list, and dynamic load topology before interrupting active requests.
         let desc = self.registry.get(&req.recipe)?;
-        let target_devices = self.devices.clone();
         let dev_count = core_ffi::cuda_device_count()?;
-        validate_devices_against_count(&target_devices, dev_count)?;
-        let (eff_dp, eff_pp) = crate::scheduler::validate_recipe_topology(
-            self.default_topology,
-            &target_devices,
+        validate_devices_against_count(&self.devices, dev_count)?;
+        let eff_topology = crate::scheduler::resolve_dynamic_load_topology(
+            req.dp,
+            req.pp,
+            self.devices.len(),
+            self.min_gpu_vram_mib,
             desc.supports_pp(),
+            desc.pp_fallback_vram_mib(),
         )?;
+        let eff_dp = eff_topology.dp;
+        let eff_pp = eff_topology.pp;
+        let target_devices: Vec<i32> = self.devices[..eff_topology.world_size()].to_vec();
 
         // Atomically claim the loading_recipe slot so concurrent tabs cannot stack
         // duplicate multi-GB weight reloads.
@@ -1166,10 +1170,6 @@ impl ServerState {
         let devices_c = target_devices.clone();
         let models_dir = self.models_dir.clone();
         let req_clone = req.clone();
-        let eff_topology = ParallelTopology {
-            dp: eff_dp,
-            pp: eff_pp,
-        };
         let pool = tokio::task::spawn_blocking(move || {
             LoadedPool::load(
                 &registry,
@@ -1255,6 +1255,17 @@ impl ServerState {
                     .get(&d.id)
                     .map(|r| r.supports_pp())
                     .unwrap_or(false);
+                let pp_vram_mib = self
+                    .registry
+                    .get(&d.id)
+                    .map(|r| r.pp_fallback_vram_mib())
+                    .unwrap_or(0);
+                let auto_topo = crate::scheduler::resolve_auto_topology(
+                    self.devices.len(),
+                    self.min_gpu_vram_mib,
+                    supports_pp,
+                    pp_vram_mib,
+                );
                 json!({
                     "id": d.id,
                     "family": d.family,
@@ -1263,6 +1274,8 @@ impl ServerState {
                     "active": is_active,
                     "loaded": is_active,
                     "supports_pp": supports_pp,
+                    "auto_dp": auto_topo.dp,
+                    "auto_pp": auto_topo.pp,
                     "residency_options": d.residency_options,
                     "model_schema": d.model_schema,
                     "request_schema": d.request_schema,
@@ -1284,9 +1297,15 @@ impl ServerState {
         let parallel_mode = snap
             .as_ref()
             .map(|s| s.parallel_mode.clone())
-            .unwrap_or_else(|| self.default_topology.mode_label());
-        let dp = snap.as_ref().map(|s| s.dp).unwrap_or(self.default_topology.dp);
-        let pp = snap.as_ref().map(|s| s.pp).unwrap_or(self.default_topology.pp);
+            .unwrap_or_else(|| {
+                if self.devices.len() <= 1 {
+                    "single".to_string()
+                } else {
+                    "auto".to_string()
+                }
+            });
+        let dp = snap.as_ref().map(|s| s.dp);
+        let pp = snap.as_ref().map(|s| s.pp);
         let concurrency = snap
             .as_ref()
             .map(|s| s.concurrency)
@@ -1298,6 +1317,8 @@ impl ServerState {
             "device": devices.first().copied().unwrap_or(0),
             "devices": devices,
             "default_devices": &self.devices,
+            "visible_gpu_count": self.devices.len(),
+            "gpu_vram_mib": self.min_gpu_vram_mib,
             "dp": dp,
             "pp": pp,
             "parallel_mode": parallel_mode,
@@ -5942,7 +5963,6 @@ mod tests {
             ServerState::with_devices(
                 RecipeRegistry::with_compiled_recipes(),
                 vec![0, 1],
-                ParallelTopology { dp: 2, pp: 1 },
                 models,
                 Some(output),
             )

@@ -202,6 +202,13 @@ pub trait RegisteredRecipe: Send + Sync {
         false
     }
 
+    /// Approximate single-GPU VRAM (in MiB) needed for comfortable full-residency DP.
+    /// When a recipe supports PP and available per-GPU VRAM is below this threshold,
+    /// dynamic auto mode falls back to Pipeline Parallelism across multiple visible GPUs.
+    fn pp_fallback_vram_mib(&self) -> u64 {
+        0
+    }
+
     /// Load a multi-GPU Pipeline Parallel instance spanning `devices`.
     fn load_pp(
         &self,

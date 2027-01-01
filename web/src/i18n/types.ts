@@ -245,6 +245,14 @@ export interface Messages {
     validationFailed: string;
     generatingWarning: string;
     residencyLabel: string;
+    parallelLabel: string;
+    parallelAuto: string;
+    parallelSingle: string;
+    parallelHintAutoDp: string;
+    parallelHintAutoPp: string;
+    parallelHintDp: string;
+    parallelHintPp: string;
+    parallelHintSingle: string;
     rescanModels: string;
     selectWeight: string;
     selectLora: string;

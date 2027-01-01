@@ -67,10 +67,23 @@ export function useStudioBackend() {
       const next = { ...prev };
       for (const r of info.available_recipes) {
         if (r.loaded && r.active_models) {
+          const prevDraft = prev[r.id];
+          const isAutoMatch =
+            prevDraft &&
+            prevDraft.dp === undefined &&
+            prevDraft.pp === undefined &&
+            (info.dp == null || info.dp === r.auto_dp) &&
+            (info.pp == null || info.pp === r.auto_pp);
           next[r.id] = {
             recipe: r.id,
             residency: r.residency || r.default_load.residency,
             models: structuredClone(r.active_models),
+            ...(isAutoMatch
+              ? {}
+              : {
+                  dp: info.dp ?? prevDraft?.dp,
+                  pp: info.pp ?? prevDraft?.pp,
+                }),
           };
         } else if (!next[r.id]) {
           next[r.id] = structuredClone(r.default_load);

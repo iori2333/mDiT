@@ -20,6 +20,7 @@ struct DeviceProfile {
   int arch = 0; // major * 10 + minor (e.g. 86, 89, 120)
   std::string name;
   int sm_count = 0;
+  std::uint64_t total_vram_bytes = 0;
   int l2_cache_bytes = 0;
   int max_smem_per_block = 0;
   int max_smem_per_block_optin = 0;

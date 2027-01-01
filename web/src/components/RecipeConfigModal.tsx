@@ -26,6 +26,7 @@ export interface RecipeConfigModalProps {
   recipes: RecipeEntry[];
   activeRecipeId: string;
   loadedRecipeId: string | null;
+  visibleGpuCount?: number;
   scanned: ScannedModels | null;
   draftsByRecipe: Record<string, LoadRecipePayload>;
   isLoading: boolean;
@@ -47,6 +48,7 @@ export function RecipeConfigModal({
   recipes,
   activeRecipeId,
   loadedRecipeId,
+  visibleGpuCount = 1,
   scanned,
   draftsByRecipe,
   isLoading,
@@ -88,9 +90,81 @@ export function RecipeConfigModal({
     draftsByRecipe[selectedRecipe.id] ?? selectedRecipe.default_load;
   const residency = currentDraft.residency;
   const models = currentDraft.models || {};
+  const hasMultiGpu = visibleGpuCount > 1;
+  const supportsPp = Boolean(selectedRecipe.supports_pp);
+  const autoDp = selectedRecipe.auto_dp ?? (hasMultiGpu ? visibleGpuCount : 1);
+  const autoPp = selectedRecipe.auto_pp ?? 1;
+
+  const formatTopoTag = (dp: number, pp: number): string => {
+    if (dp <= 1 && pp <= 1) return messages.configModal.parallelSingle;
+    if (pp <= 1) return `DP×${dp}`;
+    if (dp <= 1) return `PP×${pp}`;
+    return `DP${dp}×PP${pp}`;
+  };
+
+  const parallelChoice: string = (() => {
+    const d = currentDraft.dp;
+    const p = currentDraft.pp;
+    if (d == null && p == null) return "auto";
+    if (d === 1 && p === 1) return "single";
+    if ((p ?? 1) === 1 && (d ?? visibleGpuCount) === visibleGpuCount) return "dp";
+    if (supportsPp && (d ?? 1) === 1 && (p ?? visibleGpuCount) === visibleGpuCount) return "pp";
+    if (
+      supportsPp &&
+      visibleGpuCount >= 4 &&
+      visibleGpuCount % 2 === 0 &&
+      d === visibleGpuCount / 2 &&
+      p === 2
+    ) {
+      return "dp_pp";
+    }
+    return "auto";
+  })();
+
+  const parallelOptions = [
+    {
+      value: "auto",
+      label: `${messages.configModal.parallelAuto} (${formatTopoTag(autoDp, autoPp)})`,
+    },
+    { value: "dp", label: `DP×${visibleGpuCount}` },
+    ...(supportsPp
+      ? [
+          ...(visibleGpuCount >= 4 && visibleGpuCount % 2 === 0
+            ? [{ value: "dp_pp", label: `DP${visibleGpuCount / 2}×PP2` }]
+            : []),
+          { value: "pp", label: `PP×${visibleGpuCount}` },
+        ]
+      : []),
+    { value: "single", label: messages.configModal.parallelSingle },
+  ];
+
+  const parallelHint =
+    parallelChoice === "single"
+      ? messages.configModal.parallelHintSingle
+      : parallelChoice === "dp"
+        ? messages.configModal.parallelHintDp
+        : parallelChoice === "pp" || parallelChoice === "dp_pp"
+          ? messages.configModal.parallelHintPp
+          : autoPp > 1
+            ? messages.configModal.parallelHintAutoPp
+            : messages.configModal.parallelHintAutoDp;
 
   const updateDraft = (patch: Partial<LoadRecipePayload>) => {
     onUpdateDraft(selectedRecipe.id, { ...currentDraft, recipe: selectedRecipe.id, ...patch });
+  };
+
+  const selectParallelChoice = (choice: string) => {
+    if (choice === "auto") {
+      updateDraft({ dp: undefined, pp: undefined });
+    } else if (choice === "single") {
+      updateDraft({ dp: 1, pp: 1 });
+    } else if (choice === "dp") {
+      updateDraft({ dp: visibleGpuCount, pp: 1 });
+    } else if (choice === "pp") {
+      updateDraft({ dp: 1, pp: visibleGpuCount });
+    } else if (choice === "dp_pp") {
+      updateDraft({ dp: Math.max(1, Math.floor(visibleGpuCount / 2)), pp: 2 });
+    }
   };
 
   const isSelectedLoaded = loadedRecipeId === selectedRecipe.id;
@@ -166,7 +240,16 @@ export function RecipeConfigModal({
               variant="primary"
               size="sm"
               disabled={isLoading}
-              onClick={() => void onLoad({ recipe: selectedRecipe.id, residency, models })}
+              onClick={() =>
+                void onLoad({
+                  recipe: selectedRecipe.id,
+                  residency,
+                  models,
+                  ...(hasMultiGpu && parallelChoice !== "auto"
+                    ? { dp: currentDraft.dp, pp: currentDraft.pp }
+                    : {}),
+                })
+              }
             >
               {primaryActionText}
             </Button>
@@ -290,6 +373,25 @@ export function RecipeConfigModal({
                 <span className={styles.residencyHint}>{residencyHint(residency)}</span>
               )}
             </div>
+
+            {hasMultiGpu && (
+              <div className={styles.field}>
+                <div className={styles.fieldHead}>
+                  <span className={styles.label}>{messages.configModal.parallelLabel}</span>
+                  <Badge tone="neutral" mono>
+                    {visibleGpuCount} GPU
+                  </Badge>
+                </div>
+                <SegmentedControl
+                  fullWidth
+                  value={parallelChoice}
+                  options={parallelOptions}
+                  ariaLabel={messages.configModal.parallelLabel}
+                  onChange={selectParallelChoice}
+                />
+                <span className={styles.residencyHint}>{parallelHint}</span>
+              </div>
+            )}
 
             <ModelSlotList
               recipeId={selectedRecipe.id}

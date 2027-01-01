@@ -701,6 +701,7 @@ export function App() {
           recipes={studio.serverInfo!.available_recipes}
           activeRecipeId={studio.selectedRecipeId}
           loadedRecipeId={studio.serverInfo?.recipe ?? null}
+          visibleGpuCount={studio.serverInfo?.visible_gpu_count ?? studio.serverInfo?.default_devices?.length ?? 1}
           scanned={studio.scannedModels}
           draftsByRecipe={studio.loadDraftByRecipe}
           isLoading={isLoadingRecipe}

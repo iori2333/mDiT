@@ -94,6 +94,8 @@ export interface LoadRecipePayload {
   recipe: string;
   residency: string;
   models: Record<string, unknown>;
+  dp?: number;
+  pp?: number;
 }
 
 export interface MditRequestDocument {
@@ -111,6 +113,8 @@ export interface RecipeEntry {
   active: boolean;
   loaded: boolean;
   supports_pp?: boolean;
+  auto_dp?: number;
+  auto_pp?: number;
   residency_options: string[];
   model_schema: ModelFieldSpec[];
   request_schema: FieldSpec[];
@@ -236,6 +240,8 @@ export interface ServerInfo {
   device: number;
   devices?: number[];
   default_devices?: number[];
+  visible_gpu_count?: number;
+  gpu_vram_mib?: number;
   dp?: number | null;
   pp?: number | null;
   parallel_mode?: string;

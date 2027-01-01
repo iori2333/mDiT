@@ -12,6 +12,12 @@ pub struct LoadRecipeRequest {
     /// Recipe-defined model mapping (validated & resolved by the target recipe).
     #[serde(default = "default_empty_obj")]
     pub models: Value,
+    /// Optional data-parallel replica count override at recipe load (`None` = auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp: Option<usize>,
+    /// Optional pipeline-parallel stages per replica override at recipe load (`None` = auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp: Option<usize>,
 }
 
 fn default_residency() -> String {
@@ -55,6 +61,8 @@ impl MditRequestFile {
             recipe: self.recipe.clone(),
             residency: self.residency.clone(),
             models: self.models.clone(),
+            dp: None,
+            pp: None,
         }
     }
 
